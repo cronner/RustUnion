@@ -1,0 +1,342 @@
+//! Command line front end for `rustunion`.
+
+#![forbid(unsafe_code)]
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
+
+#[derive(Parser)]
+#[command(
+    name = "rustunion",
+    version,
+    about = "Standalone Windows remote desktop: share or control a screen over an encrypted connection",
+    after_help = "Run without a command to open the settings window (for example the \"Start host with Windows\" switch)."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List capture sources (displays and visible windows)
+    List,
+    /// Share a display (default) or window and accept remote mouse and keyboard input
+    Host(HostArgs),
+    /// Connect to a host, view it and control it with local mouse and keyboard; retries on its own
+    View(ViewArgs),
+    /// Open an animated test window for loopback tests
+    Demo(DemoArgs),
+    /// Open the settings window (start the host with Windows)
+    Settings,
+    /// Show or change whether the host starts with Windows (same setting as in the app)
+    Autostart(AutostartArgs),
+}
+
+#[derive(Args)]
+struct HostArgs {
+    /// Window title, exact title, or unique case-insensitive title substring
+    #[arg(long, conflicts_with = "id")]
+    window: Option<String>,
+    /// Source id from `list` (`window:<hwnd>` or `monitor:<n>`); selects displays too
+    #[arg(long)]
+    id: Option<String>,
+    /// Address to listen on; use 0.0.0.0 to accept viewers from other PCs
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: IpAddr,
+    /// TCP port to listen on
+    #[arg(long, default_value_t = 4252, value_parser = value_parser!(u16).range(1..))]
+    port: u16,
+    /// Target frame rate (1-60)
+    #[arg(long, default_value_t = 30, value_parser = value_parser!(u32).range(1..=60))]
+    fps: u32,
+    /// Target video bitrate in megabits per second (1-100)
+    #[arg(long, default_value_t = 8, value_parser = value_parser!(u32).range(1..=100))]
+    bitrate_mbps: u32,
+    /// Maximum delivered size as WIDTHxHEIGHT (larger sources are scaled to fit)
+    #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
+    max_size: (u32, u32),
+    /// Do not draw the mouse cursor in display captures
+    #[arg(long)]
+    no_cursor: bool,
+    /// Do not accept remote mouse and keyboard input (view-only host)
+    #[arg(long)]
+    no_input: bool,
+    /// Record received remote input to FILE instead of injecting it (diagnostics)
+    #[arg(long, value_name = "FILE", conflicts_with = "no_input")]
+    record_input: Option<PathBuf>,
+    /// Force the software H.264 encoder instead of preferring hardware
+    #[arg(long)]
+    software: bool,
+    /// Exit after the first successful viewer session
+    #[arg(long)]
+    once: bool,
+    /// Detach from the console window (used by autostart)
+    #[arg(long)]
+    hidden: bool,
+    /// Pairing code for this run (default: saved host-code.txt, created on first start)
+    #[arg(long)]
+    code: Option<String>,
+}
+
+#[derive(Args)]
+struct ViewArgs {
+    /// Host address as HOST:PORT (for example 192.168.1.20:4252); default: saved address
+    address: Option<String>,
+    /// Pairing code shown by the host; default: saved code from the last view
+    #[arg(long)]
+    code: Option<String>,
+    /// Decode and count frames without opening a viewer window
+    #[arg(long)]
+    headless: bool,
+    /// Stop after this many decoded frames
+    #[arg(long, value_parser = value_parser!(u64).range(1..))]
+    exit_after_frames: Option<u64>,
+    /// Save the last decoded frame as a PNG file
+    #[arg(long)]
+    snapshot: Option<PathBuf>,
+    /// Force the software H.264 decoder instead of preferring hardware
+    #[arg(long)]
+    software: bool,
+    /// Headless safety timeout in seconds (ignored with a window)
+    #[arg(long, value_parser = value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
+    /// Keep retrying in headless mode when the host is unreachable or disconnects (a window
+    /// already retries by default)
+    #[arg(long)]
+    reconnect: bool,
+    /// Exit instead of retrying when the host is unreachable or disconnects
+    #[arg(long, conflicts_with = "reconnect")]
+    no_reconnect: bool,
+    /// Open the viewer window in full-screen mode
+    #[arg(long)]
+    fullscreen: bool,
+}
+
+#[derive(Args)]
+struct DemoArgs {
+    /// Window size in physical pixels as WIDTHxHEIGHT
+    #[arg(long, default_value = "960x540", value_parser = parse_size)]
+    size: (u32, u32),
+    /// Animation frame rate (1-120)
+    #[arg(long, default_value_t = 30, value_parser = value_parser!(u32).range(1..=120))]
+    fps: u32,
+}
+
+#[derive(Args)]
+struct AutostartArgs {
+    /// Show status, turn the login entry on, or turn it off
+    #[arg(value_enum, default_value_t = AutostartAction::Status)]
+    action: AutostartAction,
+    /// Extra options for `host` at login, after `--` (default when on: --bind 0.0.0.0 --hidden)
+    #[arg(last = true)]
+    host_args: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AutostartAction {
+    Status,
+    On,
+    Off,
+}
+
+fn parse_size(input: &str) -> Result<(u32, u32), String> {
+    let Some((width, height)) = input.split_once(['x', 'X']) else {
+        return Err("expected WIDTHxHEIGHT, for example 1920x1080".into());
+    };
+    let width: u32 = width
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid width {width:?}"))?;
+    let height: u32 = height
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid height {height:?}"))?;
+    if !(16..=8192).contains(&width) || !(16..=8192).contains(&height) {
+        return Err("width and height must be between 16 and 8192".into());
+    }
+    Ok((width, height))
+}
+
+fn main() -> std::process::ExitCode {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run(cli: Cli) -> Result<(), String> {
+    use std::time::Duration;
+
+    use rustunion::{demo, host, viewer};
+
+    match cli.command {
+        None => rustunion::settings_ui::show_settings_window(),
+        Some(Command::List) => {
+            let rows = host::list_sources()?;
+            println!("{:<18} {:<8} {:<11} TITLE", "ID", "KIND", "SIZE");
+            for row in rows {
+                let title = match &row.app {
+                    Some(app) if !app.is_empty() && !row.title.contains(app) => {
+                        format!("{} [{app}]", row.title)
+                    }
+                    _ => row.title,
+                };
+                println!(
+                    "{:<18} {:<8} {:<11} {}",
+                    row.id,
+                    row.kind.as_str(),
+                    format!("{}x{}", row.width, row.height),
+                    title
+                );
+            }
+            Ok(())
+        }
+        Some(Command::Host(args)) => {
+            if args.hidden {
+                rustunion::hide_console_window();
+            }
+            let options = host::HostOptions {
+                bind: args.bind,
+                port: args.port,
+                fps: args.fps,
+                bitrate_bps: args.bitrate_mbps.saturating_mul(1_000_000),
+                max_width: args.max_size.0,
+                max_height: args.max_size.1,
+                cursor: !args.no_cursor,
+                input: !args.no_input,
+                record_input: args.record_input,
+                software: args.software,
+                once: args.once,
+                code: args.code,
+            };
+            options.validate()?;
+            // Without a selector the host shares the primary display, ready for remote control.
+            let id = args
+                .id
+                .or_else(|| args.window.is_none().then(|| "monitor:0".to_string()));
+            let source = host::resolve_source(args.window.as_deref(), id.as_deref())?;
+            host::run_host(options, source)
+        }
+        Some(Command::View(args)) => {
+            let dir = rustunion::config::data_dir();
+            let (profile, used_saved) = rustunion::config::resolve_viewer_profile(
+                &dir,
+                args.address.as_deref(),
+                args.code.as_deref(),
+            )?;
+            if used_saved {
+                println!(
+                    "Using saved connection to {} ({}).",
+                    profile.address,
+                    if args.code.is_none() {
+                        "saved pairing code"
+                    } else {
+                        "saved address"
+                    }
+                );
+            }
+            let reconnect = if args.no_reconnect {
+                false
+            } else if args.headless {
+                args.reconnect
+            } else {
+                true
+            };
+            let options = viewer::ViewerOptions {
+                address: profile.address,
+                code: profile.code,
+                headless: args.headless,
+                exit_after_frames: args.exit_after_frames,
+                snapshot: args.snapshot,
+                software_decode: args.software,
+                timeout: if args.headless {
+                    args.timeout.map(Duration::from_secs)
+                } else {
+                    None
+                },
+                reconnect,
+                fullscreen: args.fullscreen,
+            };
+            viewer::run_viewer(options)
+        }
+        Some(Command::Demo(args)) => demo::run_demo(demo::DemoOptions {
+            width: args.size.0,
+            height: args.size.1,
+            fps: args.fps,
+        }),
+        Some(Command::Settings) => rustunion::settings_ui::show_settings_window(),
+        Some(Command::Autostart(args)) => run_autostart(args),
+    }
+}
+
+#[cfg(windows)]
+fn run_autostart(args: AutostartArgs) -> Result<(), String> {
+    use rustunion::autostart;
+
+    match args.action {
+        AutostartAction::Status => {
+            if !args.host_args.is_empty() {
+                return Err("host options are only used with `autostart on`".into());
+            }
+            let status = autostart::status()?;
+            match &status.command {
+                None => println!(
+                    "Autostart: off. Turn it on in the app settings (`rustunion settings`) or with `rustunion autostart on`."
+                ),
+                Some(_) if status.disabled_in_windows => println!(
+                    "Autostart: off. Turn it on in the app settings (`rustunion settings`) or with `rustunion autostart on`."
+                ),
+                Some(command) => {
+                    println!("Autostart: on.\nAt Windows login this runs: {command}");
+                }
+            }
+            Ok(())
+        }
+        AutostartAction::Off => {
+            if !args.host_args.is_empty() {
+                return Err("host options are only used with `autostart on`".into());
+            }
+            autostart::disable()?;
+            println!("Autostart turned off. The Windows login entry was removed.");
+            Ok(())
+        }
+        AutostartAction::On => {
+            let host_args = autostart::prepare_host_args(&args.host_args);
+            // Validate the stored command with the same parser the host uses at login.
+            let mut argv = vec!["rustunion".to_string(), "host".to_string()];
+            argv.extend(host_args.iter().cloned());
+            let parsed = Cli::try_parse_from(&argv)
+                .map_err(|e| format!("host options after `--` are not valid: {e}"))?;
+            if let Some(Command::Host(host)) = parsed.command
+                && let Some(code) = &host.code
+            {
+                rustunion::pairing::normalize_code(code)
+                    .map_err(|e| format!("--code after `--` is not valid: {e}"))?;
+            }
+            let command = autostart::enable(&host_args)?;
+            println!("Autostart turned on. At Windows login this runs:\n  {command}");
+            println!(
+                "Change it in the app settings (`rustunion settings`) or with `rustunion autostart off`."
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run(_cli: Cli) -> Result<(), String> {
+    Err(
+        "rustunion runs on Windows only (capture uses Windows Graphics Capture and Media Foundation)"
+            .into(),
+    )
+}

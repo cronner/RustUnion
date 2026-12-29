@@ -1,0 +1,160 @@
+//! Small helpers shared by the Windows host and viewer binaries.
+
+use std::io::ErrorKind;
+use std::sync::Arc;
+
+use kessel_video::{PixelFormat, VideoBackend, VideoFrame};
+
+use crate::secure::SecureError;
+
+/// Detaches this process from its console, used by `host --hidden` (the autostart mode). A
+/// terminal the process was started from keeps its window; only this process's own login
+/// console closes. A process without a console (for example one started by a service) is left
+/// unchanged.
+pub fn hide_console_window() {
+    use windows::Win32::System::Console::FreeConsole;
+    // SAFETY: FreeConsole only detaches this process from its own console. It takes no handles
+    // or buffers that must stay alive.
+    unsafe {
+        let _ = FreeConsole();
+    }
+}
+
+/// Opens the Windows capture/codec backend from `kessel-video`.
+pub fn system_backend() -> Result<Arc<dyn VideoBackend>, String> {
+    kessel_video::system(kessel_video::SystemConfig::default())
+        .map_err(|e| format!("Windows video backend unavailable: {e}"))
+}
+
+/// Error kinds that mean the TCP peer went away (used to end a session quietly).
+pub fn is_disconnect_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::TimedOut
+            | ErrorKind::NotConnected
+    )
+}
+
+/// True when a transport error means the peer closed or reset the connection.
+pub fn is_peer_gone(error: &SecureError) -> bool {
+    match error {
+        SecureError::PeerClosed => true,
+        SecureError::Io(e) => is_disconnect_kind(e.kind()),
+        _ => false,
+    }
+}
+
+/// Fits `frame_w` x `frame_h` into `max_w` x `max_h` and rounds to an even coded size the H.264
+/// encoder accepts. `fit_within` already keeps the aspect ratio and rounds to even; the clamp
+/// covers tiny windows and the 16..=8192 encoder limit.
+pub fn coded_size_for(frame_w: u32, frame_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let (w, h) = kessel_video::fit_within(
+        frame_w.max(16),
+        frame_h.max(16),
+        max_w.max(16),
+        max_h.max(16),
+    );
+    let even = |value: u32| (value & !1).clamp(16, 8192);
+    (even(w), even(h))
+}
+
+/// Fits a frame into a window and returns `(offset_x, offset_y, width, height)` of the drawn
+/// image inside the window. The image is centred with black bars where the aspect ratios differ.
+pub fn fit_rect(frame_w: u32, frame_h: u32, win_w: u32, win_h: u32) -> (u32, u32, u32, u32) {
+    if frame_w == 0 || frame_h == 0 || win_w == 0 || win_h == 0 {
+        return (0, 0, win_w, win_h);
+    }
+    let scale = (f64::from(win_w) / f64::from(frame_w)).min(f64::from(win_h) / f64::from(frame_h));
+    let dw = ((f64::from(frame_w) * scale).round() as u32).clamp(1, win_w);
+    let dh = ((f64::from(frame_h) * scale).round() as u32).clamp(1, win_h);
+    ((win_w - dw) / 2, (win_h - dh) / 2, dw, dh)
+}
+
+/// Initial viewer window size: fits the streamed size into a comfortable box while keeping the
+/// aspect ratio, never smaller than a usable window.
+pub fn viewer_window_size(stream_w: u32, stream_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let (w, h) =
+        kessel_video::fit_within(stream_w.max(2), stream_h.max(2), max_w.max(2), max_h.max(2));
+    (w.max(2), h.max(2))
+}
+
+/// Truncates a string to at most `max_bytes` bytes without splitting a UTF-8 character.
+pub fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+/// Converts a decoded CPU frame (BGRA or RGBA) into tightly packed RGBA pixels for a PNG.
+pub fn frame_to_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), String> {
+    let planes = frame
+        .planes()
+        .ok_or_else(|| "decoded frame has no CPU planes".to_string())?;
+    let (width, height) = (frame.width, frame.height);
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    match planes.format {
+        PixelFormat::Bgra => {
+            for y in 0..height {
+                let row = planes.row(0, y as usize, width, height);
+                for px in row.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+        }
+        PixelFormat::Rgba => {
+            for y in 0..height {
+                let row = planes.row(0, y as usize, width, height);
+                for px in row.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "unexpected decoded pixel format {other:?} (expected BGRA or RGBA)"
+            ));
+        }
+    }
+    Ok((width, height, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coded_size_is_even_and_clamped() {
+        assert_eq!(coded_size_for(1279, 719, 1920, 1080), (1278, 718));
+        assert_eq!(coded_size_for(960, 540, 1920, 1080), (960, 540));
+        assert_eq!(coded_size_for(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(coded_size_for(3, 3, 1920, 1080), (16, 16));
+        assert_eq!(coded_size_for(171, 93, 100, 100), (100, 54));
+    }
+
+    #[test]
+    fn fit_rect_letterboxes_and_fills() {
+        assert_eq!(fit_rect(4, 2, 60, 20), (10, 0, 40, 20));
+        assert_eq!(fit_rect(2, 4, 20, 20), (5, 0, 10, 20));
+        assert_eq!(fit_rect(16, 9, 1280, 720), (0, 0, 1280, 720));
+        assert_eq!(fit_rect(16, 9, 1280, 1024), (0, 152, 1280, 720));
+        assert_eq!(fit_rect(0, 9, 100, 50), (0, 0, 100, 50));
+    }
+
+    #[test]
+    fn truncate_keeps_utf8_boundaries() {
+        assert_eq!(truncate_utf8("abc", 5), "abc");
+        assert_eq!(truncate_utf8("abcdef", 4), "abcd");
+        assert_eq!(truncate_utf8("ååå", 4), "åå");
+        assert_eq!(truncate_utf8("ååå", 3), "å");
+        assert_eq!(truncate_utf8("ååå", 1), "");
+    }
+}

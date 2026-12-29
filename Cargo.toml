@@ -1,0 +1,54 @@
+[package]
+name = "rustunion"
+description = "Windows remote desktop in Rust: screen streaming, remote mouse and keyboard control and automatic reconnect"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/cronner/RustUnion"
+
+[lib]
+name = "rustunion"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustunion"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.4.11", features = ["derive"] }
+env_logger = "0.11.3"
+getrandom = "0.3.4"
+log = "0.4.20"
+png = "0.17.16"
+sha2 = "0.10.9"
+snow = "0.10.3"
+thiserror = "2.0.0"
+
+[target.'cfg(windows)'.dependencies]
+kessel-video = { version = "0.1.10", default-features = false, features = ["windows"] }
+softbuffer = "0.4.8"
+windows = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winit = "0.30.13"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = true
+panic = "abort"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

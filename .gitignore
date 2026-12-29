@@ -1,0 +1,8 @@
+/target
+/dist
+.idea/
+.vs/
+.vscode/
+.direnv/
+*.pem
+*.csr

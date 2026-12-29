@@ -1,0 +1,1192 @@
+//! Wire format carried inside the encrypted window-stream connection.
+//!
+//! Every message is a small big-endian binary record. H.264 access units are split into chunks
+//! that fit one Noise transport message (at most 60,000 bytes of payload plus header) and put
+//! back together on the receiving side. The protocol is independent of TCP and stays versioned
+//! through [`PROTOCOL_VERSION`] in [`StreamInfo`].
+
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+/// Version sent in [`StreamInfo`].
+pub const PROTOCOL_VERSION: u16 = 2;
+/// Largest H.264 payload in one [`VideoChunk`] (fits a Noise message with room to spare).
+pub const MAX_CHUNK_DATA: usize = 60_000;
+/// Largest access unit accepted from or sent to a peer.
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Largest window title in bytes.
+pub const MAX_TITLE_LEN: usize = 512;
+/// Smallest coded width or height allowed by the H.264 encoder.
+pub const MIN_DIMENSION: u16 = 16;
+/// Largest coded width or height accepted by the pipeline.
+pub const MAX_DIMENSION: u16 = 8192;
+/// Frames per second must be in `1..=240`.
+pub const MAX_FPS: u8 = 240;
+
+/// How often each side sends a keepalive when it has nothing else to send.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+/// A peer that sends nothing for this long is treated as gone.
+pub const PEER_TIMEOUT: Duration = Duration::from_secs(8);
+
+const TAG_STREAM_INFO: u8 = 1;
+const TAG_VIDEO_CHUNK: u8 = 2;
+const TAG_REQUEST_KEYFRAME: u8 = 3;
+const TAG_GOODBYE: u8 = 4;
+const TAG_POINTER_MOVE: u8 = 5;
+const TAG_POINTER_BUTTON: u8 = 6;
+const TAG_POINTER_SCROLL: u8 = 7;
+const TAG_KEY: u8 = 8;
+const TAG_INPUT_RESET: u8 = 9;
+const TAG_KEEP_ALIVE: u8 = 10;
+const FLAG_KEYFRAME: u8 = 0x01;
+const STREAM_FLAG_INPUT: u8 = 0x01;
+
+/// Errors from encoding, decoding or reassembling protocol messages.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// The message ended before all fields were read.
+    #[error("truncated message")]
+    Truncated,
+    /// Bytes were left over after the message.
+    #[error("message has {0} trailing bytes")]
+    TrailingBytes(usize),
+    /// The one-byte message tag is unknown.
+    #[error("unknown message tag {0}")]
+    UnknownTag(u8),
+    /// The peer speaks another protocol version.
+    #[error("unsupported protocol version {0} (this build uses {PROTOCOL_VERSION})")]
+    UnsupportedVersion(u16),
+    /// The peer uses a codec this build does not know.
+    #[error("unsupported codec id {0}")]
+    UnsupportedCodec(u8),
+    /// A field or flag has an invalid value.
+    #[error("invalid protocol value: {0}")]
+    Invalid(String),
+    /// A frame payload is empty.
+    #[error("video frame payload is empty")]
+    EmptyFrame,
+    /// A frame payload is larger than [`MAX_FRAME_SIZE`].
+    #[error("video frame is {0} bytes (max {MAX_FRAME_SIZE})")]
+    FrameTooLarge(usize),
+    /// A chunk payload is larger than [`MAX_CHUNK_DATA`].
+    #[error("video chunk is {0} bytes (max {MAX_CHUNK_DATA})")]
+    ChunkTooLarge(usize),
+    /// A chunk did not have the index that was expected next.
+    #[error("expected chunk {expected}, got {got}")]
+    UnexpectedChunk { expected: u16, got: u16 },
+    /// Chunks of two frames were interleaved.
+    #[error("chunk for frame {got} arrived while frame {expected} was incomplete")]
+    InterleavedFrame { expected: u32, got: u32 },
+    /// Chunks of one frame disagreed about its metadata.
+    #[error("video chunk metadata changed within one frame")]
+    InconsistentChunk,
+    /// A message exceeds the transport's single-message limit.
+    #[error("message is {0} bytes, too large for the transport")]
+    MessageTooLarge(usize),
+}
+
+/// Video codecs understood by this protocol version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    /// H.264 Annex B access units (SPS/PPS before every IDR).
+    H264,
+}
+
+impl Codec {
+    fn to_u8(self) -> u8 {
+        match self {
+            Codec::H264 => 1,
+        }
+    }
+
+    fn from_u8(value: u8) -> Result<Self, ProtocolError> {
+        match value {
+            1 => Ok(Codec::H264),
+            other => Err(ProtocolError::UnsupportedCodec(other)),
+        }
+    }
+}
+
+/// Mouse buttons forwarded from the viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MouseButton {
+    /// Left button.
+    Left,
+    /// Right button.
+    Right,
+    /// Middle (wheel) button.
+    Middle,
+    /// Back (X1) button.
+    Back,
+    /// Forward (X2) button.
+    Forward,
+}
+
+impl MouseButton {
+    fn to_u8(self) -> u8 {
+        match self {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 3,
+            MouseButton::Back => 4,
+            MouseButton::Forward => 5,
+        }
+    }
+
+    fn from_u8(value: u8) -> Result<Self, ProtocolError> {
+        match value {
+            1 => Ok(MouseButton::Left),
+            2 => Ok(MouseButton::Right),
+            3 => Ok(MouseButton::Middle),
+            4 => Ok(MouseButton::Back),
+            5 => Ok(MouseButton::Forward),
+            other => Err(ProtocolError::Invalid(format!(
+                "unknown mouse button {other}"
+            ))),
+        }
+    }
+
+    /// Lower-case name for logs and the input recorder.
+    pub fn name(self) -> &'static str {
+        match self {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+            MouseButton::Back => "back",
+            MouseButton::Forward => "forward",
+        }
+    }
+}
+
+/// What the viewer needs to know before the first video frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// Codec of every following [`VideoChunk`].
+    pub codec: Codec,
+    /// Coded width in pixels (even, 16 to 8192).
+    pub width: u16,
+    /// Coded height in pixels (even, 16 to 8192).
+    pub height: u16,
+    /// Coded frame rate.
+    pub fps: u8,
+    /// Whether the host accepts remote mouse and keyboard input.
+    pub input_enabled: bool,
+    /// Title shown in the viewer window.
+    pub title: String,
+}
+
+impl StreamInfo {
+    /// Builds and validates stream information.
+    pub fn new(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        title: impl Into<String>,
+    ) -> Result<Self, ProtocolError> {
+        let width = u16::try_from(width)
+            .map_err(|_| ProtocolError::Invalid(format!("width {width} out of range")))?;
+        let height = u16::try_from(height)
+            .map_err(|_| ProtocolError::Invalid(format!("height {height} out of range")))?;
+        let fps = u8::try_from(fps)
+            .map_err(|_| ProtocolError::Invalid(format!("fps {fps} out of range")))?;
+        let info = StreamInfo {
+            codec,
+            width,
+            height,
+            fps,
+            input_enabled: true,
+            title: title.into(),
+        };
+        info.validate()?;
+        Ok(info)
+    }
+
+    /// Sets whether the host accepts remote input (enabled for [`StreamInfo::new`]).
+    pub fn with_input(mut self, input_enabled: bool) -> Self {
+        self.input_enabled = input_enabled;
+        self
+    }
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.width < MIN_DIMENSION
+            || self.height < MIN_DIMENSION
+            || self.width > MAX_DIMENSION
+            || self.height > MAX_DIMENSION
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(ProtocolError::Invalid(format!(
+                "coded size {}x{} (even, {MIN_DIMENSION} to {MAX_DIMENSION})",
+                self.width, self.height
+            )));
+        }
+        if self.fps == 0 || self.fps > MAX_FPS {
+            return Err(ProtocolError::Invalid(format!(
+                "fps {} (1 to {MAX_FPS})",
+                self.fps
+            )));
+        }
+        if self.title.len() > MAX_TITLE_LEN {
+            return Err(ProtocolError::Invalid(format!(
+                "title is {} bytes (max {MAX_TITLE_LEN})",
+                self.title.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One piece of an H.264 access unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoChunk {
+    /// Monotonic frame number. All chunks of one frame carry the same id.
+    pub frame_id: u32,
+    /// Zero-based index of this chunk within the frame.
+    pub chunk_index: u16,
+    /// Number of chunks in this frame.
+    pub chunk_count: u16,
+    /// True for an IDR access unit.
+    pub keyframe: bool,
+    /// Coded width in pixels.
+    pub width: u16,
+    /// Coded height in pixels.
+    pub height: u16,
+    /// Capture timestamp from the host's monotonic clock, in microseconds.
+    pub capture_us: u64,
+    /// Part of the Annex B access unit.
+    pub data: Vec<u8>,
+}
+
+/// A complete decoded-on-the-wire frame assembled from [`VideoChunk`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedFrame {
+    /// Frame number from the host.
+    pub frame_id: u32,
+    /// True for an IDR access unit.
+    pub keyframe: bool,
+    /// Coded width in pixels.
+    pub width: u16,
+    /// Coded height in pixels.
+    pub height: u16,
+    /// Capture timestamp in microseconds.
+    pub capture_us: u64,
+    /// Complete Annex B access unit.
+    pub data: Vec<u8>,
+}
+
+/// One protocol message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// Stream parameters; always the first message from host to viewer.
+    StreamInfo(StreamInfo),
+    /// Part of a video frame.
+    VideoChunk(VideoChunk),
+    /// Viewer asks the host for an IDR frame.
+    RequestKeyframe,
+    /// Clean end of the stream.
+    Goodbye,
+    /// Moves the host pointer to a position in the video, normalized to `0..=65535`.
+    PointerMove {
+        /// Horizontal position in the video.
+        x: u16,
+        /// Vertical position in the video.
+        y: u16,
+    },
+    /// Presses or releases a mouse button at a normalized position in the video.
+    PointerButton {
+        /// Horizontal position in the video.
+        x: u16,
+        /// Vertical position in the video.
+        y: u16,
+        /// Button to press or release.
+        button: MouseButton,
+        /// True for press, false for release.
+        pressed: bool,
+    },
+    /// Scrolls the wheel at a normalized position in the video. Values use Windows wheel units
+    /// (120 per notch); positive vertical scrolls up.
+    PointerScroll {
+        /// Horizontal position in the video.
+        x: u16,
+        /// Vertical position in the video.
+        y: u16,
+        /// Horizontal wheel delta.
+        horizontal: i16,
+        /// Vertical wheel delta.
+        vertical: i16,
+    },
+    /// Presses or releases a key, identified by a Windows set-1 scan code. Extended keys use
+    /// `0xE0` in the high byte (for example `0xE04B` for Left Arrow).
+    Key {
+        /// Scan code.
+        scancode: u16,
+        /// True for press, false for release.
+        pressed: bool,
+    },
+    /// Releases every key and mouse button the viewer may have left pressed.
+    InputReset,
+    /// Keeps the connection alive when there is no video or input to send.
+    KeepAlive,
+}
+
+/// True for a set-1 scan code this protocol can carry: a non-zero low byte and a high byte of
+/// `0x00` or `0xE0` (extended).
+fn valid_scancode(scancode: u16) -> bool {
+    let low = scancode & 0xff;
+    let high = scancode >> 8;
+    low != 0 && (high == 0 || high == 0xE0)
+}
+
+fn put_i16(out: &mut Vec<u8>, value: i16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_flag(out: &mut Vec<u8>, value: bool) {
+    out.push(u8::from(value));
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
+        let end = self.pos.checked_add(n).ok_or(ProtocolError::Truncated)?;
+        if end > self.bytes.len() {
+            return Err(ProtocolError::Truncated);
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, ProtocolError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, ProtocolError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, ProtocolError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, ProtocolError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn finish(&self) -> Result<(), ProtocolError> {
+        let left = self.bytes.len().saturating_sub(self.pos);
+        if left != 0 {
+            return Err(ProtocolError::TrailingBytes(left));
+        }
+        Ok(())
+    }
+}
+
+fn validate_video_chunk(chunk: &VideoChunk) -> Result<(), ProtocolError> {
+    if chunk.chunk_count == 0 {
+        return Err(ProtocolError::Invalid("chunk_count is 0".into()));
+    }
+    if chunk.chunk_index >= chunk.chunk_count {
+        return Err(ProtocolError::Invalid(format!(
+            "chunk index {} is not below chunk count {}",
+            chunk.chunk_index, chunk.chunk_count
+        )));
+    }
+    let max_chunks = MAX_FRAME_SIZE.div_ceil(MAX_CHUNK_DATA);
+    if usize::from(chunk.chunk_count) > max_chunks {
+        return Err(ProtocolError::Invalid(format!(
+            "chunk count {} exceeds {max_chunks}",
+            chunk.chunk_count
+        )));
+    }
+    if chunk.data.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if chunk.data.len() > MAX_CHUNK_DATA {
+        return Err(ProtocolError::ChunkTooLarge(chunk.data.len()));
+    }
+    let dimensions_ok =
+        |v: u16| (MIN_DIMENSION..=MAX_DIMENSION).contains(&v) && v.is_multiple_of(2);
+    if !dimensions_ok(chunk.width) || !dimensions_ok(chunk.height) {
+        return Err(ProtocolError::Invalid(format!(
+            "frame size {}x{}",
+            chunk.width, chunk.height
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes one message. The result fits a single Noise transport message.
+pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
+    let mut out = Vec::new();
+    match message {
+        Message::StreamInfo(info) => {
+            info.validate()?;
+            let title = info.title.as_bytes();
+            let len = u16::try_from(title.len())
+                .map_err(|_| ProtocolError::Invalid("title too long".into()))?;
+            out.push(TAG_STREAM_INFO);
+            put_u16(&mut out, PROTOCOL_VERSION);
+            out.push(info.codec.to_u8());
+            put_u16(&mut out, info.width);
+            put_u16(&mut out, info.height);
+            out.push(info.fps);
+            out.push(if info.input_enabled {
+                STREAM_FLAG_INPUT
+            } else {
+                0
+            });
+            put_u16(&mut out, len);
+            out.extend_from_slice(title);
+        }
+        Message::VideoChunk(chunk) => {
+            validate_video_chunk(chunk)?;
+            let len = u16::try_from(chunk.data.len())
+                .map_err(|_| ProtocolError::ChunkTooLarge(chunk.data.len()))?;
+            out.push(TAG_VIDEO_CHUNK);
+            put_u32(&mut out, chunk.frame_id);
+            put_u16(&mut out, chunk.chunk_index);
+            put_u16(&mut out, chunk.chunk_count);
+            out.push(if chunk.keyframe { FLAG_KEYFRAME } else { 0 });
+            put_u16(&mut out, chunk.width);
+            put_u16(&mut out, chunk.height);
+            put_u64(&mut out, chunk.capture_us);
+            put_u16(&mut out, len);
+            out.extend_from_slice(&chunk.data);
+        }
+        Message::RequestKeyframe => out.push(TAG_REQUEST_KEYFRAME),
+        Message::Goodbye => out.push(TAG_GOODBYE),
+        Message::PointerMove { x, y } => {
+            out.push(TAG_POINTER_MOVE);
+            put_u16(&mut out, *x);
+            put_u16(&mut out, *y);
+        }
+        Message::PointerButton {
+            x,
+            y,
+            button,
+            pressed,
+        } => {
+            out.push(TAG_POINTER_BUTTON);
+            put_u16(&mut out, *x);
+            put_u16(&mut out, *y);
+            out.push(button.to_u8());
+            put_flag(&mut out, *pressed);
+        }
+        Message::PointerScroll {
+            x,
+            y,
+            horizontal,
+            vertical,
+        } => {
+            out.push(TAG_POINTER_SCROLL);
+            put_u16(&mut out, *x);
+            put_u16(&mut out, *y);
+            put_i16(&mut out, *horizontal);
+            put_i16(&mut out, *vertical);
+        }
+        Message::Key { scancode, pressed } => {
+            if !valid_scancode(*scancode) {
+                return Err(ProtocolError::Invalid(format!(
+                    "scan code 0x{scancode:04x}"
+                )));
+            }
+            out.push(TAG_KEY);
+            put_u16(&mut out, *scancode);
+            put_flag(&mut out, *pressed);
+        }
+        Message::InputReset => out.push(TAG_INPUT_RESET),
+        Message::KeepAlive => out.push(TAG_KEEP_ALIVE),
+    }
+    if out.len() > MAX_CHUNK_DATA + 64 {
+        return Err(ProtocolError::MessageTooLarge(out.len()));
+    }
+    Ok(out)
+}
+
+/// Decodes and validates one message.
+pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
+    if bytes.len() > MAX_CHUNK_DATA + 64 {
+        return Err(ProtocolError::MessageTooLarge(bytes.len()));
+    }
+    let mut reader = Reader::new(bytes);
+    let tag = reader.u8()?;
+    let message = match tag {
+        TAG_STREAM_INFO => {
+            let version = reader.u16()?;
+            if version != PROTOCOL_VERSION {
+                return Err(ProtocolError::UnsupportedVersion(version));
+            }
+            let codec = Codec::from_u8(reader.u8()?)?;
+            let width = reader.u16()?;
+            let height = reader.u16()?;
+            let fps = reader.u8()?;
+            let flags = reader.u8()?;
+            if flags & !STREAM_FLAG_INPUT != 0 {
+                return Err(ProtocolError::Invalid(format!(
+                    "unknown stream flags 0x{flags:02x}"
+                )));
+            }
+            let title_len = usize::from(reader.u16()?);
+            if title_len > MAX_TITLE_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "title is {title_len} bytes (max {MAX_TITLE_LEN})"
+                )));
+            }
+            let title_bytes = reader.take(title_len)?;
+            let title = String::from_utf8(title_bytes.to_vec())
+                .map_err(|_| ProtocolError::Invalid("title is not UTF-8".into()))?;
+            let info = StreamInfo {
+                codec,
+                width,
+                height,
+                fps,
+                input_enabled: flags & STREAM_FLAG_INPUT != 0,
+                title,
+            };
+            info.validate()?;
+            Message::StreamInfo(info)
+        }
+        TAG_VIDEO_CHUNK => {
+            let frame_id = reader.u32()?;
+            let chunk_index = reader.u16()?;
+            let chunk_count = reader.u16()?;
+            let flags = reader.u8()?;
+            if flags & !FLAG_KEYFRAME != 0 {
+                return Err(ProtocolError::Invalid(format!(
+                    "unknown chunk flags 0x{flags:02x}"
+                )));
+            }
+            let width = reader.u16()?;
+            let height = reader.u16()?;
+            let capture_us = reader.u64()?;
+            let len = usize::from(reader.u16()?);
+            let data = reader.take(len)?.to_vec();
+            let chunk = VideoChunk {
+                frame_id,
+                chunk_index,
+                chunk_count,
+                keyframe: flags & FLAG_KEYFRAME != 0,
+                width,
+                height,
+                capture_us,
+                data,
+            };
+            validate_video_chunk(&chunk)?;
+            Message::VideoChunk(chunk)
+        }
+        TAG_REQUEST_KEYFRAME => Message::RequestKeyframe,
+        TAG_GOODBYE => Message::Goodbye,
+        TAG_POINTER_MOVE => Message::PointerMove {
+            x: reader.u16()?,
+            y: reader.u16()?,
+        },
+        TAG_POINTER_BUTTON => {
+            let x = reader.u16()?;
+            let y = reader.u16()?;
+            let button = MouseButton::from_u8(reader.u8()?)?;
+            let pressed = read_flag(&mut reader)?;
+            Message::PointerButton {
+                x,
+                y,
+                button,
+                pressed,
+            }
+        }
+        TAG_POINTER_SCROLL => {
+            let x = reader.u16()?;
+            let y = reader.u16()?;
+            let horizontal = i16::from_be_bytes([reader.u8()?, reader.u8()?]);
+            let vertical = i16::from_be_bytes([reader.u8()?, reader.u8()?]);
+            Message::PointerScroll {
+                x,
+                y,
+                horizontal,
+                vertical,
+            }
+        }
+        TAG_KEY => {
+            let scancode = reader.u16()?;
+            if !valid_scancode(scancode) {
+                return Err(ProtocolError::Invalid(format!(
+                    "scan code 0x{scancode:04x}"
+                )));
+            }
+            let pressed = read_flag(&mut reader)?;
+            Message::Key { scancode, pressed }
+        }
+        TAG_INPUT_RESET => Message::InputReset,
+        TAG_KEEP_ALIVE => Message::KeepAlive,
+        other => return Err(ProtocolError::UnknownTag(other)),
+    };
+    reader.finish()?;
+    Ok(message)
+}
+
+fn read_flag(reader: &mut Reader<'_>) -> Result<bool, ProtocolError> {
+    match reader.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(ProtocolError::Invalid(format!(
+            "boolean flag {other} is not 0 or 1"
+        ))),
+    }
+}
+
+/// Tracks keepalive sending and peer silence on one connection.
+#[derive(Clone, Copy, Debug)]
+pub struct Liveness {
+    last_received: Instant,
+    last_sent: Instant,
+    interval: Duration,
+    timeout: Duration,
+}
+
+impl Liveness {
+    /// Starts with the production keepalive interval and peer timeout.
+    pub fn new(now: Instant) -> Self {
+        Liveness::with_timings(now, KEEPALIVE_INTERVAL, PEER_TIMEOUT)
+    }
+
+    /// Starts with explicit timings (tests use short durations).
+    pub fn with_timings(now: Instant, interval: Duration, timeout: Duration) -> Self {
+        Liveness {
+            last_received: now,
+            last_sent: now,
+            interval,
+            timeout,
+        }
+    }
+
+    /// Records that any message arrived from the peer.
+    pub fn mark_received(&mut self, now: Instant) {
+        self.last_received = now;
+    }
+
+    /// True when this side should send a keepalive now.
+    pub fn keepalive_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_sent) >= self.interval
+    }
+
+    /// Records that a keepalive was sent.
+    pub fn mark_sent(&mut self, now: Instant) {
+        self.last_sent = now;
+    }
+
+    /// True when the peer has been silent for longer than the timeout.
+    pub fn peer_dead(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_received) > self.timeout
+    }
+}
+
+/// Metadata shared by all chunks of one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMeta {
+    /// Monotonic frame number.
+    pub frame_id: u32,
+    /// True for an IDR access unit.
+    pub keyframe: bool,
+    /// Capture timestamp in microseconds.
+    pub capture_us: u64,
+    /// Coded width in pixels.
+    pub width: u16,
+    /// Coded height in pixels.
+    pub height: u16,
+}
+
+/// Splits one access unit into encoded [`Message::VideoChunk`] messages.
+pub fn encode_frame_chunks(meta: &FrameMeta, data: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    if data.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if data.len() > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(data.len()));
+    }
+    let chunk_count = data.len().div_ceil(MAX_CHUNK_DATA);
+    let chunk_count_u16 =
+        u16::try_from(chunk_count).map_err(|_| ProtocolError::FrameTooLarge(data.len()))?;
+    let mut out = Vec::with_capacity(chunk_count);
+    for (index, piece) in data.chunks(MAX_CHUNK_DATA).enumerate() {
+        let message = Message::VideoChunk(VideoChunk {
+            frame_id: meta.frame_id,
+            chunk_index: index as u16,
+            chunk_count: chunk_count_u16,
+            keyframe: meta.keyframe,
+            width: meta.width,
+            height: meta.height,
+            capture_us: meta.capture_us,
+            data: piece.to_vec(),
+        });
+        out.push(encode_message(&message)?);
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct PartialFrame {
+    frame_id: u32,
+    keyframe: bool,
+    width: u16,
+    height: u16,
+    capture_us: u64,
+    chunk_count: u16,
+    next_index: u16,
+    data: Vec<u8>,
+}
+
+/// Reassembles [`VideoChunk`]s into complete frames. TCP preserves order, so chunks of one frame
+/// must arrive in order and no other frame may interleave.
+#[derive(Debug, Default)]
+pub struct FrameAssembler {
+    current: Option<PartialFrame>,
+}
+
+impl FrameAssembler {
+    /// A fresh assembler with no partial frame.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds one chunk. Returns the complete frame when the last chunk arrived.
+    pub fn push(&mut self, chunk: VideoChunk) -> Result<Option<CompletedFrame>, ProtocolError> {
+        validate_video_chunk(&chunk)?;
+        if let Some(partial) = &mut self.current {
+            if chunk.frame_id != partial.frame_id {
+                return Err(ProtocolError::InterleavedFrame {
+                    expected: partial.frame_id,
+                    got: chunk.frame_id,
+                });
+            }
+            if chunk.chunk_count != partial.chunk_count
+                || chunk.keyframe != partial.keyframe
+                || chunk.width != partial.width
+                || chunk.height != partial.height
+                || chunk.capture_us != partial.capture_us
+            {
+                return Err(ProtocolError::InconsistentChunk);
+            }
+            if chunk.chunk_index != partial.next_index {
+                return Err(ProtocolError::UnexpectedChunk {
+                    expected: partial.next_index,
+                    got: chunk.chunk_index,
+                });
+            }
+            if partial.data.len() + chunk.data.len() > MAX_FRAME_SIZE {
+                return Err(ProtocolError::FrameTooLarge(
+                    partial.data.len() + chunk.data.len(),
+                ));
+            }
+            partial.data.extend_from_slice(&chunk.data);
+            partial.next_index += 1;
+            if partial.next_index == partial.chunk_count {
+                let done = self.current.take().expect("partial frame exists");
+                return Ok(Some(CompletedFrame {
+                    frame_id: done.frame_id,
+                    keyframe: done.keyframe,
+                    width: done.width,
+                    height: done.height,
+                    capture_us: done.capture_us,
+                    data: done.data,
+                }));
+            }
+            return Ok(None);
+        }
+
+        if chunk.chunk_index != 0 {
+            return Err(ProtocolError::UnexpectedChunk {
+                expected: 0,
+                got: chunk.chunk_index,
+            });
+        }
+        let partial = PartialFrame {
+            frame_id: chunk.frame_id,
+            keyframe: chunk.keyframe,
+            width: chunk.width,
+            height: chunk.height,
+            capture_us: chunk.capture_us,
+            chunk_count: chunk.chunk_count,
+            next_index: 1,
+            data: chunk.data,
+        };
+        if partial.next_index == partial.chunk_count {
+            let done = partial;
+            return Ok(Some(CompletedFrame {
+                frame_id: done.frame_id,
+                keyframe: done.keyframe,
+                width: done.width,
+                height: done.height,
+                capture_us: done.capture_us,
+                data: done.data,
+            }));
+        }
+        if partial.data.len() > MAX_FRAME_SIZE {
+            return Err(ProtocolError::FrameTooLarge(partial.data.len()));
+        }
+        self.current = Some(partial);
+        Ok(None)
+    }
+
+    /// True while a frame is incomplete.
+    pub fn has_partial(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_info() -> StreamInfo {
+        StreamInfo::new(Codec::H264, 1280, 720, 30, "Demo — vindue").unwrap()
+    }
+
+    #[test]
+    fn stream_info_roundtrip() {
+        let info = sample_info();
+        assert!(info.input_enabled);
+        let bytes = encode_message(&Message::StreamInfo(info.clone())).unwrap();
+        assert_eq!(decode_message(&bytes).unwrap(), Message::StreamInfo(info));
+        let view_only = sample_info().with_input(false);
+        let bytes = encode_message(&Message::StreamInfo(view_only.clone())).unwrap();
+        assert_eq!(
+            decode_message(&bytes).unwrap(),
+            Message::StreamInfo(view_only)
+        );
+    }
+
+    #[test]
+    fn control_messages_roundtrip() {
+        for message in [
+            Message::RequestKeyframe,
+            Message::Goodbye,
+            Message::KeepAlive,
+            Message::InputReset,
+        ] {
+            let bytes = encode_message(&message).unwrap();
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn input_messages_roundtrip_and_validate() {
+        let messages = [
+            Message::PointerMove { x: 0, y: 65535 },
+            Message::PointerMove { x: 32768, y: 1234 },
+            Message::PointerButton {
+                x: 4000,
+                y: 5000,
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            Message::PointerButton {
+                x: 4000,
+                y: 5000,
+                button: MouseButton::Forward,
+                pressed: false,
+            },
+            Message::PointerScroll {
+                x: 100,
+                y: 200,
+                horizontal: -120,
+                vertical: 360,
+            },
+            Message::Key {
+                scancode: 0x001e,
+                pressed: true,
+            },
+            Message::Key {
+                scancode: 0xE04B,
+                pressed: false,
+            },
+        ];
+        for message in messages {
+            let bytes = encode_message(&message).unwrap();
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        for bad in [
+            Message::Key {
+                scancode: 0,
+                pressed: true,
+            },
+            Message::Key {
+                scancode: 0x0100,
+                pressed: false,
+            },
+            Message::Key {
+                scancode: 0x1234,
+                pressed: true,
+            },
+        ] {
+            assert!(matches!(
+                encode_message(&bad),
+                Err(ProtocolError::Invalid(_))
+            ));
+        }
+        // A corrupt button number and a non-boolean flag are rejected on decode.
+        let mut bad_button = encode_message(&Message::PointerButton {
+            x: 1,
+            y: 2,
+            button: MouseButton::Left,
+            pressed: true,
+        })
+        .unwrap();
+        bad_button[5] = 9;
+        assert!(matches!(
+            decode_message(&bad_button),
+            Err(ProtocolError::Invalid(_))
+        ));
+        let mut bad_flag = encode_message(&Message::Key {
+            scancode: 0x001e,
+            pressed: true,
+        })
+        .unwrap();
+        *bad_flag.last_mut().unwrap() = 2;
+        assert!(matches!(
+            decode_message(&bad_flag),
+            Err(ProtocolError::Invalid(_))
+        ));
+        let mut bad_stream_flag = encode_message(&Message::StreamInfo(sample_info())).unwrap();
+        // tag(1) + version(2) + codec(1) + width(2) + height(2) + fps(1) = offset 9
+        bad_stream_flag[9] = 0x80;
+        assert!(matches!(
+            decode_message(&bad_stream_flag),
+            Err(ProtocolError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn liveness_tracks_keepalives_and_peer_silence() {
+        let start = Instant::now();
+        let mut live = Liveness::with_timings(
+            start,
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        );
+        assert!(!live.keepalive_due(start + Duration::from_millis(99)));
+        assert!(live.keepalive_due(start + Duration::from_millis(100)));
+        let sent = start + Duration::from_millis(100);
+        live.mark_sent(sent);
+        assert!(!live.keepalive_due(sent + Duration::from_millis(99)));
+        assert!(!live.peer_dead(start + Duration::from_millis(300)));
+        assert!(live.peer_dead(start + Duration::from_millis(301)));
+        let heard = start + Duration::from_millis(250);
+        live.mark_received(heard);
+        assert!(!live.peer_dead(heard + Duration::from_millis(300)));
+        assert!(live.peer_dead(heard + Duration::from_millis(301)));
+    }
+
+    #[test]
+    fn stream_info_validation() {
+        assert!(StreamInfo::new(Codec::H264, 1280, 720, 30, "x").is_ok());
+        assert!(StreamInfo::new(Codec::H264, 1279, 720, 30, "x").is_err());
+        assert!(StreamInfo::new(Codec::H264, 14, 16, 30, "x").is_err());
+        assert!(StreamInfo::new(Codec::H264, 1280, 720, 0, "x").is_err());
+        assert!(
+            StreamInfo::new(Codec::H264, 1280, 720, 30, "x".repeat(MAX_TITLE_LEN + 1)).is_err()
+        );
+        assert!(decode_message(&[]).is_err());
+        assert!(decode_message(&[TAG_STREAM_INFO]).is_err());
+        let mut bad_version = encode_message(&Message::StreamInfo(sample_info())).unwrap();
+        bad_version[1..3].copy_from_slice(&3u16.to_be_bytes());
+        assert_eq!(
+            decode_message(&bad_version),
+            Err(ProtocolError::UnsupportedVersion(3))
+        );
+        assert_eq!(
+            decode_message(&[TAG_REQUEST_KEYFRAME, 0]),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+        assert_eq!(decode_message(&[99]), Err(ProtocolError::UnknownTag(99)));
+    }
+
+    #[test]
+    fn video_chunk_roundtrip_and_validation() {
+        let chunk = VideoChunk {
+            frame_id: 42,
+            chunk_index: 1,
+            chunk_count: 3,
+            keyframe: true,
+            width: 1280,
+            height: 720,
+            capture_us: 123_456_789,
+            data: vec![1, 2, 3, 4, 5],
+        };
+        let bytes = encode_message(&Message::VideoChunk(chunk.clone())).unwrap();
+        assert_eq!(decode_message(&bytes).unwrap(), Message::VideoChunk(chunk));
+
+        let mut bad = vec![TAG_VIDEO_CHUNK];
+        bad.extend_from_slice(&1u32.to_be_bytes()); // frame id
+        bad.extend_from_slice(&1u16.to_be_bytes()); // chunk index
+        bad.extend_from_slice(&1u16.to_be_bytes()); // chunk count (index >= count)
+        bad.push(0);
+        bad.extend_from_slice(&1280u16.to_be_bytes());
+        bad.extend_from_slice(&720u16.to_be_bytes());
+        bad.extend_from_slice(&0u64.to_be_bytes());
+        bad.extend_from_slice(&1u16.to_be_bytes());
+        bad.push(9);
+        assert!(decode_message(&bad).is_err());
+    }
+
+    #[test]
+    fn single_chunk_frame_roundtrip() {
+        let meta = FrameMeta {
+            frame_id: 7,
+            keyframe: true,
+            capture_us: 99,
+            width: 640,
+            height: 360,
+        };
+        let data = vec![0xab; 1000];
+        let messages = encode_frame_chunks(&meta, &data).unwrap();
+        assert_eq!(messages.len(), 1);
+        let mut assembler = FrameAssembler::new();
+        let Message::VideoChunk(chunk) = decode_message(&messages[0]).unwrap() else {
+            panic!("expected video chunk");
+        };
+        let frame = assembler.push(chunk).unwrap().expect("complete frame");
+        assert_eq!(frame.frame_id, 7);
+        assert!(frame.keyframe);
+        assert_eq!(frame.capture_us, 99);
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert_eq!(frame.data, data);
+        assert!(!assembler.has_partial());
+    }
+
+    #[test]
+    fn multi_chunk_frame_roundtrip() {
+        let meta = FrameMeta {
+            frame_id: 1234,
+            keyframe: false,
+            capture_us: 987_654_321,
+            width: 1920,
+            height: 1080,
+        };
+        let data: Vec<u8> = (0..(MAX_CHUNK_DATA * 2 + 12345))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let messages = encode_frame_chunks(&meta, &data).unwrap();
+        assert_eq!(messages.len(), 3);
+        let mut assembler = FrameAssembler::new();
+        let mut completed = None;
+        for (i, bytes) in messages.iter().enumerate() {
+            assert!(bytes.len() <= 64 + MAX_CHUNK_DATA);
+            let Message::VideoChunk(chunk) = decode_message(bytes).unwrap() else {
+                panic!("expected video chunk");
+            };
+            assert_eq!(chunk.chunk_index, i as u16);
+            let result = assembler.push(chunk).unwrap();
+            if i < 2 {
+                assert!(result.is_none());
+                assert!(assembler.has_partial());
+            } else {
+                completed = result;
+            }
+        }
+        let frame = completed.expect("complete frame");
+        assert_eq!(frame.frame_id, meta.frame_id);
+        assert!(!frame.keyframe);
+        assert_eq!(frame.capture_us, meta.capture_us);
+        assert_eq!(frame.data, data);
+        assert!(!assembler.has_partial());
+    }
+
+    #[test]
+    fn assembler_rejects_bad_sequences() {
+        let chunk = |frame_id, chunk_index, chunk_count| VideoChunk {
+            frame_id,
+            chunk_index,
+            chunk_count,
+            keyframe: false,
+            width: 640,
+            height: 360,
+            capture_us: 1,
+            data: vec![1, 2, 3],
+        };
+        let mut assembler = FrameAssembler::new();
+        assert_eq!(
+            assembler.push(chunk(1, 1, 2)),
+            Err(ProtocolError::UnexpectedChunk {
+                expected: 0,
+                got: 1
+            })
+        );
+        assert!(assembler.push(chunk(1, 0, 2)).unwrap().is_none());
+        assert_eq!(
+            assembler.push(chunk(2, 1, 2)),
+            Err(ProtocolError::InterleavedFrame {
+                expected: 1,
+                got: 2
+            })
+        );
+        let mut other_meta = chunk(1, 1, 2);
+        other_meta.keyframe = true;
+        assert_eq!(
+            assembler.push(other_meta),
+            Err(ProtocolError::InconsistentChunk)
+        );
+        assert!(assembler.push(chunk(1, 1, 2)).unwrap().is_some());
+
+        let mut second = FrameAssembler::new();
+        assert!(second.push(chunk(7, 0, 2)).unwrap().is_none());
+        assert_eq!(
+            second.push(chunk(7, 0, 2)),
+            Err(ProtocolError::UnexpectedChunk {
+                expected: 1,
+                got: 0
+            })
+        );
+        assert_eq!(
+            encode_frame_chunks(
+                &FrameMeta {
+                    frame_id: 0,
+                    keyframe: false,
+                    capture_us: 0,
+                    width: 640,
+                    height: 360
+                },
+                &[]
+            ),
+            Err(ProtocolError::EmptyFrame)
+        );
+        assert_eq!(
+            encode_frame_chunks(
+                &FrameMeta {
+                    frame_id: 0,
+                    keyframe: false,
+                    capture_us: 0,
+                    width: 640,
+                    height: 360
+                },
+                &vec![0u8; MAX_FRAME_SIZE + 1]
+            ),
+            Err(ProtocolError::FrameTooLarge(MAX_FRAME_SIZE + 1))
+        );
+    }
+}

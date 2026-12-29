@@ -1,0 +1,458 @@
+//! Encrypted and authenticated transport for the window stream.
+//!
+//! The TCP connection carries Noise protocol messages (`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`)
+//! with a 32-bit big-endian length prefix per ciphertext. Both sides know the pairing code, so
+//! the pre-shared key authenticates the handshake and every later frame is encrypted. There are
+//! no long-term keys and no forward secrecy beyond the ephemeral handshake keys.
+
+use snow::{Builder, HandshakeState, TransportState};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+/// Largest Noise message, including the 16-byte authentication tag.
+pub const MAX_NOISE_MESSAGE: usize = 65_535;
+/// How long the streaming read waits for bytes before returning "no message yet".
+pub const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(1);
+/// How long a blocking write may take before the peer is considered gone.
+pub const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for one direction of the handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+const TAG_LEN: usize = 16;
+
+/// Errors from the encrypted transport.
+#[derive(Debug, Error)]
+pub enum SecureError {
+    /// The TCP connection failed or was closed unexpectedly.
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// The Noise implementation reported an error.
+    #[error("Noise error: {0}")]
+    Noise(String),
+    /// The Noise handshake failed (normally a wrong pairing code).
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    /// One plaintext message does not fit a single Noise message.
+    #[error("message is too large for one Noise message ({0} bytes)")]
+    MessageTooLarge(usize),
+    /// The peer closed the TCP connection.
+    #[error("peer closed the connection")]
+    PeerClosed,
+    /// A frame header or payload was invalid.
+    #[error("invalid encrypted frame: {0}")]
+    InvalidData(String),
+}
+
+fn noise_error(error: snow::Error) -> SecureError {
+    SecureError::Noise(error.to_string())
+}
+
+fn handshake_state(psk: &[u8; 32], initiator: bool) -> Result<HandshakeState, SecureError> {
+    let params = NOISE_PATTERN
+        .parse()
+        .map_err(|e: snow::Error| SecureError::Noise(e.to_string()))?;
+    let builder = Builder::new(params).psk(0, psk).map_err(noise_error)?;
+    if initiator {
+        builder.build_initiator().map_err(noise_error)
+    } else {
+        builder.build_responder().map_err(noise_error)
+    }
+}
+
+fn configure_handshake(stream: &TcpStream) -> Result<(), SecureError> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    Ok(())
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, SecureError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| SecureError::Handshake("handshake timed out".into()))
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> Result<(), SecureError> {
+    let mut written = 0;
+    while written < data.len() {
+        let left = remaining(deadline)?;
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(&data[written..]) {
+            Ok(0) => return Err(SecureError::PeerClosed),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(SecureError::Handshake("handshake timed out".into()));
+            }
+            Err(e) => return Err(SecureError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), SecureError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let left = remaining(deadline)?;
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Err(SecureError::PeerClosed),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(SecureError::Handshake("handshake timed out".into()));
+            }
+            Err(e) => return Err(SecureError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn write_raw(stream: &mut TcpStream, payload: &[u8], deadline: Instant) -> Result<(), SecureError> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| SecureError::InvalidData("handshake message is too long".into()))?;
+    write_all_deadline(stream, &len.to_be_bytes(), deadline)?;
+    write_all_deadline(stream, payload, deadline)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn read_raw(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, SecureError> {
+    let mut header = [0u8; 4];
+    read_exact_deadline(stream, &mut header, deadline)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_NOISE_MESSAGE {
+        return Err(SecureError::InvalidData(format!(
+            "handshake frame length {len} is out of range"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_deadline(stream, &mut payload, deadline)?;
+    Ok(payload)
+}
+
+fn handshake_io(context: &str, error: SecureError) -> SecureError {
+    match error {
+        SecureError::PeerClosed => SecureError::Handshake(format!(
+            "{context}: connection closed (wrong pairing code?)"
+        )),
+        SecureError::Handshake(reason) => SecureError::Handshake(format!("{context}: {reason}")),
+        other => SecureError::Handshake(format!("{context}: {other}")),
+    }
+}
+
+fn finish_stream(
+    stream: TcpStream,
+    transport: TransportState,
+) -> Result<SecureConnection, SecureError> {
+    stream.set_read_timeout(Some(STREAM_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
+    Ok(SecureConnection {
+        stream,
+        transport,
+        read_buf: Vec::new(),
+    })
+}
+
+/// One side of an encrypted, authenticated stream connection.
+pub struct SecureConnection {
+    stream: TcpStream,
+    transport: TransportState,
+    read_buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for SecureConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureConnection")
+            .field("peer", &self.stream.peer_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecureConnection {
+    /// Dials a host, runs the initiator half of the Noise handshake and switches to streaming
+    /// I/O timeouts.
+    pub fn connect(mut stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
+        configure_handshake(&stream)?;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut handshake = handshake_state(psk, true)?;
+        let mut out = vec![0u8; MAX_NOISE_MESSAGE];
+        let written = handshake
+            .write_message(&[], &mut out)
+            .map_err(noise_error)?;
+        write_raw(&mut stream, &out[..written], deadline)
+            .map_err(|e| handshake_io("send handshake", e))?;
+        let reply =
+            read_raw(&mut stream, deadline).map_err(|e| handshake_io("read handshake reply", e))?;
+        let mut payload = vec![0u8; MAX_NOISE_MESSAGE - TAG_LEN];
+        handshake.read_message(&reply, &mut payload).map_err(|e| {
+            SecureError::Handshake(format!(
+                "could not verify the host (wrong pairing code?): {e}"
+            ))
+        })?;
+        if !handshake.is_handshake_finished() {
+            return Err(SecureError::Handshake(
+                "handshake did not finish after two messages".into(),
+            ));
+        }
+        let transport = handshake.into_transport_mode().map_err(noise_error)?;
+        finish_stream(stream, transport)
+    }
+
+    /// Accepts the responder half of the Noise handshake on an accepted TCP stream.
+    pub fn accept(mut stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
+        configure_handshake(&stream)?;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut handshake = handshake_state(psk, false)?;
+        let message =
+            read_raw(&mut stream, deadline).map_err(|e| handshake_io("read handshake", e))?;
+        let mut payload = vec![0u8; MAX_NOISE_MESSAGE - TAG_LEN];
+        handshake
+            .read_message(&message, &mut payload)
+            .map_err(|e| {
+                SecureError::Handshake(format!("wrong pairing code or incompatible peer: {e}"))
+            })?;
+        let mut out = vec![0u8; MAX_NOISE_MESSAGE];
+        let written = handshake
+            .write_message(&[], &mut out)
+            .map_err(noise_error)?;
+        write_raw(&mut stream, &out[..written], deadline)
+            .map_err(|e| handshake_io("send handshake reply", e))?;
+        if !handshake.is_handshake_finished() {
+            return Err(SecureError::Handshake(
+                "handshake did not finish after two messages".into(),
+            ));
+        }
+        let transport = handshake.into_transport_mode().map_err(noise_error)?;
+        finish_stream(stream, transport)
+    }
+
+    /// Encrypts and sends one plaintext message. Blocks for at most the write timeout.
+    pub fn send(&mut self, plaintext: &[u8]) -> Result<(), SecureError> {
+        if plaintext.len() + TAG_LEN > MAX_NOISE_MESSAGE {
+            return Err(SecureError::MessageTooLarge(plaintext.len()));
+        }
+        let mut ciphertext = vec![0u8; plaintext.len() + TAG_LEN];
+        let written = self
+            .transport
+            .write_message(plaintext, &mut ciphertext)
+            .map_err(noise_error)?;
+        ciphertext.truncate(written);
+        let len = u32::try_from(written).map_err(|_| SecureError::MessageTooLarge(written))?;
+        self.stream.write_all(&len.to_be_bytes())?;
+        self.stream.write_all(&ciphertext)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    /// Reads and decrypts the next available message.
+    ///
+    /// Returns `Ok(None)` when no complete message has arrived within
+    /// [`STREAM_READ_TIMEOUT`]. A partially received TCP frame is kept for the next call.
+    pub fn poll_recv(&mut self) -> Result<Option<Vec<u8>>, SecureError> {
+        loop {
+            if self.read_buf.len() >= 4 {
+                let len = u32::from_be_bytes([
+                    self.read_buf[0],
+                    self.read_buf[1],
+                    self.read_buf[2],
+                    self.read_buf[3],
+                ]) as usize;
+                if !(TAG_LEN..=MAX_NOISE_MESSAGE).contains(&len) {
+                    return Err(SecureError::InvalidData(format!(
+                        "encrypted frame length {len} is out of range"
+                    )));
+                }
+                if self.read_buf.len() >= 4 + len {
+                    let ciphertext: Vec<u8> = self.read_buf[4..4 + len].to_vec();
+                    self.read_buf.drain(..4 + len);
+                    let mut plaintext = vec![0u8; len - TAG_LEN];
+                    let written = self
+                        .transport
+                        .read_message(&ciphertext, &mut plaintext)
+                        .map_err(|e| SecureError::Noise(format!("decrypt: {e}")))?;
+                    plaintext.truncate(written);
+                    return Ok(Some(plaintext));
+                }
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(SecureError::PeerClosed),
+                Ok(n) => {
+                    // Append and loop back: the next iteration parses a complete frame
+                    // before anything else, even when this read coalesced several frames.
+                    self.read_buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(SecureError::PeerClosed);
+                }
+                Err(e) => return Err(SecureError::Io(e)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pairing::psk_from_code;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    const CODE_A: &str = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX";
+    const CODE_B: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+
+    fn recv_until(conn: &mut SecureConnection, count: usize, timeout: Duration) -> Vec<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
+        while out.len() < count && Instant::now() < deadline {
+            if let Some(message) = conn.poll_recv().expect("recv succeeds") {
+                out.push(message);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn handshake_and_encrypted_roundtrip() {
+        let server_psk = psk_from_code(CODE_A).unwrap();
+        let client_psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = thread::spawn(move || -> Result<Vec<Vec<u8>>, SecureError> {
+            let (stream, _) = listener.accept()?;
+            let mut conn = SecureConnection::accept(stream, &server_psk)?;
+            ready_tx.send(()).unwrap();
+            let got = recv_until(&mut conn, 2, Duration::from_secs(5));
+            conn.send(b"pong").unwrap();
+            Ok(got)
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = SecureConnection::connect(stream, &client_psk).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.send(b"ping").unwrap();
+        let big = vec![7u8; 60_000];
+        client.send(&big).unwrap();
+        let reply = recv_until(&mut client, 1, Duration::from_secs(5));
+        assert_eq!(reply, vec![b"pong".to_vec()]);
+
+        let got = server.join().unwrap().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], b"ping");
+        assert_eq!(got[1], big);
+    }
+
+    #[test]
+    fn coalesced_large_messages_are_all_received() {
+        let psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || -> Result<Vec<Vec<u8>>, SecureError> {
+            let (stream, _) = listener.accept()?;
+            let mut conn = SecureConnection::accept(stream, &psk)?;
+            // Let the client fill the socket buffers before reading, so one read() returns
+            // parts of several frames.
+            thread::sleep(Duration::from_millis(100));
+            Ok(recv_until(&mut conn, 5, Duration::from_secs(10)))
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = SecureConnection::connect(stream, &psk).unwrap();
+        let big = vec![9u8; 60_000];
+        for _ in 0..4 {
+            client.send(&big).unwrap();
+        }
+        client.send(b"tail").unwrap();
+        let got = server.join().unwrap().unwrap();
+        assert_eq!(got.len(), 5);
+        for message in &got[..4] {
+            assert_eq!(message, &big);
+        }
+        assert_eq!(got[4], b"tail");
+    }
+
+    #[test]
+    fn poll_recv_returns_none_while_idle() {
+        let psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || -> Result<(), SecureError> {
+            let (stream, _) = listener.accept()?;
+            let mut conn = SecureConnection::accept(stream, &psk)?;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                assert!(conn.poll_recv()?.is_none());
+            }
+            conn.send(b"late").unwrap();
+            Ok(())
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = SecureConnection::connect(stream, &psk).unwrap();
+        let reply = recv_until(&mut client, 1, Duration::from_secs(5));
+        assert_eq!(reply, vec![b"late".to_vec()]);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wrong_pairing_code_fails_handshake() {
+        let server_psk = psk_from_code(CODE_A).unwrap();
+        let client_psk = psk_from_code(CODE_B).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || -> bool {
+            let (stream, _) = listener.accept().unwrap();
+            SecureConnection::accept(stream, &server_psk).is_err()
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let client = SecureConnection::connect(stream, &client_psk);
+        assert!(matches!(client, Err(SecureError::Handshake(_))));
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn rejects_oversized_plaintext() {
+        let psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = SecureConnection::accept(stream, &psk).unwrap();
+            let _ = conn.poll_recv();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = SecureConnection::connect(stream, &psk).unwrap();
+        let too_big = vec![0u8; MAX_NOISE_MESSAGE - TAG_LEN + 1];
+        assert!(matches!(
+            client.send(&too_big),
+            Err(SecureError::MessageTooLarge(_))
+        ));
+        drop(client);
+        server.join().unwrap();
+    }
+}
