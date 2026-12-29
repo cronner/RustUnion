@@ -1,0 +1,415 @@
+//! Persistent settings for the RustUnion app window (sharing, viewer and startup options).
+//!
+//! The settings live in `settings.txt` in the per-user data directory
+//! (`%LOCALAPPDATA%\RustUnion`, or `RUSTUNION_DATA_DIR`). The file is a small list of
+//! `key=value` lines. Unknown keys and unreadable values are ignored, so a damaged file falls
+//! back to defaults instead of blocking the app.
+
+use std::fs;
+use std::path::Path;
+
+/// File in the data directory that stores the app settings.
+pub const SETTINGS_FILE: &str = "settings.txt";
+
+/// Frame rates offered in Settings.
+pub const FPS_CHOICES: [u32; 4] = [15, 24, 30, 60];
+/// Bitrates in Mbit/s offered in Settings.
+pub const BITRATE_CHOICES: [u32; 5] = [2, 4, 8, 16, 32];
+/// Maximum delivered sizes offered in Settings.
+pub const MAX_SIZE_CHOICES: [(u32, u32); 4] =
+    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+/// Smallest port accepted in Settings.
+pub const MIN_PORT: u16 = 1024;
+
+/// Options chosen in the app window. Defaults are tuned for a host on a home network that
+/// another PC should be able to reach right away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// TCP port the host listens on.
+    pub port: u16,
+    /// Target frame rate for the host.
+    pub fps: u32,
+    /// Target video bitrate in Mbit/s for the host.
+    pub bitrate_mbps: u32,
+    /// Largest delivered width for the host, in pixels.
+    pub max_width: u32,
+    /// Largest delivered height for the host, in pixels.
+    pub max_height: u32,
+    /// Listen on all networks (`0.0.0.0`) instead of loopback only.
+    pub allow_lan: bool,
+    /// Accept remote mouse and keyboard input on the host.
+    pub remote_input: bool,
+    /// Draw the mouse cursor in display captures.
+    pub show_cursor: bool,
+    /// Force the software H.264 encoder on the host.
+    pub software_encoder: bool,
+    /// Force the software H.264 decoder in the viewer.
+    pub software_decoder: bool,
+    /// Open the viewer window in full-screen mode.
+    pub viewer_fullscreen: bool,
+    /// Last display chosen for sharing (`monitor:<n>`).
+    pub last_source: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            port: 4252,
+            fps: 30,
+            bitrate_mbps: 8,
+            max_width: 1920,
+            max_height: 1080,
+            allow_lan: true,
+            remote_input: true,
+            show_cursor: true,
+            software_encoder: false,
+            software_decoder: false,
+            viewer_fullscreen: false,
+            last_source: "monitor:0".into(),
+        }
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn nearest_choice(value: u32, choices: &[u32]) -> u32 {
+    let mut best = choices[0];
+    let mut best_distance = i64::MAX;
+    for &choice in choices {
+        let distance = (i64::from(choice) - i64::from(value)).abs();
+        if distance < best_distance {
+            best = choice;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+fn nearest_max_size(width: u32, height: u32) -> (u32, u32) {
+    let mut best = MAX_SIZE_CHOICES[0];
+    let mut best_distance = f64::MAX;
+    for &(choice_w, choice_h) in &MAX_SIZE_CHOICES {
+        let distance = (f64::from(width) / f64::from(choice_w) - 1.0).abs()
+            + (f64::from(height) / f64::from(choice_h) - 1.0).abs();
+        if distance < best_distance {
+            best = (choice_w, choice_h);
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+fn parse_max_size(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.split_once(['x', 'X'])?;
+    let width: u32 = width.trim().parse().ok()?;
+    let height: u32 = height.trim().parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(nearest_max_size(width, height))
+}
+
+/// True when `value` is a display id the host accepts (`monitor:<n>`).
+pub fn valid_monitor_id(value: &str) -> bool {
+    value
+        .strip_prefix("monitor:")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parses settings from the `key=value` text form. Missing or invalid values keep defaults.
+pub fn from_text(text: &str) -> Settings {
+    let mut settings = Settings::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "port" => {
+                if let Ok(port) = value.parse::<u16>()
+                    && port >= MIN_PORT
+                {
+                    settings.port = port;
+                }
+            }
+            "fps" => {
+                if let Ok(fps) = value.parse::<u32>() {
+                    settings.fps = nearest_choice(fps, &FPS_CHOICES);
+                }
+            }
+            "bitrate_mbps" => {
+                if let Ok(bitrate) = value.parse::<u32>() {
+                    settings.bitrate_mbps = nearest_choice(bitrate, &BITRATE_CHOICES);
+                }
+            }
+            "max_size" => {
+                if let Some((width, height)) = parse_max_size(value) {
+                    settings.max_width = width;
+                    settings.max_height = height;
+                }
+            }
+            "allow_lan" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.allow_lan = flag;
+                }
+            }
+            "remote_input" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.remote_input = flag;
+                }
+            }
+            "show_cursor" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.show_cursor = flag;
+                }
+            }
+            "software_encoder" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.software_encoder = flag;
+                }
+            }
+            "software_decoder" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.software_decoder = flag;
+                }
+            }
+            "viewer_fullscreen" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.viewer_fullscreen = flag;
+                }
+            }
+            "last_source" if valid_monitor_id(value) => {
+                settings.last_source = value.to_string();
+            }
+            _ => {}
+        }
+    }
+    settings
+}
+
+impl Settings {
+    /// Serializes the settings to the `key=value` text form.
+    pub fn to_text(&self) -> String {
+        let bool_text = |value: bool| if value { "1" } else { "0" };
+        format!(
+            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\n",
+            self.port,
+            self.fps,
+            self.bitrate_mbps,
+            self.max_width,
+            self.max_height,
+            bool_text(self.allow_lan),
+            bool_text(self.remote_input),
+            bool_text(self.show_cursor),
+            bool_text(self.software_encoder),
+            bool_text(self.software_decoder),
+            bool_text(self.viewer_fullscreen),
+            self.last_source,
+        )
+    }
+
+    /// Loads `settings.txt` from `dir`. A missing or unreadable file gives defaults.
+    pub fn load(dir: &Path) -> Settings {
+        match fs::read_to_string(dir.join(SETTINGS_FILE)) {
+            Ok(text) => from_text(&text),
+            Err(_) => Settings::default(),
+        }
+    }
+
+    /// Saves `settings.txt` in `dir`, creating the directory when needed.
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, self.to_text())
+            .map_err(|e| format!("could not write {}: {e}", path.display()))
+    }
+
+    /// Bitrate in bits per second for the host.
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_mbps.saturating_mul(1_000_000)
+    }
+
+    /// Extra host arguments for the Windows login entry (without the `host` word itself and
+    /// without `--hidden`, which the autostart module adds). `display_source` is added as
+    /// `--id` when it names a display; windows cannot be addressed after a reboot.
+    pub fn login_host_args(&self, display_source: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "--bind".to_string(),
+            if self.allow_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+            .to_string(),
+            "--port".to_string(),
+            self.port.to_string(),
+            "--fps".to_string(),
+            self.fps.to_string(),
+            "--bitrate-mbps".to_string(),
+            self.bitrate_mbps.to_string(),
+            "--max-size".to_string(),
+            format!("{}x{}", self.max_width, self.max_height),
+        ];
+        if !self.show_cursor {
+            args.push("--no-cursor".into());
+        }
+        if !self.remote_input {
+            args.push("--no-input".into());
+        }
+        if self.software_encoder {
+            args.push("--software".into());
+        }
+        if let Some(source) = display_source
+            && valid_monitor_id(source)
+        {
+            args.push("--id".into());
+            args.push(source.to_string());
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "rustunion-settings-{}-{label}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn defaults_are_lan_ready_and_roundtrip() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.port, 4252);
+        assert!(defaults.allow_lan);
+        assert!(defaults.remote_input);
+        assert!(defaults.show_cursor);
+        assert_eq!(from_text(&defaults.to_text()), defaults);
+    }
+
+    #[test]
+    fn values_roundtrip_and_unknown_keys_are_ignored() {
+        let settings = Settings {
+            port: 4300,
+            fps: 60,
+            bitrate_mbps: 16,
+            max_width: 2560,
+            max_height: 1440,
+            allow_lan: false,
+            remote_input: false,
+            show_cursor: false,
+            software_encoder: true,
+            software_decoder: true,
+            viewer_fullscreen: true,
+            last_source: "monitor:2".into(),
+        };
+        let text = format!("{}mystery=42\nnot a line\n", settings.to_text());
+        assert_eq!(from_text(&text), settings);
+    }
+
+    #[test]
+    fn invalid_values_fall_back_or_snap_to_choices() {
+        let parsed = from_text(
+            "port=80\nfps=45\nbitrate_mbps=11\nmax_size=1600x900\nallow_lan=maybe\nremote_input=0\nlast_source=window:123\n",
+        );
+        assert_eq!(parsed.port, 4252);
+        assert_eq!(parsed.fps, 30);
+        // 11 Mbit/s is the same distance from 8 and 16; the lower choice wins.
+        assert_eq!(parsed.bitrate_mbps, 8);
+        assert_eq!((parsed.max_width, parsed.max_height), (1920, 1080));
+        assert!(parsed.allow_lan);
+        assert!(!parsed.remote_input);
+        assert_eq!(parsed.last_source, "monitor:0");
+        assert_eq!(from_text("port=65535\n").port, 65535);
+        assert_eq!(from_text("port=99999\n").port, 4252);
+    }
+
+    #[test]
+    fn save_and_load_use_the_data_directory() {
+        let dir = temp_dir("save");
+        let _ = fs::remove_dir_all(&dir);
+        let settings = Settings {
+            port: 5000,
+            viewer_fullscreen: true,
+            ..Settings::default()
+        };
+        settings.save(&dir).unwrap();
+        assert!(dir.join(SETTINGS_FILE).exists());
+        assert_eq!(Settings::load(&dir), settings);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load(&dir), Settings::default());
+    }
+
+    #[test]
+    fn login_args_follow_settings_and_only_add_display_ids() {
+        let settings = Settings::default();
+        let args = settings.login_host_args(Some("monitor:1"));
+        assert_eq!(
+            args,
+            vec![
+                "--bind",
+                "0.0.0.0",
+                "--port",
+                "4252",
+                "--fps",
+                "30",
+                "--bitrate-mbps",
+                "8",
+                "--max-size",
+                "1920x1080",
+                "--id",
+                "monitor:1",
+            ]
+        );
+        let custom = Settings {
+            port: 4300,
+            fps: 60,
+            bitrate_mbps: 16,
+            max_width: 1280,
+            max_height: 720,
+            allow_lan: false,
+            remote_input: false,
+            show_cursor: false,
+            software_encoder: true,
+            ..Settings::default()
+        };
+        let args = custom.login_host_args(Some("window:12345"));
+        assert_eq!(
+            args,
+            vec![
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "4300",
+                "--fps",
+                "60",
+                "--bitrate-mbps",
+                "16",
+                "--max-size",
+                "1280x720",
+                "--no-cursor",
+                "--no-input",
+                "--software",
+            ]
+        );
+        assert!(
+            custom
+                .login_host_args(Some("monitor:0"))
+                .contains(&"--id".to_string())
+        );
+    }
+}

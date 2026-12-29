@@ -1,0 +1,2334 @@
+//! The RustUnion desktop app window (Windows only).
+//!
+//! One native GDI window (`RustUnionMain`, title `RustUnion`) with four pages in a sidebar:
+//! **Share** (start and stop the host, choose a display or window, show the pairing code and
+//! address), **Connect** (viewer address and code), **Displays** (the Windows screen layout)
+//! and **Settings** (port, video, viewer and Windows autostart). The window paints itself with
+//! the same dark palette as the viewer, has no console, and keeps working when the viewer or
+//! host runs on background threads.
+//!
+//! `rustunion` with no arguments opens this window on Share; `rustunion settings` opens it on
+//! Settings; `Ctrl+Alt+S` in the viewer brings the window up on Settings.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, GetDC, GetDeviceCaps, HDC, HGDIOBJ, InvalidateRect, LOGPIXELSX, PAINTSTRUCT,
+    ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsIconic, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    WNDCLASS_STYLES, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::autostart;
+use crate::config;
+use crate::displays::{DisplayInfo, list_displays};
+use crate::host::{self, HostEvent, HostOptions, SourceChoice, SourceKind, SourceRow};
+use crate::pairing::{display_code, normalize_code};
+use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES, MIN_PORT, Settings};
+use crate::textfield::{FieldId, TextField};
+use crate::uikit::{Layout, wide};
+
+/// Window class name of the app window.
+pub(crate) const WINDOW_CLASS: &str = "RustUnionMain";
+/// Window title of the app window.
+pub(crate) const WINDOW_TITLE: &str = "RustUnion";
+/// Number of source rows visible in the Share list.
+pub(crate) const VISIBLE_SOURCE_ROWS: usize = 7;
+/// Logical client size at 96 DPI.
+pub(crate) const CLIENT_W: i32 = 960;
+/// Logical client height at 96 DPI.
+pub(crate) const CLIENT_H: i32 = 640;
+/// Minimum client width in logical pixels.
+const MIN_CLIENT_W: i32 = 960;
+/// Minimum client height in logical pixels.
+const MIN_CLIENT_H: i32 = 640;
+
+// Messages not exposed by the windows crate modules imported above.
+const WM_DESTROY: u32 = 0x0002;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_CLOSE: u32 = 0x0010;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_SIZE: u32 = 0x0005;
+const WM_CHAR: u32 = 0x0102;
+const WM_TIMER: u32 = 0x0113;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_MOUSELEAVE: u32 = 0x0675;
+const WM_CUT: u32 = 0x0300;
+const WM_COPY: u32 = 0x0301;
+const WM_PASTE: u32 = 0x0302;
+const WM_PRINT: u32 = 0x0317;
+const WM_PRINTCLIENT: u32 = 0x0318;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_APP: u32 = 0x8000;
+/// Posted to the app window to bring it up on a page (`wparam` = [`Page`] index).
+pub(crate) const WM_APP_NAVIGATE: u32 = WM_APP + 1;
+const TIMER_POLL: usize = 1;
+const CS_DBLCLKS: u32 = 0x0008;
+const VK_KEY_A: u16 = 0x41;
+const VK_KEY_C: u16 = 0x43;
+const VK_KEY_V: u16 = 0x56;
+const VK_KEY_X: u16 = 0x58;
+
+/// Pages in the sidebar, in display order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    /// Host controls and what to share.
+    Share = 0,
+    /// Viewer connection.
+    Connect = 1,
+    /// Windows screen layout and display selection.
+    Displays = 2,
+    /// Sharing, video, viewer and startup options.
+    Settings = 3,
+}
+
+impl Page {
+    /// All pages in sidebar order.
+    pub const ALL: [Page; 4] = [Page::Share, Page::Connect, Page::Displays, Page::Settings];
+
+    /// Sidebar label.
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Share => "Share",
+            Page::Connect => "Connect",
+            Page::Displays => "Displays",
+            Page::Settings => "Settings",
+        }
+    }
+
+    /// One-line page description under the heading.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Page::Share => "Let another PC see and control this PC.",
+            Page::Connect => "View and control another PC in its own window.",
+            Page::Displays => "This is how Windows arranges your screens. Pick the one to share.",
+            Page::Settings => "Sharing, video, viewer and startup options.",
+        }
+    }
+
+    /// Parses a page index used in messages; out-of-range values give `None`.
+    pub fn from_index(index: usize) -> Option<Page> {
+        match index {
+            0 => Some(Page::Share),
+            1 => Some(Page::Connect),
+            2 => Some(Page::Displays),
+            3 => Some(Page::Settings),
+            _ => None,
+        }
+    }
+}
+
+/// Toggle settings in the app window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ToggleId {
+    AllowLan,
+    RemoteInput,
+    ShowCursor,
+    SoftwareEncoder,
+    SoftwareDecoder,
+    ViewerFullscreen,
+    Autostart,
+}
+
+/// Every clickable element in the app window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Target {
+    Nav(Page),
+    StartStopSharing,
+    SourceRow(usize),
+    RefreshSources,
+    CopyCode,
+    CopyAddress,
+    Connect,
+    Field(FieldId),
+    Toggle(ToggleId),
+    SegmentFps(usize),
+    SegmentBitrate(usize),
+    SegmentMaxSize(usize),
+    DisplayTile(usize),
+    DisplayShareButton,
+}
+
+/// Keyboard focus: a page control, a text field, or nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Focus {
+    None,
+    Target(Target),
+    Field(FieldId),
+}
+
+/// A temporary message shown at the bottom of the window.
+#[derive(Clone, Debug)]
+pub(crate) struct Notice {
+    pub text: String,
+    pub is_error: bool,
+    pub until: Option<Instant>,
+}
+
+impl Notice {
+    pub fn info(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            is_error: false,
+            until: Some(Instant::now() + Duration::from_secs(4)),
+        }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            is_error: true,
+            until: None,
+        }
+    }
+}
+
+/// What the host background thread is doing right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostPhase {
+    Stopped,
+    Starting,
+    Listening {
+        addr: String,
+    },
+    ViewerConnected {
+        peer: String,
+    },
+    Streaming {
+        title: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        encoder: String,
+    },
+    Waiting {
+        addr: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// Shared host state updated by host events and read by the UI.
+#[derive(Clone, Debug)]
+pub(crate) struct HostLive {
+    pub phase: HostPhase,
+    pub addr: Option<String>,
+    pub last_error: Option<String>,
+    pub version: u64,
+}
+
+impl HostLive {
+    fn new() -> Self {
+        HostLive {
+            phase: HostPhase::Stopped,
+            addr: None,
+            last_error: None,
+            version: 0,
+        }
+    }
+
+    fn apply(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::Listening { addr, .. } => {
+                let text = addr.to_string();
+                self.addr = Some(text.clone());
+                self.phase = HostPhase::Listening { addr: text };
+                self.last_error = None;
+            }
+            HostEvent::ViewerConnected { peer } => {
+                self.last_error = None;
+                self.phase = HostPhase::ViewerConnected {
+                    peer: peer.to_string(),
+                };
+            }
+            HostEvent::Streaming {
+                title,
+                width,
+                height,
+                fps,
+                encoder,
+            } => {
+                self.last_error = None;
+                self.phase = HostPhase::Streaming {
+                    title,
+                    width,
+                    height,
+                    fps,
+                    encoder,
+                };
+            }
+            HostEvent::ViewerDisconnected => {
+                self.phase = match &self.addr {
+                    Some(addr) => HostPhase::Waiting { addr: addr.clone() },
+                    None => HostPhase::Stopped,
+                };
+            }
+            HostEvent::SessionError(error) => {
+                self.last_error = Some(error);
+            }
+            HostEvent::Stopped => {
+                self.phase = HostPhase::Stopped;
+            }
+        }
+    }
+}
+
+/// Background host thread and its shared status.
+pub(crate) struct HostUi {
+    pub handle: Option<JoinHandle<Result<(), String>>>,
+    pub stop: Option<Arc<AtomicBool>>,
+    pub live: Arc<Mutex<HostLive>>,
+    pub seen_version: u64,
+}
+
+/// Everything the app window knows and draws.
+pub(crate) struct AppState {
+    pub page: Page,
+    pub settings: Settings,
+    pub data_dir: PathBuf,
+    pub dpi: u32,
+    pub client_w: i32,
+    pub client_h: i32,
+    pub window_active: bool,
+    /// Show keyboard focus rings; mouse clicks keep the UI quiet.
+    pub show_focus_ring: bool,
+    pub hot: Option<Target>,
+    pub pressed: Option<Target>,
+    pub focus: Focus,
+    pub fields: [TextField; 3],
+    pub field_drag: Option<FieldId>,
+    pub caret_blink_on: bool,
+    pub notice: Option<Notice>,
+    pub code: String,
+    pub local_ip: Option<Ipv4Addr>,
+    pub sources: Vec<SourceRow>,
+    pub sources_error: Option<String>,
+    pub source_scroll: usize,
+    pub selected_source: String,
+    pub displays: Vec<DisplayInfo>,
+    pub displays_error: Option<String>,
+    pub host: HostUi,
+    /// The viewer runs in its own process (`rustunion view ...`); the viewer window library needs
+    /// the main thread of a process.
+    pub viewer_handle: Option<Child>,
+    pub autostart_active: bool,
+    pub autostart_error: Option<String>,
+    pub port_invalid: bool,
+    pub timer_ticks: u32,
+}
+
+impl AppState {
+    pub(crate) fn field(&self, id: FieldId) -> &TextField {
+        &self.fields[id.index()]
+    }
+
+    pub(crate) fn field_mut(&mut self, id: FieldId) -> &mut TextField {
+        &mut self.fields[id.index()]
+    }
+
+    pub(crate) fn host_running(&self) -> bool {
+        self.host.handle.is_some()
+    }
+
+    pub(crate) fn viewer_running(&self) -> bool {
+        self.viewer_handle.is_some()
+    }
+
+    pub(crate) fn selected_display_index(&self) -> Option<usize> {
+        let index: usize = self
+            .selected_source
+            .strip_prefix("monitor:")?
+            .parse()
+            .ok()?;
+        (index < self.displays.len()).then_some(index)
+    }
+
+    pub(crate) fn host_snapshot(&self) -> HostLive {
+        self.host
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// First visible source row and how many rows fit in the list.
+    pub(crate) fn visible_source_range(&self) -> (usize, usize) {
+        let start = self
+            .source_scroll
+            .min(self.sources.len().saturating_sub(VISIBLE_SOURCE_ROWS));
+        let count = VISIBLE_SOURCE_ROWS.min(self.sources.len() - start);
+        (start, count)
+    }
+
+    /// Address shown on the Share page for the other PC to type.
+    pub(crate) fn connect_address(&self) -> String {
+        if self.settings.allow_lan {
+            let host = self
+                .local_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "your-PC-IP".into());
+            format!("{host}:{}", self.settings.port)
+        } else {
+            format!("127.0.0.1:{}", self.settings.port)
+        }
+    }
+
+    /// The host command line the login entry uses or would use.
+    pub(crate) fn login_command_display(&self) -> String {
+        let args = autostart::prepare_host_args(
+            &self
+                .settings
+                .login_host_args(Some(&self.settings.last_source)),
+        );
+        format!("host {}", args.join(" "))
+    }
+}
+
+fn invalidate(hwnd: HWND) {
+    // SAFETY: `hwnd` is our app window; a null update rectangle asks for the whole client area
+    // to be repainted.
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn local_ipv4() -> Option<Ipv4Addr> {
+    // A UDP connect only asks Windows which local address would be used for the route; it
+    // sends no packets.
+    for target in ["192.0.2.1:9", "8.8.8.8:80"] {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(addr) = socket.local_addr()
+            && let IpAddr::V4(ip) = addr.ip()
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+fn save_settings(state: &mut AppState) {
+    if let Err(error) = state.settings.save(&state.data_dir) {
+        state.notice = Some(Notice::error(format!("Could not save settings: {error}")));
+    }
+}
+
+fn login_args(state: &AppState) -> Vec<String> {
+    state
+        .settings
+        .login_host_args(Some(&state.settings.last_source))
+}
+
+/// Rewrites the Windows login entry after a settings change while autostart is on.
+fn sync_login_entry(state: &mut AppState) {
+    if !state.autostart_active {
+        return;
+    }
+    match autostart::enable(&login_args(state)) {
+        Ok(_) => state.autostart_error = None,
+        Err(error) => {
+            state.autostart_error = Some(error.clone());
+            state.notice = Some(Notice::error(format!(
+                "Could not update the sign-in entry: {error}"
+            )));
+        }
+    }
+}
+
+fn refresh_autostart(state: &mut AppState) {
+    match autostart::status() {
+        Ok(status) => {
+            state.autostart_active = status.active();
+            state.autostart_error = None;
+        }
+        Err(error) => {
+            state.autostart_error = Some(error);
+        }
+    }
+}
+
+fn enable_autostart(state: &mut AppState) {
+    match autostart::enable(&login_args(state)) {
+        Ok(_) => {
+            state.autostart_active = true;
+            state.autostart_error = None;
+            state.notice = Some(Notice::info(
+                "Host will start with Windows. It runs hidden in the background.",
+            ));
+        }
+        Err(error) => {
+            state.autostart_error = Some(error.clone());
+            state.notice = Some(Notice::error(format!(
+                "Could not turn on Start host with Windows: {error}"
+            )));
+        }
+    }
+}
+
+fn disable_autostart(state: &mut AppState) {
+    match autostart::disable() {
+        Ok(()) => {
+            state.autostart_active = false;
+            state.autostart_error = None;
+            state.notice = Some(Notice::info("Host will not start with Windows."));
+        }
+        Err(error) => {
+            state.autostart_error = Some(error.clone());
+            state.notice = Some(Notice::error(format!(
+                "Could not turn off Start host with Windows: {error}"
+            )));
+        }
+    }
+}
+
+fn load_sources(state: &mut AppState) {
+    match host::list_sources() {
+        Ok(rows) => {
+            state.sources = rows;
+            state.sources_error = None;
+        }
+        Err(error) => {
+            state.sources = Vec::new();
+            state.sources_error = Some(error);
+        }
+    }
+    ensure_selection(state);
+}
+
+fn ensure_selection(state: &mut AppState) {
+    let exists = |id: &str| state.sources.iter().any(|row| row.id == id);
+    if !exists(&state.selected_source) {
+        if exists(&state.settings.last_source) {
+            state.selected_source = state.settings.last_source.clone();
+        } else if let Some(first) = state.sources.first() {
+            state.selected_source = first
+                .id
+                .strip_prefix("window:")
+                .map(|_| {
+                    state
+                        .displays
+                        .first()
+                        .map(|display| display.id.clone())
+                        .unwrap_or_else(|| first.id.clone())
+                })
+                .unwrap_or_else(|| first.id.clone());
+        }
+    }
+    if let Some(index) = state
+        .sources
+        .iter()
+        .position(|row| row.id == state.selected_source)
+    {
+        if index < state.source_scroll {
+            state.source_scroll = index;
+        } else if index >= state.source_scroll + VISIBLE_SOURCE_ROWS {
+            state.source_scroll = index + 1 - VISIBLE_SOURCE_ROWS;
+        }
+    }
+    let max_scroll = state.sources.len().saturating_sub(VISIBLE_SOURCE_ROWS);
+    state.source_scroll = state.source_scroll.min(max_scroll);
+}
+
+fn reset_port_field(state: &mut AppState) {
+    let text = state.settings.port.to_string();
+    state.field_mut(FieldId::Port).set_text(&text);
+    state.port_invalid = false;
+}
+
+/// Applies the port typed in the Port field. An invalid value either marks the field invalid
+/// (while typing) or restores the previous port (when the field is left).
+fn apply_port_from_field(state: &mut AppState, restore_if_invalid: bool) {
+    if state.focus != Focus::Field(FieldId::Port) && !restore_if_invalid {
+        return;
+    }
+    let text = state.field(FieldId::Port).text();
+    match text.parse::<u16>() {
+        Ok(port) if port >= MIN_PORT => {
+            state.port_invalid = false;
+            if port != state.settings.port {
+                state.settings.port = port;
+                save_settings(state);
+                sync_login_entry(state);
+            }
+        }
+        _ => {
+            if restore_if_invalid {
+                reset_port_field(state);
+                state.notice = Some(Notice::error(format!(
+                    "Port must be {} to 65535. Kept {}.",
+                    MIN_PORT, state.settings.port
+                )));
+            } else {
+                state.port_invalid = true;
+            }
+        }
+    }
+}
+
+fn leave_port_if_needed(state: &mut AppState) {
+    if state.focus == Focus::Field(FieldId::Port) && state.port_invalid {
+        reset_port_field(state);
+        state.notice = Some(Notice::error(format!(
+            "Port must be {} to 65535. Kept {}.",
+            MIN_PORT, state.settings.port
+        )));
+    }
+}
+
+fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
+    match toggle {
+        ToggleId::AllowLan => {
+            state.settings.allow_lan = !state.settings.allow_lan;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::RemoteInput => {
+            state.settings.remote_input = !state.settings.remote_input;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::ShowCursor => {
+            state.settings.show_cursor = !state.settings.show_cursor;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::SoftwareEncoder => {
+            state.settings.software_encoder = !state.settings.software_encoder;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::SoftwareDecoder => {
+            state.settings.software_decoder = !state.settings.software_decoder;
+            save_settings(state);
+        }
+        ToggleId::ViewerFullscreen => {
+            state.settings.viewer_fullscreen = !state.settings.viewer_fullscreen;
+            save_settings(state);
+        }
+        ToggleId::Autostart => {
+            if state.autostart_active {
+                disable_autostart(state);
+            } else {
+                enable_autostart(state);
+            }
+        }
+    }
+    if matches!(
+        toggle,
+        ToggleId::AllowLan
+            | ToggleId::RemoteInput
+            | ToggleId::ShowCursor
+            | ToggleId::SoftwareEncoder
+    ) && state.host_running()
+    {
+        state.notice = Some(Notice::info(
+            "Saved. Stop sharing and start again to use the new options.",
+        ));
+    }
+}
+
+fn select_source(state: &mut AppState, index: usize) {
+    let Some(row) = state.sources.get(index) else {
+        return;
+    };
+    let id = row.id.clone();
+    let is_display = row.kind == SourceKind::Display;
+    state.selected_source = id.clone();
+    if is_display && state.settings.last_source != id {
+        state.settings.last_source = id;
+        save_settings(state);
+        sync_login_entry(state);
+    }
+    if index < state.source_scroll {
+        state.source_scroll = index;
+    } else if index >= state.source_scroll + VISIBLE_SOURCE_ROWS {
+        state.source_scroll = index + 1 - VISIBLE_SOURCE_ROWS;
+    }
+    state.notice = None;
+    if state.host_running() {
+        state.notice = Some(Notice::info(
+            "Selection changed. Stop sharing and start again to share it.",
+        ));
+    }
+}
+
+fn start_sharing(state: &mut AppState) {
+    if state.host.handle.is_some() {
+        return;
+    }
+    if state.sources.is_empty() {
+        load_sources(state);
+    }
+    let Some(row) = state
+        .sources
+        .iter()
+        .find(|row| row.id == state.selected_source)
+        .cloned()
+    else {
+        state.notice = Some(Notice::error("Choose a display or window to share first."));
+        return;
+    };
+    let settings = &state.settings;
+    let options = HostOptions {
+        bind: if settings.allow_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        },
+        port: settings.port,
+        fps: settings.fps,
+        bitrate_bps: settings.bitrate_bps(),
+        max_width: settings.max_width,
+        max_height: settings.max_height,
+        cursor: settings.show_cursor,
+        input: settings.remote_input,
+        record_input: None,
+        software: settings.software_encoder,
+        once: false,
+        code: None,
+    };
+    if let Err(error) = options.validate() {
+        state.notice = Some(Notice::error(format!("Could not start sharing: {error}")));
+        return;
+    }
+    let source = SourceChoice {
+        id: row.id,
+        title: row.title,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let live = Arc::clone(&state.host.live);
+    {
+        let mut live_guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        live_guard.phase = HostPhase::Starting;
+        live_guard.addr = None;
+        live_guard.last_error = None;
+        live_guard.version = live_guard.version.wrapping_add(1);
+    }
+    let live_thread = Arc::clone(&live);
+    let spawned = thread::Builder::new()
+        .name("rustunion-host".into())
+        .spawn(move || {
+            let live_cb = Arc::clone(&live_thread);
+            let callback = Box::new(move |event: HostEvent| {
+                let mut live_guard = live_cb.lock().unwrap_or_else(|e| e.into_inner());
+                live_guard.apply(event);
+                live_guard.version = live_guard.version.wrapping_add(1);
+            });
+            let result = host::run_host_controlled(options, source, stop_thread, callback);
+            if let Err(error) = &result {
+                let mut live_guard = live_thread.lock().unwrap_or_else(|e| e.into_inner());
+                live_guard.phase = HostPhase::Failed {
+                    error: error.clone(),
+                };
+                live_guard.version = live_guard.version.wrapping_add(1);
+            }
+            result
+        });
+    match spawned {
+        Ok(handle) => {
+            state.host.handle = Some(handle);
+            state.host.stop = Some(stop);
+            state.notice = None;
+        }
+        Err(error) => {
+            state.notice = Some(Notice::error(format!(
+                "Could not start the sharing task: {error}"
+            )));
+        }
+    }
+}
+
+fn stop_sharing(state: &mut AppState) {
+    if let Some(stop) = &state.host.stop {
+        stop.store(true, Ordering::Release);
+        state.notice = Some(Notice::info("Stopping sharing..."));
+    }
+}
+
+fn copy_to_clipboard(hwnd: HWND, state: &mut AppState, text: &str, what: &str) {
+    if crate::uikit::clipboard_set_text(hwnd, text) {
+        state.notice = Some(Notice::info(format!("{what} copied.")));
+    } else {
+        state.notice = Some(Notice::error("Could not copy: the clipboard is busy."));
+    }
+}
+
+fn connect_viewer(state: &mut AppState) {
+    if state.viewer_handle.is_some() {
+        state.notice = Some(Notice::info(
+            "The viewer is already open. Press Ctrl+Alt+Q in the viewer to close it.",
+        ));
+        return;
+    }
+    let raw_address = state.field(FieldId::Address).text().trim().to_string();
+    if raw_address.is_empty() {
+        state.notice = Some(Notice::error(
+            "Enter the host address, for example 192.168.1.20:4252.",
+        ));
+        state.focus = Focus::Field(FieldId::Address);
+        return;
+    }
+    if raw_address.chars().any(char::is_whitespace) {
+        state.notice = Some(Notice::error("The host address must not contain spaces."));
+        state.focus = Focus::Field(FieldId::Address);
+        return;
+    }
+    let address = if raw_address.contains(':') {
+        raw_address
+    } else {
+        format!("{raw_address}:{}", state.settings.port)
+    };
+    let raw_code = state.field(FieldId::Code).text();
+    let canonical = match normalize_code(&raw_code) {
+        Ok(code) => code,
+        Err(error) => {
+            state.notice = Some(Notice::error(format!("Invalid pairing code: {error}")));
+            state.focus = Focus::Field(FieldId::Code);
+            return;
+        }
+    };
+    let profile =
+        match config::save_viewer_profile(&state.data_dir, &address, &display_code(&canonical)) {
+            Ok(profile) => profile,
+            Err(error) => {
+                state.notice = Some(Notice::error(error));
+                return;
+            }
+        };
+    state.field_mut(FieldId::Address).set_text(&profile.address);
+    state.field_mut(FieldId::Code).set_text(&profile.code);
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            state.notice = Some(Notice::error(format!(
+                "Could not find the RustUnion program: {error}"
+            )));
+            return;
+        }
+    };
+    let mut command = Command::new(exe);
+    command
+        .arg("view")
+        .arg(&profile.address)
+        .arg("--code")
+        .arg(&profile.code)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if state.settings.software_decoder {
+        command.arg("--software");
+    }
+    if state.settings.viewer_fullscreen {
+        command.arg("--fullscreen");
+    }
+    match command.spawn() {
+        Ok(child) => {
+            state.viewer_handle = Some(child);
+            state.notice = Some(Notice::info(
+                "Viewer opened. Press Ctrl+Alt+Q in the viewer to close it.",
+            ));
+        }
+        Err(error) => {
+            state.notice = Some(Notice::error(format!("Could not open the viewer: {error}")));
+        }
+    }
+}
+
+fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
+    match target {
+        Target::Nav(page) => {
+            if page != Page::Settings {
+                apply_port_from_field(state, true);
+            }
+            state.page = page;
+            state.notice = None;
+            if page == Page::Settings {
+                refresh_autostart(state);
+            }
+            if page == Page::Share && state.sources.is_empty() {
+                load_sources(state);
+            }
+        }
+        Target::StartStopSharing => {
+            if state.host_running() {
+                stop_sharing(state);
+            } else {
+                start_sharing(state);
+            }
+        }
+        Target::SourceRow(index) => select_source(state, index),
+        Target::RefreshSources => {
+            load_sources(state);
+            state.notice = Some(Notice::info("Source list refreshed."));
+        }
+        Target::CopyCode => {
+            let code = state.code.clone();
+            copy_to_clipboard(hwnd, state, &code, "Pairing code");
+        }
+        Target::CopyAddress => {
+            let address = state.connect_address();
+            copy_to_clipboard(hwnd, state, &address, "Address");
+        }
+        Target::Connect => connect_viewer(state),
+        Target::Field(_) => {}
+        Target::Toggle(toggle) => toggle_setting(state, toggle),
+        Target::SegmentFps(index) => {
+            if let Some(&fps) = FPS_CHOICES.get(index)
+                && state.settings.fps != fps
+            {
+                state.settings.fps = fps;
+                save_settings(state);
+                sync_login_entry(state);
+                if state.host_running() {
+                    state.notice = Some(Notice::info(
+                        "Saved. Stop sharing and start again to use the new options.",
+                    ));
+                }
+            }
+        }
+        Target::SegmentBitrate(index) => {
+            if let Some(&bitrate) = BITRATE_CHOICES.get(index)
+                && state.settings.bitrate_mbps != bitrate
+            {
+                state.settings.bitrate_mbps = bitrate;
+                save_settings(state);
+                sync_login_entry(state);
+                if state.host_running() {
+                    state.notice = Some(Notice::info(
+                        "Saved. Stop sharing and start again to use the new options.",
+                    ));
+                }
+            }
+        }
+        Target::SegmentMaxSize(index) => {
+            if let Some(&(width, height)) = MAX_SIZE_CHOICES.get(index)
+                && (state.settings.max_width, state.settings.max_height) != (width, height)
+            {
+                state.settings.max_width = width;
+                state.settings.max_height = height;
+                save_settings(state);
+                sync_login_entry(state);
+                if state.host_running() {
+                    state.notice = Some(Notice::info(
+                        "Saved. Stop sharing and start again to use the new options.",
+                    ));
+                }
+            }
+        }
+        Target::DisplayTile(index) => {
+            let Some(display) = state.displays.get(index) else {
+                return;
+            };
+            let id = display.id.clone();
+            state.selected_source = id.clone();
+            if state.settings.last_source != id {
+                state.settings.last_source = id;
+                save_settings(state);
+                sync_login_entry(state);
+            }
+            state.notice = None;
+            if state.host_running() {
+                state.notice = Some(Notice::info(
+                    "Selection changed. Stop sharing and start again to share it.",
+                ));
+            }
+        }
+        Target::DisplayShareButton => {
+            if state.host_running() {
+                stop_sharing(state);
+            } else {
+                let index = state
+                    .selected_display_index()
+                    .or_else(|| state.displays.iter().position(|d| d.primary))
+                    .unwrap_or(0);
+                if let Some(display) = state.displays.get(index) {
+                    let id = display.id.clone();
+                    state.selected_source = id.clone();
+                    if state.settings.last_source != id {
+                        state.settings.last_source = id;
+                        save_settings(state);
+                        sync_login_entry(state);
+                    }
+                    start_sharing(state);
+                } else {
+                    state.notice = Some(Notice::error("No display found to share."));
+                }
+            }
+        }
+    }
+    invalidate(hwnd);
+}
+
+fn focus_order(state: &AppState) -> Vec<Focus> {
+    let mut order = Vec::new();
+    match state.page {
+        Page::Share => {
+            order.push(Focus::Target(Target::StartStopSharing));
+            order.push(Focus::Target(Target::RefreshSources));
+            let (start, count) = state.visible_source_range();
+            for index in start..start + count {
+                order.push(Focus::Target(Target::SourceRow(index)));
+            }
+            order.push(Focus::Target(Target::CopyCode));
+            order.push(Focus::Target(Target::CopyAddress));
+        }
+        Page::Connect => {
+            order.push(Focus::Field(FieldId::Address));
+            order.push(Focus::Field(FieldId::Code));
+            order.push(Focus::Target(Target::Toggle(ToggleId::ViewerFullscreen)));
+            order.push(Focus::Target(Target::Connect));
+        }
+        Page::Displays => {
+            for index in 0..state.displays.len() {
+                order.push(Focus::Target(Target::DisplayTile(index)));
+            }
+            order.push(Focus::Target(Target::DisplayShareButton));
+        }
+        Page::Settings => {
+            order.push(Focus::Field(FieldId::Port));
+            for toggle in [
+                ToggleId::AllowLan,
+                ToggleId::RemoteInput,
+                ToggleId::ShowCursor,
+                ToggleId::SoftwareEncoder,
+            ] {
+                order.push(Focus::Target(Target::Toggle(toggle)));
+            }
+            for index in 0..FPS_CHOICES.len() {
+                order.push(Focus::Target(Target::SegmentFps(index)));
+            }
+            for index in 0..BITRATE_CHOICES.len() {
+                order.push(Focus::Target(Target::SegmentBitrate(index)));
+            }
+            for index in 0..MAX_SIZE_CHOICES.len() {
+                order.push(Focus::Target(Target::SegmentMaxSize(index)));
+            }
+            for toggle in [
+                ToggleId::ViewerFullscreen,
+                ToggleId::SoftwareDecoder,
+                ToggleId::Autostart,
+            ] {
+                order.push(Focus::Target(Target::Toggle(toggle)));
+            }
+        }
+    }
+    for page in Page::ALL {
+        order.push(Focus::Target(Target::Nav(page)));
+    }
+    order
+}
+
+fn move_focus(hwnd: HWND, state: &mut AppState, delta: i32) {
+    let order = focus_order(state);
+    if order.is_empty() {
+        return;
+    }
+    let current = match state.focus {
+        Focus::None => None,
+        focus => order.iter().position(|item| *item == focus),
+    };
+    let next = match current {
+        Some(index) => (index as i32 + delta).rem_euclid(order.len() as i32) as usize,
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                order.len() - 1
+            }
+        }
+    };
+    let new_focus = order[next];
+    if state.focus == Focus::Field(FieldId::Port) && new_focus != Focus::Field(FieldId::Port) {
+        leave_port_if_needed(state);
+    }
+    state.focus = new_focus;
+    state.caret_blink_on = true;
+    state.timer_ticks = 0;
+    if let Focus::Field(id) = new_focus {
+        ensure_field_caret_visible(hwnd, state, id);
+    }
+}
+
+fn targets(state: &AppState) -> Vec<(RECT, Target)> {
+    crate::app_view::targets(state)
+}
+
+fn hit_test(state: &AppState, x: i32, y: i32) -> Option<Target> {
+    targets(state)
+        .into_iter()
+        .rev()
+        .find(|(rect, _)| crate::uikit::contains(rect, x, y))
+        .map(|(_, target)| target)
+}
+
+fn target_rect(state: &AppState, wanted: Target) -> Option<RECT> {
+    targets(state)
+        .into_iter()
+        .find(|(_, target)| *target == wanted)
+        .map(|(rect, _)| rect)
+}
+
+fn caret_from_x(hwnd: HWND, state: &AppState, id: FieldId, rect: RECT, x: i32) -> usize {
+    let layout = Layout::new(state.dpi);
+    let field = state.field(id);
+    // SAFETY: `hwnd` is our window and the returned DC is released again in this function.
+    let hdc = unsafe { GetDC(Some(hwnd)) };
+    let scroll = crate::app_view::field_scroll_px(hdc, layout, field, id, rect, true);
+    let origin = rect.left + layout.px(12);
+    let local_x = x - origin + scroll;
+    let mut best = 0usize;
+    let mut best_diff = i64::from(local_x).abs();
+    for index in 1..=field.len() {
+        let width = crate::app_view::measure_field_text(hdc, layout, id, &field.prefix(index));
+        let diff = (i64::from(width) - i64::from(local_x)).abs();
+        if diff < best_diff {
+            best = index;
+            best_diff = diff;
+        }
+    }
+    // SAFETY: `hdc` came from GetDC for `hwnd`.
+    unsafe {
+        let _ = ReleaseDC(Some(hwnd), hdc);
+    }
+    best
+}
+
+fn ensure_field_caret_visible(hwnd: HWND, state: &mut AppState, id: FieldId) {
+    let Some(rect) = target_rect(state, Target::Field(id)) else {
+        return;
+    };
+    let layout = Layout::new(state.dpi);
+    // SAFETY: `hwnd` is our window and the DC is released before returning.
+    let hdc = unsafe { GetDC(Some(hwnd)) };
+    let caret_x = crate::app_view::measure_field_text(
+        hdc,
+        layout,
+        id,
+        &state.field(id).prefix(state.field(id).caret()),
+    );
+    let total = crate::app_view::measure_field_text(hdc, layout, id, &state.field(id).text());
+    // SAFETY: `hdc` came from GetDC for `hwnd`.
+    unsafe {
+        let _ = ReleaseDC(Some(hwnd), hdc);
+    }
+    let origin = rect.left + layout.px(12);
+    let avail = (rect.right - layout.px(12)) - origin;
+    let max_scroll = (total - avail).max(0);
+    let field = state.field_mut(id);
+    if caret_x - field.scroll > avail - layout.px(2) {
+        field.scroll = caret_x - (avail - layout.px(2));
+    }
+    if caret_x - field.scroll < 0 {
+        field.scroll = caret_x;
+    }
+    field.scroll = field.scroll.clamp(0, max_scroll.max(0));
+}
+
+fn insert_into_field(hwnd: HWND, state: &mut AppState, id: FieldId, text: &str) -> bool {
+    let before = state.field(id).text();
+    state.field_mut(id).insert_text(id, text);
+    if state.field(id).text() == before {
+        return false;
+    }
+    state.caret_blink_on = true;
+    state.timer_ticks = 0;
+    ensure_field_caret_visible(hwnd, state, id);
+    if id == FieldId::Port {
+        apply_port_from_field(state, false);
+    }
+    true
+}
+
+fn handle_field_key(hwnd: HWND, state: &mut AppState, vk: u16, lparam: LPARAM) -> bool {
+    let Focus::Field(id) = state.focus else {
+        return false;
+    };
+    // SAFETY: GetKeyState only reads the current keyboard state.
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    // SAFETY: GetKeyState only reads the current keyboard state.
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let repeat = (lparam.0 & 0x4000_0000) != 0;
+    let mut text_changed = false;
+    let mut selection_changed = false;
+    match vk {
+        VK_KEY_A if ctrl => {
+            if !repeat {
+                state.field_mut(id).select_all();
+                selection_changed = true;
+            }
+        }
+        VK_KEY_C if ctrl && !repeat => {
+            if let Some(text) = state.field(id).selected_text() {
+                crate::uikit::clipboard_set_text(hwnd, &text);
+            }
+        }
+        VK_KEY_X if ctrl && !repeat => {
+            if let Some(text) = state.field_mut(id).cut() {
+                crate::uikit::clipboard_set_text(hwnd, &text);
+                text_changed = true;
+            }
+        }
+        VK_KEY_V if ctrl && !repeat => {
+            if let Some(text) = crate::uikit::clipboard_get_text() {
+                text_changed = insert_into_field(hwnd, state, id, &text);
+            }
+        }
+        key if key == VK_BACK.0 => {
+            text_changed = state.field_mut(id).backspace();
+        }
+        key if key == VK_DELETE.0 => {
+            text_changed = state.field_mut(id).delete_forward();
+        }
+        key if key == VK_LEFT.0 => {
+            state.field_mut(id).move_left(shift);
+            selection_changed = true;
+        }
+        key if key == VK_RIGHT.0 => {
+            state.field_mut(id).move_right(shift);
+            selection_changed = true;
+        }
+        key if key == VK_HOME.0 => {
+            state.field_mut(id).home(shift);
+            selection_changed = true;
+        }
+        key if key == VK_END.0 => {
+            state.field_mut(id).end(shift);
+            selection_changed = true;
+        }
+        key if key == VK_TAB.0 => {
+            if !repeat {
+                if id == FieldId::Port {
+                    apply_port_from_field(state, true);
+                }
+                state.show_focus_ring = true;
+                move_focus(hwnd, state, if shift { -1 } else { 1 });
+                invalidate(hwnd);
+            }
+            return true;
+        }
+        key if key == VK_RETURN.0 => {
+            if !repeat {
+                if id == FieldId::Port {
+                    apply_port_from_field(state, true);
+                    state.focus = Focus::None;
+                    invalidate(hwnd);
+                } else if state.page == Page::Connect {
+                    activate(state, hwnd, Target::Connect);
+                }
+            }
+            return true;
+        }
+        key if key == VK_ESCAPE.0 => {
+            if id == FieldId::Port {
+                leave_port_if_needed(state);
+            }
+            state.focus = Focus::None;
+            invalidate(hwnd);
+            return true;
+        }
+        _ => return false,
+    }
+    if selection_changed {
+        state.caret_blink_on = true;
+        state.timer_ticks = 0;
+        ensure_field_caret_visible(hwnd, state, id);
+        invalidate(hwnd);
+    } else if text_changed {
+        if id == FieldId::Port {
+            apply_port_from_field(state, false);
+        }
+        invalidate(hwnd);
+    }
+    true
+}
+
+fn handle_char(hwnd: HWND, state: &mut AppState, code: u32) {
+    let Focus::Field(id) = state.focus else {
+        return;
+    };
+    let Some(ch) = char::from_u32(code) else {
+        return;
+    };
+    if !ch.is_ascii_graphic() {
+        return;
+    }
+    if insert_into_field(hwnd, state, id, &ch.to_string()) {
+        invalidate(hwnd);
+    }
+}
+
+fn handle_field_message(hwnd: HWND, state: &mut AppState, msg: u32) -> bool {
+    let Focus::Field(id) = state.focus else {
+        return false;
+    };
+    match msg {
+        WM_PASTE => {
+            if let Some(text) = crate::uikit::clipboard_get_text()
+                && insert_into_field(hwnd, state, id, &text)
+            {
+                invalidate(hwnd);
+            }
+        }
+        WM_COPY => {
+            if let Some(text) = state.field(id).selected_text() {
+                crate::uikit::clipboard_set_text(hwnd, &text);
+            }
+        }
+        WM_CUT => {
+            if let Some(text) = state.field_mut(id).cut() {
+                crate::uikit::clipboard_set_text(hwnd, &text);
+                if id == FieldId::Port {
+                    apply_port_from_field(state, false);
+                }
+                invalidate(hwnd);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn field_click(hwnd: HWND, state: &mut AppState, id: FieldId, x: i32, shift: bool) {
+    let Some(rect) = target_rect(state, Target::Field(id)) else {
+        return;
+    };
+    let position = caret_from_x(hwnd, state, id, rect, x);
+    state.field_mut(id).begin_drag_selection(position, shift);
+    state.field_drag = Some(id);
+    // SAFETY: `hwnd` is our window; capture keeps the drag selection alive when the pointer
+    // leaves the window. It is released on button-up or when capture changes.
+    unsafe {
+        SetCapture(hwnd);
+    }
+    state.caret_blink_on = true;
+    state.timer_ticks = 0;
+    ensure_field_caret_visible(hwnd, state, id);
+}
+
+fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
+    let mut dirty = false;
+    if state
+        .host
+        .handle
+        .as_ref()
+        .is_some_and(|handle| handle.is_finished())
+        && let Some(handle) = state.host.handle.take()
+    {
+        state.host.stop = None;
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                {
+                    let mut live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
+                    live.phase = HostPhase::Failed {
+                        error: error.clone(),
+                    };
+                    live.version = live.version.wrapping_add(1);
+                }
+                state.notice = Some(Notice::error(format!("Sharing stopped: {error}")));
+            }
+            Err(_) => {
+                state.notice = Some(Notice::error("The sharing task stopped unexpectedly."));
+            }
+        }
+        dirty = true;
+    }
+    {
+        let live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.version != state.host.seen_version {
+            state.host.seen_version = live.version;
+            dirty = true;
+        }
+    }
+    let viewer_finished = match state.viewer_handle.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            Ok(None) => None,
+            Err(_) => Some(None),
+        },
+        None => None,
+    };
+    if let Some(code) = viewer_finished {
+        state.viewer_handle = None;
+        state.notice = Some(match code {
+            Some(0) | None => Notice::info("Viewer closed."),
+            Some(other) => Notice::error(format!("Viewer ended with exit code {other}.")),
+        });
+        dirty = true;
+    }
+    if let Some(notice) = &state.notice
+        && notice.until.is_some_and(|until| Instant::now() >= until)
+    {
+        state.notice = None;
+        dirty = true;
+    }
+    if matches!(state.focus, Focus::Field(_)) && state.window_active {
+        state.timer_ticks = state.timer_ticks.wrapping_add(1);
+        if state.timer_ticks % 4 == 0 {
+            state.caret_blink_on = !state.caret_blink_on;
+            dirty = true;
+        }
+    } else if !state.caret_blink_on {
+        state.caret_blink_on = true;
+        dirty = true;
+    }
+    if dirty {
+        invalidate(hwnd);
+    }
+    dirty
+}
+
+fn apply_dwm_style(hwnd: HWND) {
+    let dark: i32 = 1;
+    let caption = crate::uikit::BG;
+    let text = crate::uikit::TEXT_PRIMARY;
+    let border = crate::uikit::CARD_BORDER;
+    let corners = DWMWCP_ROUND;
+    // SAFETY: every attribute pointer refers to a local 4-byte value that is valid for the call.
+    // Unsupported attributes on older Windows builds fail harmlessly and are ignored.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const COLORREF as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text as *const COLORREF as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const COLORREF as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corners as *const _ as *const c_void,
+            4,
+        );
+    }
+}
+
+fn minimum_track_size(dpi: u32) -> (i32, i32) {
+    let layout = Layout::new(dpi);
+    let style = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: layout.px(MIN_CLIENT_W),
+        bottom: layout.px(MIN_CLIENT_H),
+    };
+    // SAFETY: `frame` is a valid RECT and the style values describe our window.
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi) };
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
+unsafe extern "system" fn app_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: `hwnd` is our window; the pointer is null until set and cleared in WM_NCDESTROY,
+    // so any non-null value points at the live AppState box.
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+    let has_state = !state_ptr.is_null();
+
+    match msg {
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            // SAFETY: `paint` is a valid PAINTSTRUCT output for our window.
+            let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+            if has_state {
+                // SAFETY: the state pointer was checked above and lives until WM_NCDESTROY.
+                let state = unsafe { &mut *state_ptr };
+                let mut client = RECT::default();
+                // SAFETY: `hwnd` is our window and `client` is a valid RECT output.
+                let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                state.client_w = (client.right - client.left).max(1);
+                state.client_h = (client.bottom - client.top).max(1);
+                let width = state.client_w;
+                let height = state.client_h;
+                // SAFETY: `hdc` is our live paint DC; the memory DC and bitmap are created from
+                // it and released before EndPaint.
+                unsafe {
+                    let memory = CreateCompatibleDC(Some(hdc));
+                    let bitmap = CreateCompatibleBitmap(hdc, width, height);
+                    let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                    crate::app_view::paint(hwnd, memory, state);
+                    let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
+                    SelectObject(memory, old);
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(memory);
+                }
+            }
+            // SAFETY: `paint` was filled by BeginPaint above and matches `hdc`.
+            let _ = unsafe { EndPaint(hwnd, &paint) };
+            return LRESULT(0);
+        }
+        WM_PRINTCLIENT | WM_PRINT => {
+            if has_state {
+                // SAFETY: the state pointer is live and wparam is a device context valid for
+                // this message.
+                let state = unsafe { &mut *state_ptr };
+                crate::app_view::paint(hwnd, HDC(wparam.0 as *mut c_void), state);
+            }
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                let mut client = RECT::default();
+                // SAFETY: `hwnd` is our window and `client` is a valid RECT output.
+                let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                state.client_w = (client.right - client.left).max(1);
+                state.client_h = (client.bottom - client.top).max(1);
+                invalidate(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &*state_ptr };
+                let (min_w, min_h) = minimum_track_size(state.dpi);
+                // SAFETY: for WM_GETMINMAXINFO lparam is a pointer to a MINMAXINFO owned by the
+                // system for this message.
+                let info = lparam.0 as *mut MINMAXINFO;
+                if !info.is_null() {
+                    // SAFETY: checked non-null above; the struct is valid for this message.
+                    let info = unsafe { &mut *info };
+                    info.ptMinTrackSize.x = min_w;
+                    info.ptMinTrackSize.y = min_h;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                state.window_active = (wparam.0 & 0xFFFF) != 0;
+                invalidate(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_SETFOCUS => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                state.window_active = true;
+                invalidate(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_KILLFOCUS => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                state.window_active = false;
+                invalidate(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if has_state && wparam.0 == TIMER_POLL {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                poll_background(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_NAVIGATE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if let Some(page) = Page::from_index(wparam.0) {
+                    leave_port_if_needed(state);
+                    apply_port_from_field(state, true);
+                    state.page = page;
+                    state.notice = None;
+                    if page == Page::Settings {
+                        refresh_autostart(state);
+                    }
+                    if page == Page::Share {
+                        load_sources(state);
+                    }
+                    state.focus = Focus::None;
+                    invalidate(hwnd);
+                }
+            }
+            // Restore only when minimized so a maximized window stays maximized.
+            activate_window(hwnd);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                state.dpi = ((wparam.0 >> 16) & 0xFFFF).max(96) as u32;
+                // SAFETY: for WM_DPICHANGED, lparam is a pointer to the suggested window rect
+                // owned by the system for this message; it is copied before use.
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    // SAFETY: checked non-null above; the rectangle is valid for this message.
+                    let rect = unsafe { *suggested };
+                    // SAFETY: `hwnd` is our window and the rectangle comes from the system.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+                                SWP_NOZORDER.0 | SWP_NOACTIVATE.0,
+                            ),
+                        )
+                    };
+                    invalidate(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == 1 && has_state {
+                // SAFETY: the state pointer is live; GetCursorPos/ScreenToClient fill stack values.
+                let state = unsafe { &*state_ptr };
+                let mut point = POINT::default();
+                // SAFETY: `point` is a valid POINT output.
+                let _ = unsafe { GetCursorPos(&mut point) };
+                // SAFETY: `point` is a live POINT value and `hwnd` is our window.
+                let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                if let Some(target) = hit_test(state, point.x, point.y) {
+                    let cursor_id = match target {
+                        Target::Field(_) => IDC_IBEAM,
+                        _ => IDC_HAND,
+                    };
+                    // SAFETY: the cursor is a shared system resource.
+                    let cursor = unsafe { LoadCursorW(None, cursor_id) }.unwrap_or_default();
+                    // SAFETY: setting the cursor for the current message is valid.
+                    let _ = unsafe { SetCursor(Some(cursor)) };
+                    return LRESULT(1);
+                }
+            }
+        }
+        WM_MOUSEMOVE => {
+            if has_state {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if let Some(id) = state.field_drag {
+                    if let Some(rect) = target_rect(state, Target::Field(id)) {
+                        let position = caret_from_x(hwnd, state, id, rect, x);
+                        state.field_mut(id).drag_to(position);
+                        state.caret_blink_on = true;
+                        state.timer_ticks = 0;
+                        ensure_field_caret_visible(hwnd, state, id);
+                        invalidate(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                let hot = hit_test(state, x, y);
+                if state.hot != hot {
+                    state.hot = hot;
+                    invalidate(hwnd);
+                }
+                if hot.is_some() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    // SAFETY: `track` is a fully initialized TRACKMOUSEEVENT for our window.
+                    let _ = unsafe { TrackMouseEvent(&mut track) };
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if state.hot.take().is_some() {
+                    invalidate(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if has_state {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                state.show_focus_ring = false;
+                // SAFETY: `hwnd` is our live window; it receives keyboard input after the click.
+                let _ = unsafe { SetFocus(Some(hwnd)) };
+                let target = hit_test(state, x, y);
+                if let Some(Target::Field(id)) = target {
+                    if state.focus != Focus::Field(id) {
+                        if state.focus == Focus::Field(FieldId::Port) {
+                            apply_port_from_field(state, true);
+                        }
+                        state.focus = Focus::Field(id);
+                    }
+                    if msg == WM_LBUTTONDBLCLK {
+                        state.field_mut(id).select_all();
+                        state.field_drag = None;
+                    } else {
+                        // SAFETY: GetKeyState only reads the current keyboard state.
+                        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                        field_click(hwnd, state, id, x, shift);
+                    }
+                    state.hot = target;
+                    state.pressed = None;
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                state.field_drag = None;
+                if state.focus == Focus::Field(FieldId::Port) {
+                    apply_port_from_field(state, true);
+                }
+                state.pressed = target;
+                if let Some(target) = target {
+                    state.focus = Focus::Target(target);
+                }
+                state.caret_blink_on = true;
+                invalidate(hwnd);
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP => {
+            if has_state {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if let Some(id) = state.field_drag.take() {
+                    // SAFETY: releases the mouse capture taken in `field_click` for this drag.
+                    let _ = unsafe { ReleaseCapture() };
+                    state.field_mut(id).collapse_selection();
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                let released = hit_test(state, x, y);
+                let pressed = state.pressed.take();
+                if let (Some(pressed), Some(released)) = (pressed, released)
+                    && pressed == released
+                {
+                    activate(state, hwnd, pressed);
+                } else {
+                    invalidate(hwnd);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                // SAFETY: GetCapture only reads which window currently holds mouse capture.
+                let still_ours = (unsafe { GetCapture() }) == hwnd;
+                if !still_ours && let Some(id) = state.field_drag.take() {
+                    state.field_mut(id).collapse_selection();
+                    invalidate(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if state.page == Page::Share {
+                    let mut point = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    // SAFETY: `point` is a valid POINT value and `hwnd` is our window.
+                    let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                    let list_rect = crate::app_view::source_list_rect(Layout::new(state.dpi));
+                    if crate::uikit::contains(&list_rect, point.x, point.y) {
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let steps = if delta > 0 { -1 } else { 1 };
+                        let max_scroll = state.sources.len().saturating_sub(VISIBLE_SOURCE_ROWS);
+                        state.source_scroll = (state.source_scroll as i32 + steps)
+                            .clamp(0, max_scroll as i32)
+                            as usize;
+                        invalidate(hwnd);
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                handle_char(hwnd, state, wparam.0 as u32);
+            }
+            return LRESULT(0);
+        }
+        WM_PASTE | WM_COPY | WM_CUT => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if handle_field_message(hwnd, state, msg) {
+                    return LRESULT(0);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if has_state {
+                let key = wparam.0 as u16;
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if matches!(state.focus, Focus::Field(_))
+                    && handle_field_key(hwnd, state, key, lparam)
+                {
+                    return LRESULT(0);
+                }
+                let repeat = (lparam.0 & 0x4000_0000) != 0;
+                match key {
+                    key if key == VK_TAB.0 => {
+                        if !repeat {
+                            // SAFETY: GetKeyState only reads the current keyboard state.
+                            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                            state.show_focus_ring = true;
+                            move_focus(hwnd, state, if shift { -1 } else { 1 });
+                            invalidate(hwnd);
+                        }
+                    }
+                    key if key == VK_SPACE.0 || key == VK_RETURN.0 => {
+                        if !repeat && let Focus::Target(target) = state.focus {
+                            activate(state, hwnd, target);
+                        }
+                    }
+                    key if key == VK_ESCAPE.0 && state.focus != Focus::None => {
+                        state.focus = Focus::None;
+                        invalidate(hwnd);
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if let Some(stop) = &state.host.stop {
+                    stop.store(true, Ordering::Release);
+                }
+                // The viewer is a child process; close it together with the app so no viewer
+                // window is left behind for a closed app.
+                if let Some(mut child) = state.viewer_handle.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            // SAFETY: `hwnd` is our app window.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            // SAFETY: `hwnd` is our app window and the timer id belongs to it.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_POLL) };
+            // SAFETY: PostQuitMessage only posts WM_QUIT to this thread's message queue.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        WM_NCDESTROY if has_state => {
+            // SAFETY: `hwnd` is our window; clearing the stored pointer returns the box set in
+            // `show_app`, which is dropped here exactly once.
+            let boxed = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut AppState;
+            if !boxed.is_null() {
+                // SAFETY: the pointer came from `Box::into_raw` in this module and was just
+                // cleared, so this is the only owner.
+                // SAFETY: `boxed` is a live pointer to the AppState box; cleared the registry.
+                unsafe {
+                    let state = Box::from_raw(boxed);
+                    if let Some(stop) = &state.host.stop {
+                        stop.store(true, Ordering::Release);
+                    }
+                    drop(state);
+                }
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: forwarding unhandled messages with their original handles and parameters to the
+    // default window procedure is valid for our window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn find_main_window() -> Option<HWND> {
+    // SAFETY: both arguments are static NUL-terminated strings; FindWindowW only reads them.
+    let hwnd = unsafe { FindWindowW(w!("RustUnionMain"), PCWSTR::null()) }.ok()?;
+    (!hwnd.0.is_null()).then_some(hwnd)
+}
+
+fn activate_window(hwnd: HWND) {
+    // SAFETY: `hwnd` is the app window; the calls only change its show state and z-order.
+    unsafe {
+        let show = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, show);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn post_navigate(hwnd: HWND, page: Page) {
+    // SAFETY: `hwnd` is the app window and the message carries only plain integers.
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_APP_NAVIGATE,
+            WPARAM(page as usize),
+            LPARAM(0),
+        )
+    };
+}
+
+/// Brings the app window up on the Settings page, or starts it with `settings` when it is not
+/// running. Called from the viewer on `Ctrl+Alt+S`.
+pub fn open_settings() {
+    if let Some(hwnd) = find_main_window() {
+        activate_window(hwnd);
+        post_navigate(hwnd, Page::Settings);
+        return;
+    }
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(error) = std::process::Command::new(exe).arg("settings").spawn() {
+                log::warn!("could not open the RustUnion window: {error}");
+            }
+        }
+        Err(error) => log::warn!("could not find this program: {error}"),
+    }
+}
+
+/// Opens the app window on `start_page` and runs its message loop until the window closes.
+pub fn show_app(start_page: Page) -> Result<(), String> {
+    // SAFETY: this only opts this process into per-monitor DPI awareness; failure is harmless.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    // Single instance: a second launch brings the open window forward instead of opening a
+    // second one. The mutex handle is kept for the lifetime of the process.
+    // SAFETY: the name is a static NUL-terminated string; CreateMutexW creates or opens it.
+    let already_running =
+        match unsafe { CreateMutexW(None, false, w!("Local\\RustUnion.MainWindow")) } {
+            // SAFETY: GetLastError reads the thread's last error from CreateMutexW. The handle
+            // has no destructor in the windows crate and stays open until the process exits.
+            Ok(_mutex) => (unsafe { GetLastError() }) == ERROR_ALREADY_EXISTS,
+            Err(_) => false,
+        };
+    if already_running {
+        // The first instance may still be creating its window; wait briefly for it.
+        for _ in 0..40 {
+            if let Some(hwnd) = find_main_window() {
+                activate_window(hwnd);
+                if start_page == Page::Settings {
+                    post_navigate(hwnd, Page::Settings);
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // No window ever appeared in the other instance; fall through and open one here
+        // instead of exiting silently.
+    }
+
+    // SAFETY: a null module name asks for this executable's module handle.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|error| format!("could not get the program module: {error}"))?;
+    let instance = HINSTANCE(module.0);
+    let class = wide(WINDOW_CLASS);
+    let title = wide(WINDOW_TITLE);
+    let class_ptr = PCWSTR(class.as_ptr());
+    // SAFETY: the arrow cursor and application icon are shared system resources.
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    // SAFETY: the application icon is a shared system resource.
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    let class_info = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(
+            windows::Win32::UI::WindowsAndMessaging::CS_HREDRAW.0
+                | windows::Win32::UI::WindowsAndMessaging::CS_VREDRAW.0
+                | CS_DBLCLKS,
+        ),
+        lpfnWndProc: Some(app_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: instance,
+        hIcon: icon,
+        hCursor: cursor,
+        // The window paints its whole client area itself (WM_ERASEBKGND returns 1).
+        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: class_ptr,
+        hIconSm: icon,
+    };
+    // A second window in the same process would find the class already registered; that is fine.
+    // SAFETY: `class_info` is fully initialized and its string pointers live through the call.
+    let _ = unsafe { RegisterClassExW(&class_info) };
+
+    // `GetDpiForSystem` reports 96 for per-monitor aware processes, so read the real DPI of the
+    // primary display from a screen device context instead.
+    // SAFETY: GetDC(None) returns a DC for the whole screen and it is released right after use.
+    let screen_dc = unsafe { GetDC(None) };
+    let dpi = if screen_dc.0.is_null() {
+        96
+    } else {
+        // SAFETY: `screen_dc` is a live DC and GetDeviceCaps only reads its capabilities.
+        let value = unsafe { GetDeviceCaps(Some(screen_dc), LOGPIXELSX) };
+        // SAFETY: `screen_dc` came from GetDC(None).
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        if value >= 96 { value as u32 } else { 96 }
+    };
+    let layout = Layout::new(dpi);
+    let style = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: layout.px(CLIENT_W),
+        bottom: layout.px(CLIENT_H),
+    };
+    // SAFETY: `frame` is a valid RECT and the style values describe the window below.
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi) };
+    let width = frame.right - frame.left;
+    let height = frame.bottom - frame.top;
+    // SAFETY: both calls only read system metric values.
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: as above.
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let x = ((screen_w - width) / 2).max(0);
+    let y = ((screen_h - height) / 2).max(0);
+    // SAFETY: the class and title strings outlive the call, the class is registered above, and
+    // `instance` is this module's handle.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_ptr,
+            PCWSTR(title.as_ptr()),
+            style,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|error| format!("could not open the app window: {error}"))?;
+    apply_dwm_style(hwnd);
+
+    let data_dir = config::data_dir();
+    let settings = Settings::load(&data_dir);
+    let (code, code_error) = match config::load_or_create_host_code(&data_dir) {
+        Ok((code, _created)) => (code, None),
+        Err(error) => ("----------------------------".into(), Some(error)),
+    };
+    let displays = list_displays();
+    let displays_error = displays
+        .is_empty()
+        .then(|| "No displays were found.".to_string());
+    let mut state = AppState {
+        page: start_page,
+        settings,
+        data_dir,
+        dpi,
+        client_w: layout.px(CLIENT_W),
+        client_h: layout.px(CLIENT_H),
+        window_active: true,
+        show_focus_ring: false,
+        hot: None,
+        pressed: None,
+        focus: Focus::None,
+        fields: [
+            TextField::default(),
+            TextField::default(),
+            TextField::default(),
+        ],
+        field_drag: None,
+        caret_blink_on: true,
+        notice: None,
+        code,
+        local_ip: local_ipv4(),
+        sources: Vec::new(),
+        sources_error: None,
+        source_scroll: 0,
+        selected_source: String::new(),
+        displays,
+        displays_error,
+        host: HostUi {
+            handle: None,
+            stop: None,
+            live: Arc::new(Mutex::new(HostLive::new())),
+            seen_version: 0,
+        },
+        viewer_handle: None,
+        autostart_active: false,
+        autostart_error: None,
+        port_invalid: false,
+        timer_ticks: 0,
+    };
+    let port_text = state.settings.port.to_string();
+    state.field_mut(FieldId::Port).set_text(&port_text);
+    state.selected_source = state.settings.last_source.clone();
+    load_sources(&mut state);
+    match config::load_viewer_profile(&state.data_dir) {
+        Ok(Some(profile)) => {
+            state.field_mut(FieldId::Address).set_text(&profile.address);
+            state.field_mut(FieldId::Code).set_text(&profile.code);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            state.notice = Some(Notice::error(error));
+        }
+    }
+    if let Some(error) = code_error {
+        state.notice = Some(Notice::error(format!(
+            "Could not load or create the pairing code: {error}"
+        )));
+    }
+    refresh_autostart(&mut state);
+
+    let state_ptr = Box::into_raw(Box::new(state));
+    // SAFETY: `hwnd` is our app window; the box pointer stays owned by the window and is
+    // reclaimed in WM_NCDESTROY.
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+    // SAFETY: `hwnd` is our live top-level window.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+    // SAFETY: `hwnd` is our live top-level window.
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    // SAFETY: `hwnd` is our live window in this thread and receives keyboard input.
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+    // SAFETY: `hwnd` is our live window; the timer id is owned by it.
+    let _ = unsafe { SetTimer(Some(hwnd), TIMER_POLL, 150, None) };
+    // SAFETY: the state pointer is live until WM_NCDESTROY; read the DPI Windows assigned.
+    let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    // The window may land on a display with another DPI than the primary one; resize it so the
+    // client area is still 960 x 640 logical pixels there.
+    if actual_dpi != dpi {
+        let actual = Layout::new(actual_dpi);
+        let mut box_rect = RECT {
+            left: 0,
+            top: 0,
+            right: actual.px(CLIENT_W),
+            bottom: actual.px(CLIENT_H),
+        };
+        // SAFETY: `box_rect` is a valid RECT and the style values describe the window.
+        let _ = unsafe {
+            AdjustWindowRectExForDpi(&mut box_rect, style, false, WINDOW_EX_STYLE(0), actual_dpi)
+        };
+        // SAFETY: `hwnd` is our live window.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                box_rect.right - box_rect.left,
+                box_rect.bottom - box_rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+    // SAFETY: the state pointer was created above and is owned by the window.
+    unsafe {
+        (*state_ptr).dpi = actual_dpi;
+    }
+
+    let mut message = MSG::default();
+    // SAFETY: `message` is a valid MSG buffer; the loop ends when GetMessageW returns 0 on
+    // WM_QUIT or -1 on error.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+        // SAFETY: translating and dispatching the retrieved message to the owning window is the
+        // standard message loop.
+        let _ = unsafe { TranslateMessage(&message) };
+        // SAFETY: same as above; the message target is our window.
+        unsafe { DispatchMessageW(&message) };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_indices_roundtrip() {
+        for page in Page::ALL {
+            assert_eq!(Page::from_index(page as usize), Some(page));
+        }
+        assert_eq!(Page::from_index(4), None);
+    }
+
+    #[test]
+    fn host_live_tracks_listening_stream_and_waiting() {
+        let mut live = HostLive::new();
+        assert_eq!(live.phase, HostPhase::Stopped);
+        live.apply(HostEvent::Listening {
+            addr: "0.0.0.0:4252".parse().unwrap(),
+            code: "CODE".into(),
+        });
+        assert_eq!(
+            live.phase,
+            HostPhase::Listening {
+                addr: "0.0.0.0:4252".into()
+            }
+        );
+        live.apply(HostEvent::ViewerConnected {
+            peer: "192.168.1.9:51000".parse().unwrap(),
+        });
+        assert!(matches!(live.phase, HostPhase::ViewerConnected { .. }));
+        live.apply(HostEvent::Streaming {
+            title: "Demo".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            encoder: "Software (Software)".into(),
+        });
+        assert!(matches!(live.phase, HostPhase::Streaming { .. }));
+        live.apply(HostEvent::ViewerDisconnected);
+        assert_eq!(
+            live.phase,
+            HostPhase::Waiting {
+                addr: "0.0.0.0:4252".into()
+            }
+        );
+        live.apply(HostEvent::SessionError("boom".into()));
+        assert_eq!(live.last_error.as_deref(), Some("boom"));
+        live.apply(HostEvent::Stopped);
+        assert_eq!(live.phase, HostPhase::Stopped);
+    }
+
+    #[test]
+    fn connect_address_uses_lan_or_loopback() {
+        let mut state = test_state();
+        state.settings.allow_lan = true;
+        state.local_ip = Some(Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(state.connect_address(), "192.168.1.20:4252");
+        state.local_ip = None;
+        assert_eq!(state.connect_address(), "your-PC-IP:4252");
+        state.settings.allow_lan = false;
+        assert_eq!(state.connect_address(), "127.0.0.1:4252");
+    }
+
+    fn test_state() -> AppState {
+        AppState {
+            page: Page::Share,
+            settings: Settings::default(),
+            data_dir: std::env::temp_dir().join("rustunion-ui-test-unused"),
+            dpi: 96,
+            client_w: 960,
+            client_h: 640,
+            window_active: true,
+            show_focus_ring: false,
+            hot: None,
+            pressed: None,
+            focus: Focus::None,
+            fields: [
+                TextField::default(),
+                TextField::default(),
+                TextField::default(),
+            ],
+            field_drag: None,
+            caret_blink_on: true,
+            notice: None,
+            code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
+            local_ip: None,
+            sources: Vec::new(),
+            sources_error: None,
+            source_scroll: 0,
+            selected_source: "monitor:0".into(),
+            displays: Vec::new(),
+            displays_error: None,
+            host: HostUi {
+                handle: None,
+                stop: None,
+                live: Arc::new(Mutex::new(HostLive::new())),
+                seen_version: 0,
+            },
+            viewer_handle: None,
+            autostart_active: false,
+            autostart_error: None,
+            port_invalid: false,
+            timer_ticks: 0,
+        }
+    }
+}

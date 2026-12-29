@@ -1,4 +1,5 @@
-//! Small helpers shared by the Windows host and viewer binaries.
+//! Small helpers shared by the app window, the host and the viewer (console handling, error
+//! dialog, video backend and frame utilities).
 
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -17,6 +18,67 @@ pub fn hide_console_window() {
     // or buffers that must stay alive.
     unsafe {
         let _ = FreeConsole();
+    }
+}
+
+/// Gives command-line output a visible stream when the program was started from `cmd.exe` or
+/// PowerShell. The binary uses the Windows GUI subsystem so double-clicking it never opens a
+/// console; shells do not hand their console to GUI programs, so `AttachConsole` is needed
+/// there. When stdout is already a pipe or a file (Git Bash, scripts, IDE terminals) it is
+/// left untouched.
+pub fn attach_parent_console() {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+    use windows::core::w;
+    // SAFETY: these calls only inspect or attach this process's console and standard handles;
+    // the handle returned by CreateFileW stays open for the life of the process.
+    unsafe {
+        let has_output = GetStdHandle(STD_OUTPUT_HANDLE)
+            .is_ok_and(|handle| !handle.0.is_null() && handle != INVALID_HANDLE_VALUE);
+        if has_output {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        let Ok(handle) = CreateFileW(
+            w!("CONOUT$"),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_WRITE | FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) else {
+            return;
+        };
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
+/// Shows a blocking error dialog. Used when the app window cannot open and there is no console
+/// to print to.
+pub fn message_box_error(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live for the duration of the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

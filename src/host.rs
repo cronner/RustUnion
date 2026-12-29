@@ -9,9 +9,11 @@
 //! network cannot keep up, whole encoded frames are dropped and a fresh IDR frame is requested so
 //! the viewer never sees a broken reference chain.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -266,10 +268,63 @@ pub fn resolve_source(window: Option<&str>, id: Option<&str>) -> Result<SourceCh
     choose(partial, "contains")
 }
 
+/// Progress reported by the host loop so the app window can show what is happening.
+#[derive(Clone, Debug)]
+pub enum HostEvent {
+    /// The listener is open with `addr` and the pairing code `code` is in use.
+    Listening { addr: SocketAddr, code: String },
+    /// A viewer passed the encrypted handshake.
+    ViewerConnected { peer: SocketAddr },
+    /// Capture and encoding started for the connected viewer.
+    Streaming {
+        title: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        encoder: String,
+    },
+    /// The viewer session ended and the host is waiting for the next viewer again.
+    ViewerDisconnected,
+    /// A viewer could not be served (handshake or capture setup failed); the host keeps
+    /// listening.
+    SessionError(String),
+    /// The host loop has ended.
+    Stopped,
+}
+
 /// Runs the streaming host until the listener fails, a session ends with `--once`, or the process
 /// is stopped. Without `--code` the pairing code is stored in the per-user data directory and
 /// reused on the next start, so viewers can reconnect after a host restart.
 pub fn run_host(options: HostOptions, source: SourceChoice) -> Result<(), String> {
+    run_host_loop(options, source, None, None)
+}
+
+/// Like [`run_host`], but stops soon after `stop` is set and reports progress through
+/// `on_event`. Used by the app window.
+pub fn run_host_controlled(
+    options: HostOptions,
+    source: SourceChoice,
+    stop: Arc<AtomicBool>,
+    on_event: Box<dyn Fn(HostEvent) + Send>,
+) -> Result<(), String> {
+    run_host_loop(options, source, Some(stop), Some(on_event))
+}
+
+fn run_host_loop(
+    options: HostOptions,
+    source: SourceChoice,
+    stop: Option<Arc<AtomicBool>>,
+    on_event: Option<Box<dyn Fn(HostEvent) + Send>>,
+) -> Result<(), String> {
+    let emit = |event: HostEvent| {
+        if let Some(callback) = &on_event {
+            callback(event);
+        }
+    };
+    let should_stop = || {
+        stop.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
     options.validate()?;
     // If the program was moved and an autostart entry points at the old copy, refresh its path.
     if let Err(error) = crate::autostart::reconcile() {
@@ -322,6 +377,10 @@ pub fn run_host(options: HostOptions, source: SourceChoice) -> Result<(), String
     let local = listener
         .local_addr()
         .map_err(|e| format!("could not read listener address: {e}"))?;
+    emit(HostEvent::Listening {
+        addr: local,
+        code: code_display.clone(),
+    });
     println!("Source: \"{}\" [{}]", source.title, source.id);
     println!("Listening on {local}");
     if options.bind.is_loopback() {
@@ -353,20 +412,58 @@ pub fn run_host(options: HostOptions, source: SourceChoice) -> Result<(), String
         Some(InputMode::Inject)
     };
 
+    if stop.is_some() {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("could not set listener mode: {e}"))?;
+    }
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .map_err(|e| format!("accept failed: {e}"))?;
+        if should_stop() {
+            emit(HostEvent::Stopped);
+            return Ok(());
+        }
+        let (stream, peer) = if stop.is_some() {
+            loop {
+                if should_stop() {
+                    emit(HostEvent::Stopped);
+                    return Ok(());
+                }
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => return Err(format!("accept failed: {e}")),
+                }
+            }
+        } else {
+            listener
+                .accept()
+                .map_err(|e| format!("accept failed: {e}"))?
+        };
         let _ = stream.set_nodelay(true);
+        // On Windows a socket accepted from a non-blocking listener is non-blocking as well;
+        // the session code uses blocking reads and writes.
+        if let Err(e) = stream.set_nonblocking(false) {
+            eprintln!("Viewer connection from {peer}: could not switch to blocking mode: {e}");
+            emit(HostEvent::SessionError(format!(
+                "a viewer from {peer} could not be prepared: {e}"
+            )));
+            continue;
+        }
         println!("Viewer connection from {peer}");
         let mut conn = match SecureConnection::accept(stream, &psk) {
             Ok(conn) => conn,
             Err(e) => {
                 eprintln!("Handshake from {peer} rejected: {e}");
+                emit(HostEvent::SessionError(format!(
+                    "a viewer from {peer} failed the pairing handshake"
+                )));
                 continue;
             }
         };
         println!("Encrypted channel established with {peer}");
+        emit(HostEvent::ViewerConnected { peer });
         let input = match &input_mode {
             Some(mode) => match InputHandler::new(input_target, mode.clone()) {
                 Ok(handler) => Some(handler),
@@ -376,22 +473,43 @@ pub fn run_host(options: HostOptions, source: SourceChoice) -> Result<(), String
                     if options.once {
                         return Err(e);
                     }
+                    emit(HostEvent::SessionError(e));
+                    emit(HostEvent::ViewerDisconnected);
                     continue;
                 }
             },
             None => None,
         };
-        let setup = match SessionSetup::open(&backend, &selection, &source.title, &options) {
+        let setup = match SessionSetup::open(
+            &backend,
+            &selection,
+            &source.title,
+            &options,
+            stop.as_deref(),
+        ) {
             Ok(setup) => setup,
             Err(e) => {
+                if should_stop() {
+                    emit(HostEvent::Stopped);
+                    return Ok(());
+                }
                 eprintln!("Could not start capture for {peer}: {e}");
                 drop(conn);
                 if options.once {
                     return Err(e);
                 }
+                emit(HostEvent::SessionError(e));
+                emit(HostEvent::ViewerDisconnected);
                 continue;
             }
         };
+        emit(HostEvent::Streaming {
+            title: setup.info.title.clone(),
+            width: u32::from(setup.info.width),
+            height: u32::from(setup.info.height),
+            fps: u32::from(setup.info.fps),
+            encoder: setup.encoder_desc.clone(),
+        });
         println!(
             "Streaming \"{}\" as {}x{} @ {} fps, encoder {}",
             setup.info.title,
@@ -400,23 +518,30 @@ pub fn run_host(options: HostOptions, source: SourceChoice) -> Result<(), String
             setup.info.fps,
             setup.encoder_desc
         );
-        match run_session(&mut conn, setup, input) {
+        match run_session(&mut conn, setup, input, stop.as_deref()) {
             Ok(summary) => {
                 println!("{summary}");
-                if options.once {
+                emit(HostEvent::ViewerDisconnected);
+                if options.once || should_stop() {
                     break;
                 }
             }
             Err(e) => {
                 eprintln!("Session with {peer} failed: {e}");
+                emit(HostEvent::SessionError(e.clone()));
+                emit(HostEvent::ViewerDisconnected);
                 if options.once {
                     return Err(e);
+                }
+                if should_stop() {
+                    break;
                 }
             }
         }
         drop(conn);
         println!("Waiting for the next viewer (Ctrl+C to stop)...");
     }
+    emit(HostEvent::Stopped);
     Ok(())
 }
 
@@ -434,6 +559,7 @@ impl SessionSetup {
         selection: &ScreenSelection,
         source_title: &str,
         options: &HostOptions,
+        stop: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         let wake = no_wake();
         let mut constraints =
@@ -442,7 +568,7 @@ impl SessionSetup {
         let mut source = backend
             .open_screen(selection, constraints, wake.clone())
             .map_err(|e| format!("open capture: {e}"))?;
-        let first_frame = wait_first_frame(source.as_mut(), Duration::from_secs(6))?;
+        let first_frame = wait_first_frame(source.as_mut(), Duration::from_secs(6), stop)?;
         let (coded_w, coded_h) = coded_size_for(
             first_frame.width,
             first_frame.height,
@@ -490,9 +616,16 @@ impl SessionSetup {
     }
 }
 
-fn wait_first_frame(source: &mut dyn FrameSource, timeout: Duration) -> Result<VideoFrame, String> {
+fn wait_first_frame(
+    source: &mut dyn FrameSource,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<VideoFrame, String> {
     let deadline = Instant::now() + timeout;
     loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("sharing was stopped".into());
+        }
         while let Some(event) = source.try_event() {
             match event {
                 SourceEvent::Ended(reason) => {
@@ -619,6 +752,7 @@ fn run_session(
     conn: &mut SecureConnection,
     setup: SessionSetup,
     mut input: Option<InputHandler>,
+    stop: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let SessionSetup {
         info,
@@ -653,6 +787,9 @@ fn run_session(
     let mut liveness = Liveness::new(Instant::now());
 
     'session: loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            break;
+        }
         if liveness.peer_dead(Instant::now()) {
             viewer_timed_out = true;
             peer_gone = true;

@@ -7,6 +7,76 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+RustUnion is now a full desktop app instead of a command-line engine with a small autostart
+dialog.
+
+### Added
+
+- **App window** (`RustUnionMain`, title `RustUnion`, logical 960×640, resizable, min 960×640,
+  dark custom-drawn GDI UI with the amber accent) with four pages:
+  - **Share**: host status card, Start sharing / Stop sharing, live source list of displays and
+    windows with Refresh and mouse-wheel scrolling, pairing code and address with copy
+    buttons, and live status while listening, connecting and streaming.
+  - **Connect**: host address and pairing code fields (caret, selection by mouse and
+    keyboard, Ctrl+A/C/V/X, WM_PASTE, code auto-formatted in groups of four), full-screen
+    toggle, Connect button that opens the viewer in its own process, and usage tips.
+  - **Displays**: the real Windows screen arrangement drawn from monitor positions, click a
+    tile to pick the shared display, and Share this display / Stop sharing.
+  - **Settings**: port (validated 1024–65535, restored on blur), Allow other PCs, Remote
+    control, Show cursor, Software encoder, **Start host with Windows** with a live preview of
+    the login command, frame rate 15/24/30/60, bitrate 2/4/8/16/32 Mbit/s, maximum size
+    720p/1080p/1440p/4K, viewer full screen and software decoder.
+- **Saved app settings** in `settings.txt` in the data folder (`%LOCALAPPDATA%\RustUnion` or
+  `RUSTUNION_DATA_DIR`): port, fps, bitrate, max size, allow LAN, remote input, cursor,
+  software encoder/decoder, viewer full screen and the last shared display (`monitor:<n>`).
+- **Host inside the app**: `host::run_host_controlled` runs the host in a thread with a stop
+  flag and live events (listening, viewer connected, streaming, disconnected, error, stopped).
+  The app can start and stop sharing on the same port without restarting the window.
+- **Single instance**: a second launch brings the open window forward; `rustunion settings`
+  switches it to the Settings page. `Ctrl+Alt+S` in the viewer now brings up the app window on
+  Settings (or starts it there).
+- **Viewer from the app**: Connect starts `rustunion.exe view ...` as a child process and the
+  app reports when it closes.
+- **DPI-aware layout**: per-monitor-v2 DPI awareness, logical 960×640 client area, handles
+  `WM_DPICHANGED`.
+
+### Changed
+
+- **No console window:** the binary uses the Windows GUI subsystem. Double-clicking opens the
+  app; `cmd.exe`/PowerShell command-line runs attach to the parent console so `--help`, `list`,
+  `host`, `view` and the other subcommands still print normally, and Git Bash pipes keep
+  working. Errors at GUI launch appear in a message box.
+- GUI host options come from the saved settings: `--bind 0.0.0.0` when Allow other PCs is on
+  (otherwise `127.0.0.1`), selected port, fps, bitrate, maximum size, cursor, input, software
+  encoder and the selected display or window source. The login entry uses the last shared
+  display (`monitor:<n>`), since a window cannot be addressed after a reboot.
+- **Start host with Windows** in Settings writes the login command from the current settings
+  (`host --bind 0.0.0.0 --port ... --fps ... --bitrate-mbps ... --max-size ... [--no-cursor]
+  [--no-input] [--software] --id <source> --hidden`) and updates it when settings change.
+- Host accept loop polls the stop flag when controlled by the app, and accepted sockets are
+  switched back to blocking mode (Windows lets a socket accepted from a non-blocking listener
+  inherit non-blocking mode).
+- Replaced the 520×300 settings window (`src/settings_ui.rs`) with the app window; `rustunion`
+  opens Share and `rustunion settings` opens Settings.
+- New modules: `settings`, `textfield`, `uikit`, `displays`, `app_view`, `app_ui`.
+
+### Notes
+
+- Verified on one Windows 11 PC (150% scaling, loopback): 79 unit tests, clippy with
+  `-D warnings`, release build; GUI screenshots of all four pages with synthetic messages;
+  settings persistence and port validation; autostart with private registry keys; host
+  start/stop from the app (listening sockets checked); headless viewer decoded 3 frames from
+  the app-hosted stream; Connect opened the viewer process and the app showed Viewer
+  connected and closing the app ended the viewer process; navigation to Settings kept a
+  maximized window maximized; second-instance navigation; `cmd` and Git Bash CLI output.
+- Not verified yet: two separate PCs over a real LAN/firewall, hardware H.264 decoding in the
+  viewer, real physical input injection, closing the viewer with its X button or Ctrl+Alt+Q
+  (window logic unchanged from 0.1.0), a real Windows login with autostart, the Ctrl+Alt+S
+  chord from a physical keyboard, multi-monitor layouts, DPI other than 150%, older Windows
+  builds, screen readers and high-contrast themes.
+
 ## [0.1.0] - 2026-12-29
 
 First release of RustUnion as a standalone Windows remote desktop app.

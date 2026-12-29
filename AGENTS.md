@@ -9,9 +9,12 @@ contains both sides: `host` captures a window or display with Windows Graphics C
 H.264-encodes it through Media Foundation (`kessel-video`), serves an encrypted TCP stream
 (default port 4252) and injects remote mouse/keyboard input with `SendInput`; `view` decodes
 and shows the stream in a `winit` + `softbuffer` window (or headless) and forwards local input.
-It reconnects by itself after a host restart or network drop. The same binary opens a
-custom-drawn dark settings window (`settings`, no arguments, or `Ctrl+Alt+S` in the viewer)
-with the **Start host with Windows** switch. There are no other crates or services.
+It reconnects by itself after a host restart or network drop. Running `rustunion.exe` with no
+arguments opens a full custom-drawn dark app window with four pages — **Share**, **Connect**,
+**Displays** and **Settings** — that starts and stops the host in a thread, picks the capture
+source, saves settings in `settings.txt` and manages the login entry. The viewer opened from
+Connect runs as a child `rustunion.exe view ...` process because winit needs a process main
+thread. There are no other crates or services.
 
 RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalone
 `deskunion-window` crate in [DeskUnion](https://github.com/luminusOS/deskunion).
@@ -22,13 +25,13 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | --- | --- |
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
-| Binary | `target/release/rustunion.exe` (package and lib `rustunion`) |
-| Version | `Cargo.toml` (`0.1.0`); tags are `vX.Y.Z` |
+| Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
+| Version | `Cargo.toml` (`0.2.0`); tags are `vX.Y.Z` |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` |
-| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`) |
+| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
-| Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY` |
-| Settings window | Class `RustUnionSettings`, title `RustUnion — Settings` |
+| Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
+| App window | Class `RustUnionMain`, title `RustUnion`, logical client 960×640, single instance mutex `Local\RustUnion.MainWindow` |
 
 ## Build and check
 
@@ -44,7 +47,7 @@ cargo build --release
 ```
 
 - Unit tests cover transport-independent modules on every platform; capture, input, viewer,
-  autostart and settings UI compile and run on Windows only.
+  app window, display layout and autostart compile and run on Windows only.
 - Keep `cargo clippy --all-targets -- -D warnings` clean. Every `unsafe` block needs a
   targeted `// SAFETY:` comment; never add a module-wide `undocumented_unsafe_blocks` allow.
 - Do not add dependencies unless they are needed; update the dependency list in
@@ -54,7 +57,7 @@ cargo build --release
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `demo`, `settings`, `autostart`); no arguments opens settings |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
 | `src/pairing.rs` | 120-bit pairing code generate/normalize/display and key derivation |
@@ -62,18 +65,27 @@ cargo build --release
 | `src/secure.rs` | Noise handshake and encrypted transport over TCP |
 | `src/snapshot.rs` | PNG snapshot writer |
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
-| `src/host.rs` | Source selection (`list`), capture, encode, input injection, host session loop |
+| `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, `--record-input` |
-| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, shortcut chord |
-| `src/settings_ui.rs` | Custom GDI settings window: layout, painting, mouse/keyboard, DWM dark frame |
+| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
+| `src/settings.rs` | `Settings` struct, defaults, `settings.txt` load/save, choice tables, login host args |
+| `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
+| `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping |
+| `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
+| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/settings/autostart), wndproc, DWM style, single instance, tests |
+| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the four pages, icons, text fields |
 | `src/autostart.rs` | `Run` entry, `StartupApproved` low bit, `autostart-args.txt`, moved-path reconcile, registry helpers |
-| `src/winutil.rs` | `FreeConsole()` helper for `host --hidden` |
+| `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers |
 | `docs/guide.md` | Full user guide, protocol details, options, security and verification status |
 
 ## Architecture and invariants
 
 - **One standalone binary.** No dependency on DeskUnion, GTK, a service, or another local
   crate. Keep new code inside this repo.
+- **GUI subsystem, CLI output kept.** `#![cfg_attr(windows, windows_subsystem = "windows")]`
+  in `main.rs`; when arguments are present `attach_parent_console()` attaches to the parent
+  console (or keeps an inherited pipe), so `cmd.exe`/PowerShell/Git Bash see output. GUI launch
+  errors go to `message_box_error`. Do not turn the crate into a console binary.
 - **Transport:** one TCP connection at a time. Before stream data, both sides run Noise
   `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` with a 32-byte key derived from the pairing code.
   H.264 access units are chunked at 60,000 bytes. Bump the protocol version when wire
@@ -88,36 +100,61 @@ cargo build --release
   viewer loses focus (`InputReset`) or the peer goes silent. Pointer drags clamp to the video
   edge and always send the release. `Ctrl+Alt+Del` is never sent. `--record-input FILE` logs
   events instead of injecting them.
+- **App window:** custom GDI, not native controls; logical client 960×640 (min and initial
+  size) scaled with `Layout::px` at the window DPI. Per-monitor-v2 awareness is set first; the
+  initial DPI comes from a screen DC (`GetDeviceCaps(LOGPIXELSX)`) because `GetDpiForSystem`
+  returns 96 for per-monitor aware processes; `WM_DPICHANGED` updates `state.dpi` and resizes.
+  The binary stays GUI-subsystem; `WM_ERASEBKGND` returns 1 and `WM_PAINT` paints through a
+  memory bitmap. Pages: Share, Connect, Displays, Settings. Mouse: hover, click, drag-select,
+  wheel scroll of the source list; keyboard: Tab/Shift+Tab focus order, Space/Enter activate,
+  Esc leaves fields, Ctrl+A/C/V/X and `WM_PASTE` in fields, auto-repeat ignored. Focus rings
+  are drawn only after keyboard navigation (`show_focus_ring`); mouse clicks keep the UI quiet.
+  Custom controls are not exposed to UI Automation and ignore high-contrast/text-size settings;
+  do not regress keyboard control.
+- **App controllers:** the host runs in a thread (`run_host_controlled`) with an `Arc<AtomicBool>`
+  stop flag and a shared `HostLive` snapshot updated by `HostEvent`s; the UI polls every 150 ms
+  with a timer. Starting sharing validates settings, picks the selected `SourceChoice` and
+  binds `0.0.0.0` when Allow other PCs is on, otherwise `127.0.0.1`. Stopping asks the host to
+  stop between sessions and frames. Accepted sockets must be switched back to blocking mode
+  on Windows (non-blocking is inherited from the listener).
+- **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
+  `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
+  Do not run the winit event loop in a worker thread: winit panics outside the main thread and
+  release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
+- **Settings:** `settings.txt` is `key=value` lines in the data folder. Defaults: port 4252,
+  fps 30, bitrate 8 Mbit/s, 1920×1080, allow LAN / remote input / cursor on, software
+  encoder/decoder and viewer full screen off, `last_source=monitor:0`. Port input is validated
+  1024–65535; an invalid value is restored on blur with an error notice. Every change saves
+  at once and rewrites the autostart command when autostart is on (`sync_login_entry`).
 - **Autostart:** `autostart::prepare_host_args` adds `--bind 0.0.0.0` and `--hidden` unless
-  present. Turning the switch off remembers custom `host` options in `autostart-args.txt` and
-  turning it on applies them again with the current executable path. `enable` clears the
-  `StartupApproved` value so the in-app switch wins over Task Manager's Startup tab.
-  `reconcile` rewrites a moved executable path only for our own entry (same exe name) and
-  never creates an entry or touches foreign values.
-- **Settings window:** custom GDI, not native controls. Logical client 520×300 at 96 DPI,
-  scaled uniformly with the window DPI (`Layout::px`); dark palette `#141C26` background and
-  `#F59E0B` amber accent. Click targets are the whole switch card and the Close button; Tab
-  moves focus, Space/Enter activates, Esc closes, auto-repeat is ignored, and the amber focus
-  ring is drawn only while the window has focus. The info row comes from
-  `autostart::signin_args()`, never a hardcoded command string, and switches its label between
-  `At sign-in:` and `When turned on:`. Long values and errors use `DT_END_ELLIPSIS` on one line.
-  Keep the value column shared between both info rows. Custom controls have no UI Automation
-  names/roles and ignore high-contrast/text-size settings; do not regress keyboard control.
-- **Data files:** `host-code.txt` and `viewer.txt` are plain text under the data folder; keep
-  the env override working for tests and portable use.
+  present. The app passes explicit `--port`, `--fps`, `--bitrate-mbps`, `--max-size`, optional
+  `--no-cursor`/`--no-input`/`--software` and `--id <source>` so the login host follows the
+  current settings. Turning the switch off remembers custom CLI `host` options in
+  `autostart-args.txt`; the app's own entry is cleared. `enable` clears `StartupApproved` so
+  the in-app switch wins over Task Manager's Startup tab. `reconcile` rewrites a moved
+  executable path only for our own entry and never creates an entry or touches foreign values.
+- **Single instance:** a named mutex plus `FindWindowW("RustUnionMain", "RustUnion")`; a
+  second launch activates the window and posts `WM_APP_NAVIGATE` (wparam = `Page` index) when
+  started with `settings`. `viewer` calls `app_ui::open_settings()` on `Ctrl+Alt+S`.
+- **Data files:** `host-code.txt`, `viewer.txt`, `settings.txt` and `autostart-args.txt` are
+  plain text under the data folder; keep the env overrides working for tests and portable use.
 
 ## Testing rules
 
 - Do not move the developer PC's real mouse or keyboard in tests. Use protocol-level test
   clients, `--record-input`, or synthetic window messages (`PostMessage`/`SendMessage`) at
-  scaled coordinates.
+  physical coordinates (logical values × window DPI / 96).
 - Registry tests must use private key paths via `RUSTUNION_AUTOSTART_KEY` and
-  `RUSTUNION_AUTOSTART_APPROVED_KEY` (unit tests or runtime). Never write to the real `Run`
-  value in tests; check at the end that the private keys were deleted and the real key is
-  untouched.
-- Settings UI runtime checks: launch `rustunion settings` with the private env vars set,
-  find the window by PID and class `RustUnionSettings`, scale logical coordinates by the
-  actual client width/520, and clean up processes and temp data dirs afterwards.
+  `RUSTUNION_AUTOSTART_APPROVED_KEY` (unit tests or runtime) and a private
+  `RUSTUNION_DATA_DIR`. Never write to the real `Run` value in tests; check at the end that
+  the private keys were deleted and the real key is untouched.
+- App UI runtime checks: launch `rustunion.exe` (or `rustunion.exe settings`) with the private
+  env vars set, make the test process DPI aware, find the window by class `RustUnionMain` /
+  title `RustUnion`, scale logical coordinates by `GetDpiForWindow / 96`, and capture client
+  content by cropping the client area out of a `PrintWindow` bitmap of the full window (a
+  GDI HDC from the test process cannot be used directly in the app process). Note the viewer
+  opened from Connect is a child `rustunion.exe` process with its own window. Clean up all
+  processes, temp data and private registry keys afterwards.
 - Record what was actually exercised in `docs/guide.md` under **Verification status**; list
   what was not verified there instead of implying it was.
 
@@ -128,7 +165,8 @@ cargo build --release
 - `src/main.rs` keeps `#![forbid(unsafe_code)]`; Windows FFI lives in the library modules with
   `// SAFETY:` comments and `cfg(windows)` gates.
 - Windows-only code is gated by module (`#[cfg(windows)] pub mod ...`), not per-function stubs
-  where practical. Non-Windows builds must still compile the transport-independent modules.
+  where practical. Non-Windows builds must still compile the transport-independent modules
+  (`config`, `pairing`, `protocol`, `secure`, `settings`, `snapshot`, `textfield`).
 - Match the existing `rustfmt` style (`.rustfmt.toml`, max width 100, edition 2024).
 - Update `README.md` for user-facing behavior, `docs/guide.md` for details/options/security
   and verification, and `CHANGELOG.md` under `[Unreleased]` for every notable change. Bump
@@ -174,4 +212,5 @@ cargo build --release
 - Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI).
 - Not verified: two separate PCs over a real LAN, hardware H.264 decoding in the viewer, real
   physical input injection, a real Windows login with autostart, the `Ctrl+Alt+S` chord from
-  physical keys, DPI scaling above 150%, and older Windows builds. Keep this list honest.
+  physical keys, multi-monitor layouts, DPI scaling other than 150%, and older Windows builds.
+  Keep this list honest.

@@ -1484,7 +1484,7 @@ enum LocalShortcut {
     Quit,
 }
 
-/// `Ctrl+Alt+S` opens the settings window and `Ctrl+Alt+Q` exits the viewer. Only a fresh press
+/// `Ctrl+Alt+S` opens the RustUnion app window on Settings and `Ctrl+Alt+Q` exits the viewer. Only a fresh press
 /// with both modifiers counts; auto-repeat and missing modifiers are forwarded as usual.
 fn local_shortcut(
     code: KeyCode,
@@ -1504,7 +1504,7 @@ fn local_shortcut(
 }
 
 impl ViewerApp {
-    /// Forwards a key to the host. `Ctrl+Alt+S` opens the local settings window and
+    /// Forwards a key to the host. `Ctrl+Alt+S` opens the local app window on Settings and
     /// `Ctrl+Alt+Q` exits locally; each chord is swallowed together with its key release. `Esc`
     /// and every other key go to the host while input is enabled.
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
@@ -1521,11 +1521,11 @@ impl ViewerApp {
             Some(LocalShortcut::Settings) => {
                 self.swallow_s_release = true;
                 // The modifier presses were forwarded before the chord was known; release them
-                // on the host before the settings window takes focus.
+                // on the host before the app window takes focus.
                 if self.input_enabled() {
                     self.input.push(InputAction::Reset);
                 }
-                crate::settings_ui::open_settings_window_in_background();
+                crate::app_ui::open_settings();
                 return;
             }
             Some(LocalShortcut::Quit) => {

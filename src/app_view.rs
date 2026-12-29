@@ -1,0 +1,2224 @@
+//! Layout and painting for the RustUnion app window.
+//!
+//! [`targets`] is the single source of geometry for clickable elements: the window procedure
+//! uses it for hit testing and keyboard focus, and [`paint`] uses the same rectangles, so the
+//! drawn controls and the click areas cannot drift apart.
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{HDC, IntersectClipRect, RestoreDC, SaveDC};
+use windows::core::{PCWSTR, w};
+
+use crate::app_ui::{AppState, Focus, HostPhase, Page, Target, ToggleId, VISIBLE_SOURCE_ROWS};
+use crate::displays::fit_layout;
+use crate::host::SourceKind;
+use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES};
+use crate::textfield::{FieldId, TextField};
+use crate::uikit::{
+    ACCENT, ACCENT_HOVER, ACCENT_PRESSED, BG, BUTTON_BG, BUTTON_BG_HOVER, BUTTON_BG_PRESSED,
+    BUTTON_BORDER, BUTTON_BORDER_HOVER, CARD_BG, CARD_BG_HOVER, CARD_BORDER, CARD_BORDER_HOVER,
+    DANGER_BG, DANGER_BG_HOVER, DANGER_BORDER, DT_CENTERED, DT_SINGLE, DT_WRAP, ERROR, INPUT_BG,
+    INPUT_BORDER, Layout, ON_ACCENT, ROW_HOVER, ROW_SELECTED, SEGMENT_BG, SEGMENT_HOVER,
+    SEGMENT_TEXT, SELECTION_BG, SEPARATOR, SIDEBAR_ACTIVE, SIDEBAR_BG, SIDEBAR_HOVER, SUCCESS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line, draw_switch, draw_text, fill_ellipse,
+    fill_polygon, fill_rect, fill_round, fill_round_border, rgb, stroke_round, text_width,
+};
+
+const SEGOE: PCWSTR = w!("Segoe UI");
+const CONSOLAS: PCWSTR = w!("Consolas");
+const DT_FIELD: u32 = windows::Win32::Graphics::Gdi::DT_LEFT.0
+    | windows::Win32::Graphics::Gdi::DT_SINGLELINE.0
+    | windows::Win32::Graphics::Gdi::DT_VCENTER.0
+    | windows::Win32::Graphics::Gdi::DT_NOPREFIX.0;
+const MUTED_DOT: windows::Win32::Foundation::COLORREF = rgb(100, 116, 139);
+
+// ───────────────────────────── geometry ─────────────────────────────
+
+fn nav_rect(l: Layout, page: Page) -> RECT {
+    l.rect((12, 96 + page as i32 * 46, 176, 42))
+}
+
+fn share_button_rect(l: Layout) -> RECT {
+    l.rect((776, 122, 136, 36))
+}
+
+fn refresh_rect(l: Layout) -> RECT {
+    l.rect((502, 193, 74, 26))
+}
+
+pub(crate) fn source_list_rect(l: Layout) -> RECT {
+    l.rect((228, 224, 348, 336))
+}
+
+fn source_row_rect(l: Layout, visible_row: usize) -> RECT {
+    l.rect((233, 230 + visible_row as i32 * 46, 338, 44))
+}
+
+fn copy_code_rect(l: Layout) -> RECT {
+    l.rect((878, 264, 32, 32))
+}
+
+fn copy_address_rect(l: Layout) -> RECT {
+    l.rect((878, 340, 32, 32))
+}
+
+fn address_field_rect(l: Layout) -> RECT {
+    l.rect((246, 132, 380, 40))
+}
+
+fn code_field_rect(l: Layout) -> RECT {
+    l.rect((246, 204, 380, 40))
+}
+
+fn connect_fullscreen_rect(l: Layout) -> RECT {
+    l.rect((246, 252, 262, 38))
+}
+
+fn connect_button_rect(l: Layout) -> RECT {
+    l.rect((782, 252, 132, 38))
+}
+
+fn display_button_rect(l: Layout) -> RECT {
+    l.rect((752, 438, 160, 38))
+}
+
+fn settings_row_rect(l: Layout, row: i32) -> RECT {
+    l.rect((240, 140 + row * 50, 324, 48))
+}
+
+fn autostart_row_rect(l: Layout) -> RECT {
+    l.rect((240, 450, 324, 48))
+}
+
+fn viewer_row_rect(l: Layout, row: i32) -> RECT {
+    l.rect((604, 382 + row * 48, 312, 42))
+}
+
+fn port_field_rect(l: Layout) -> RECT {
+    l.rect((468, 150, 88, 30))
+}
+
+fn fps_segment_rect(l: Layout, index: usize) -> RECT {
+    l.rect((604 + index as i32 * 79, 160, 73, 30))
+}
+
+fn bitrate_segment_rect(l: Layout, index: usize) -> RECT {
+    l.rect((604 + index as i32 * 63, 220, 57, 30))
+}
+
+fn max_size_segment_rect(l: Layout, index: usize) -> RECT {
+    l.rect((604 + index as i32 * 79, 280, 73, 30))
+}
+
+fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
+    if state.displays.is_empty() {
+        return Vec::new();
+    }
+    let monitors: Vec<(i32, i32, i32, i32)> = state
+        .displays
+        .iter()
+        .map(|display| (display.x, display.y, display.width, display.height))
+        .collect();
+    fit_layout(
+        (l.px(228), l.px(96), l.px(704), l.px(336)),
+        &monitors,
+        l.px(30),
+    )
+    .into_iter()
+    .map(|(x, y, w, h)| RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    })
+    .collect()
+}
+
+/// All clickable rectangles on the current page, in paint order.
+pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
+    let l = Layout::new(state.dpi);
+    let mut out = Vec::new();
+    for page in Page::ALL {
+        out.push((nav_rect(l, page), Target::Nav(page)));
+    }
+    match state.page {
+        Page::Share => {
+            out.push((share_button_rect(l), Target::StartStopSharing));
+            out.push((refresh_rect(l), Target::RefreshSources));
+            let (start, count) = state.visible_source_range();
+            for row in 0..count {
+                out.push((source_row_rect(l, row), Target::SourceRow(start + row)));
+            }
+            out.push((copy_code_rect(l), Target::CopyCode));
+            out.push((copy_address_rect(l), Target::CopyAddress));
+        }
+        Page::Connect => {
+            out.push((address_field_rect(l), Target::Field(FieldId::Address)));
+            out.push((code_field_rect(l), Target::Field(FieldId::Code)));
+            out.push((
+                connect_fullscreen_rect(l),
+                Target::Toggle(ToggleId::ViewerFullscreen),
+            ));
+            out.push((connect_button_rect(l), Target::Connect));
+        }
+        Page::Displays => {
+            for (index, rect) in display_tiles(state, l).into_iter().enumerate() {
+                out.push((rect, Target::DisplayTile(index)));
+            }
+            out.push((display_button_rect(l), Target::DisplayShareButton));
+        }
+        Page::Settings => {
+            out.push((port_field_rect(l), Target::Field(FieldId::Port)));
+            let row_toggles = [
+                ToggleId::AllowLan,
+                ToggleId::RemoteInput,
+                ToggleId::ShowCursor,
+                ToggleId::SoftwareEncoder,
+            ];
+            for (index, toggle) in row_toggles.iter().enumerate() {
+                out.push((
+                    settings_row_rect(l, 1 + index as i32),
+                    Target::Toggle(*toggle),
+                ));
+            }
+            out.push((autostart_row_rect(l), Target::Toggle(ToggleId::Autostart)));
+            for index in 0..FPS_CHOICES.len() {
+                out.push((fps_segment_rect(l, index), Target::SegmentFps(index)));
+            }
+            for index in 0..BITRATE_CHOICES.len() {
+                out.push((
+                    bitrate_segment_rect(l, index),
+                    Target::SegmentBitrate(index),
+                ));
+            }
+            for index in 0..MAX_SIZE_CHOICES.len() {
+                out.push((
+                    max_size_segment_rect(l, index),
+                    Target::SegmentMaxSize(index),
+                ));
+            }
+            out.push((
+                viewer_row_rect(l, 0),
+                Target::Toggle(ToggleId::ViewerFullscreen),
+            ));
+            out.push((
+                viewer_row_rect(l, 1),
+                Target::Toggle(ToggleId::SoftwareDecoder),
+            ));
+        }
+    }
+    out
+}
+
+// ───────────────────────────── text fields ─────────────────────────────
+
+fn field_face(id: FieldId) -> PCWSTR {
+    if id == FieldId::Code { CONSOLAS } else { SEGOE }
+}
+
+/// Width of field text in physical pixels at the field font.
+pub(crate) fn measure_field_text(hdc: HDC, layout: Layout, id: FieldId, text: &str) -> i32 {
+    text_width(hdc, layout, text, 13, 400, field_face(id))
+}
+
+/// Horizontal scroll (physical pixels) that keeps the caret visible while `focused`, or the
+/// stored scroll when not focused. Clamped so the text never scrolls past its ends.
+pub(crate) fn field_scroll_px(
+    hdc: HDC,
+    layout: Layout,
+    field: &TextField,
+    id: FieldId,
+    rect: RECT,
+    focused: bool,
+) -> i32 {
+    let origin = rect.left + layout.px(12);
+    let avail = ((rect.right - layout.px(12)) - origin).max(1);
+    let total = measure_field_text(hdc, layout, id, &field.text());
+    let max_scroll = (total - avail).max(0);
+    if !focused {
+        return field.scroll.clamp(0, max_scroll.max(0));
+    }
+    let caret_x = measure_field_text(hdc, layout, id, &field.prefix(field.caret()));
+    let mut scroll = field.scroll;
+    if caret_x - scroll > avail - layout.px(2) {
+        scroll = caret_x - (avail - layout.px(2));
+    }
+    if caret_x - scroll < 0 {
+        scroll = caret_x;
+    }
+    scroll.clamp(0, max_scroll.max(0))
+}
+
+fn paint_field(
+    hdc: HDC,
+    state: &AppState,
+    l: Layout,
+    id: FieldId,
+    rect: RECT,
+    placeholder: &str,
+    invalid: bool,
+) {
+    let focused = state.focus == Focus::Field(id);
+    let border = if invalid {
+        ERROR
+    } else if focused {
+        ACCENT
+    } else {
+        INPUT_BORDER
+    };
+    let border_width = if focused || invalid {
+        l.px(2).max(1)
+    } else {
+        l.px(1).max(1)
+    };
+    fill_round_border(hdc, rect, l.px(8), INPUT_BG, border, border_width);
+    let field = state.field(id);
+    let face = field_face(id);
+    let text = field.text();
+    let inner_left = rect.left + l.px(12);
+    let inner_right = rect.right - l.px(12);
+    let scroll = field_scroll_px(hdc, l, field, id, rect, focused);
+    // SAFETY: `hdc` is a live device context; the clip and text state are restored with
+    // RestoreDC before returning.
+    let saved = unsafe { SaveDC(hdc) };
+    // SAFETY: `hdc` is a live device context and the coordinates are plain integers.
+    unsafe {
+        let _ = IntersectClipRect(
+            hdc,
+            inner_left,
+            rect.top + l.px(4),
+            inner_right,
+            rect.bottom - l.px(4),
+        );
+    }
+    if text.is_empty() {
+        draw_text(
+            hdc,
+            l,
+            placeholder,
+            13,
+            400,
+            face,
+            TEXT_MUTED,
+            RECT {
+                left: inner_left,
+                top: rect.top,
+                right: inner_right,
+                bottom: rect.bottom,
+            },
+            DT_SINGLE,
+        );
+    } else {
+        if let Some((start, end)) = field.selection() {
+            let x0 = inner_left + measure_field_text(hdc, l, id, &field.prefix(start)) - scroll;
+            let x1 = inner_left + measure_field_text(hdc, l, id, &field.prefix(end)) - scroll;
+            let selection = RECT {
+                left: x0.max(inner_left),
+                top: rect.top + l.px(8),
+                right: x1.min(inner_right),
+                bottom: rect.bottom - l.px(8),
+            };
+            if selection.right > selection.left {
+                fill_rect(hdc, selection, SELECTION_BG);
+            }
+        }
+        let total = measure_field_text(hdc, l, id, &text);
+        let text_rect = RECT {
+            left: inner_left - scroll,
+            top: rect.top,
+            right: inner_left - scroll + total.max(1) + l.px(2),
+            bottom: rect.bottom,
+        };
+        draw_text(
+            hdc,
+            l,
+            &text,
+            13,
+            400,
+            face,
+            TEXT_PRIMARY,
+            text_rect,
+            DT_FIELD,
+        );
+        if focused && state.window_active && state.caret_blink_on {
+            let caret_x =
+                inner_left + measure_field_text(hdc, l, id, &field.prefix(field.caret())) - scroll;
+            fill_rect(
+                hdc,
+                RECT {
+                    left: caret_x,
+                    top: rect.top + l.px(9),
+                    right: caret_x + l.px(2).max(1),
+                    bottom: rect.bottom - l.px(9),
+                },
+                ACCENT,
+            );
+        }
+    }
+    // SAFETY: `saved` came from SaveDC on the same live device context above.
+    unsafe {
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
+// ───────────────────────────── icons ─────────────────────────────
+
+// Icons are drawn in a square box with physical top-left `(x, y)` and physical side `size`.
+// Shapes are authored on an 18 × 18 grid and scaled into the box.
+fn icon_x(x: i32, size: i32, logical: i32) -> i32 {
+    x + (logical * size + 9) / 18
+}
+
+fn icon_rect(x: i32, y: i32, size: i32, a: i32, b: i32, c: i32, d: i32) -> RECT {
+    RECT {
+        left: icon_x(x, size, a),
+        top: icon_x(y, size, b),
+        right: icon_x(x, size, a + c),
+        bottom: icon_x(y, size, b + d),
+    }
+}
+
+fn icon_stroke(size: i32) -> i32 {
+    (size / 9).max(1)
+}
+
+fn icon_monitor(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 1, 2, 16, 11),
+        size / 9,
+        color,
+        icon_stroke(size),
+    );
+    fill_rect(hdc, icon_rect(x, y, size, 8, 13, 2, 3), color);
+    fill_round(hdc, icon_rect(x, y, size, 4, 15, 10, 2), size / 18, color);
+}
+
+fn icon_window(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 1, 2, 16, 14),
+        size / 9,
+        color,
+        icon_stroke(size),
+    );
+    fill_rect(hdc, icon_rect(x, y, size, 3, 6, 12, 1), color);
+}
+
+fn icon_arrow(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    let pts = |a: i32, b: i32| (icon_x(x, size, a), icon_x(y, size, b));
+    let (x0, y0) = pts(2, 9);
+    let (x1, y1) = pts(16, 9);
+    draw_line(hdc, x0, y0, x1, y1, color, width);
+    let (ax0, ay0) = pts(11, 4);
+    let (ax1, ay1) = pts(11, 14);
+    let (tip_x, tip_y) = pts(16, 9);
+    draw_line(hdc, ax0, ay0, tip_x, tip_y, color, width);
+    draw_line(hdc, ax1, ay1, tip_x, tip_y, color, width);
+}
+
+fn icon_layout(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 0, 3, 8, 11),
+        size / 9,
+        color,
+        width,
+    );
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 10, 6, 8, 9),
+        size / 9,
+        color,
+        width,
+    );
+}
+
+fn icon_sliders(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    for line_y in [4, 9, 14] {
+        let (x0, y0) = (icon_x(x, size, 2), icon_x(y, size, line_y));
+        let (x1, y1) = (icon_x(x, size, 16), icon_x(y, size, line_y));
+        draw_line(hdc, x0, y0, x1, y1, color, width);
+    }
+    fill_ellipse(hdc, icon_rect(x, y, size, 8, 1, 6, 6), color);
+    fill_ellipse(hdc, icon_rect(x, y, size, 2, 6, 6, 6), color);
+    fill_ellipse(hdc, icon_rect(x, y, size, 10, 11, 6, 6), color);
+}
+
+fn icon_play(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let points = [
+        POINT {
+            x: icon_x(x, size, 5),
+            y: icon_x(y, size, 2),
+        },
+        POINT {
+            x: icon_x(x, size, 15),
+            y: icon_x(y, size, 9),
+        },
+        POINT {
+            x: icon_x(x, size, 5),
+            y: icon_x(y, size, 16),
+        },
+    ];
+    fill_polygon(hdc, &points, color);
+}
+
+fn icon_copy(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 2, 2, 8, 10),
+        size / 9,
+        color,
+        width,
+    );
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 7, 6, 9, 10),
+        size / 9,
+        color,
+        width,
+    );
+}
+
+fn icon_check(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    let (x0, y0) = (icon_x(x, size, 4), icon_x(y, size, 9));
+    let (x1, y1) = (icon_x(x, size, 7), icon_x(y, size, 13));
+    let (x2, y2) = (icon_x(x, size, 14), icon_x(y, size, 5));
+    draw_line(hdc, x0, y0, x1, y1, color, width);
+    draw_line(hdc, x1, y1, x2, y2, color, width);
+}
+
+fn page_icon(
+    hdc: HDC,
+    page: Page,
+    x: i32,
+    y: i32,
+    size: i32,
+    color: windows::Win32::Foundation::COLORREF,
+) {
+    match page {
+        Page::Share => icon_monitor(hdc, x, y, size, color),
+        Page::Connect => icon_arrow(hdc, x, y, size, color),
+        Page::Displays => icon_layout(hdc, x, y, size, color),
+        Page::Settings => icon_sliders(hdc, x, y, size, color),
+    }
+}
+
+// ───────────────────────────── controls ─────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+#[allow(clippy::too_many_arguments)]
+type IconFn = fn(HDC, i32, i32, i32, windows::Win32::Foundation::COLORREF);
+
+/// Fill, border and text colors for a button in the given state.
+fn button_colors(
+    kind: ButtonKind,
+    hover: bool,
+    pressed: bool,
+) -> (
+    windows::Win32::Foundation::COLORREF,
+    windows::Win32::Foundation::COLORREF,
+    windows::Win32::Foundation::COLORREF,
+) {
+    match kind {
+        ButtonKind::Primary => (
+            if pressed {
+                ACCENT_PRESSED
+            } else if hover {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            },
+            if pressed {
+                ACCENT_PRESSED
+            } else if hover {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            },
+            ON_ACCENT,
+        ),
+        ButtonKind::Secondary => (
+            if pressed {
+                BUTTON_BG_PRESSED
+            } else if hover {
+                BUTTON_BG_HOVER
+            } else {
+                BUTTON_BG
+            },
+            if hover {
+                BUTTON_BORDER_HOVER
+            } else {
+                BUTTON_BORDER
+            },
+            TEXT_PRIMARY,
+        ),
+        ButtonKind::Danger => (
+            if pressed {
+                DANGER_BG
+            } else if hover {
+                DANGER_BG_HOVER
+            } else {
+                DANGER_BG
+            },
+            if hover { ERROR } else { DANGER_BORDER },
+            rgb(254, 202, 202),
+        ),
+        ButtonKind::Ghost => (
+            if pressed {
+                BUTTON_BG_PRESSED
+            } else if hover {
+                SIDEBAR_HOVER
+            } else {
+                CARD_BG
+            },
+            CARD_BG,
+            if hover { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        ),
+    }
+}
+
+fn paint_button(
+    hdc: HDC,
+    l: Layout,
+    rect: RECT,
+    label: &str,
+    kind: ButtonKind,
+    hover: bool,
+    pressed: bool,
+) {
+    let (fill, border, text_color) = button_colors(kind, hover, pressed);
+    if kind == ButtonKind::Ghost && !hover && !pressed {
+        // Blend into the card it sits on; no filled background needed.
+        draw_text(hdc, l, label, 12, 500, SEGOE, text_color, rect, DT_CENTERED);
+        return;
+    }
+    fill_round_border(hdc, rect, l.px(8), fill, border, l.px(1).max(1));
+    draw_text(hdc, l, label, 13, 600, SEGOE, text_color, rect, DT_CENTERED);
+}
+
+/// Paints a button with a small icon and its label centered together as one group.
+#[allow(clippy::too_many_arguments)]
+fn paint_button_with_icon(
+    hdc: HDC,
+    l: Layout,
+    rect: RECT,
+    label: &str,
+    kind: ButtonKind,
+    hover: bool,
+    pressed: bool,
+    draw_icon: IconFn,
+) {
+    let (fill, border, text_color) = button_colors(kind, hover, pressed);
+    fill_round_border(hdc, rect, l.px(8), fill, border, l.px(1).max(1));
+    let text_w = text_width(hdc, l, label, 13, 600, SEGOE);
+    let icon_size = l.px(15);
+    let gap = l.px(8);
+    let total = icon_size + gap + text_w;
+    let start = rect.left + ((rect.right - rect.left) - total) / 2;
+    let icon_y = (rect.top + rect.bottom) / 2 - icon_size / 2;
+    draw_icon(hdc, start, icon_y, icon_size, text_color);
+    let text_rect = RECT {
+        left: start + icon_size + gap,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    draw_text(
+        hdc, l, label, 13, 600, SEGOE, text_color, text_rect, DT_SINGLE,
+    );
+}
+
+fn paint_focus_ring(
+    hdc: HDC,
+    l: Layout,
+    state: &AppState,
+    target: Target,
+    rect: RECT,
+    radius: i32,
+) {
+    if state.show_focus_ring && state.focus == Focus::Target(target) && state.window_active {
+        let ring = RECT {
+            left: rect.left - l.px(3),
+            top: rect.top - l.px(3),
+            right: rect.right + l.px(3),
+            bottom: rect.bottom + l.px(3),
+        };
+        stroke_round(hdc, ring, radius + l.px(3), ACCENT, l.px(2).max(1));
+    }
+}
+
+fn paint_icon_button(
+    hdc: HDC,
+    state: &AppState,
+    l: Layout,
+    rect: RECT,
+    target: Target,
+    draw_icon: fn(HDC, i32, i32, i32, windows::Win32::Foundation::COLORREF),
+) {
+    let hover = state.hot == Some(target) || state.focus == Focus::Target(target);
+    let pressed = hover && state.pressed == Some(target);
+    let fill = if pressed {
+        BUTTON_BG_PRESSED
+    } else if hover {
+        BUTTON_BG_HOVER
+    } else {
+        BUTTON_BG
+    };
+    let border = if hover {
+        BUTTON_BORDER_HOVER
+    } else {
+        BUTTON_BORDER
+    };
+    fill_round_border(hdc, rect, l.px(7), fill, border, l.px(1).max(1));
+    let icon_color = if hover { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let size = l.px(18);
+    let x = (rect.left + rect.right) / 2 - size / 2;
+    let y = (rect.top + rect.bottom) / 2 - size / 2;
+    draw_icon(hdc, x, y, size, icon_color);
+    paint_focus_ring(hdc, l, state, target, rect, l.px(7));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_toggle_row(
+    hdc: HDC,
+    state: &AppState,
+    l: Layout,
+    row_rect: RECT,
+    title: &str,
+    description: &str,
+    on: bool,
+    target: Target,
+) {
+    let hover = state.hot == Some(target);
+    if hover {
+        fill_round(hdc, row_rect, l.px(8), ROW_HOVER);
+    }
+    draw_text(
+        hdc,
+        l,
+        title,
+        13,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        RECT {
+            left: row_rect.left + l.px(4),
+            top: row_rect.top + l.px(2),
+            right: row_rect.right - l.px(56),
+            bottom: row_rect.top + l.px(20),
+        },
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        description,
+        11,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        RECT {
+            left: row_rect.left + l.px(4),
+            top: row_rect.top + l.px(21),
+            right: row_rect.right - l.px(52),
+            bottom: row_rect.top + l.px(37),
+        },
+        DT_SINGLE,
+    );
+    let switch_rect = RECT {
+        left: row_rect.right - l.px(48),
+        top: row_rect.top + l.px(12),
+        right: row_rect.right - l.px(4),
+        bottom: row_rect.top + l.px(36),
+    };
+    draw_switch(hdc, switch_rect, on, hover, l.px(12));
+    paint_focus_ring(hdc, l, state, target, switch_rect, l.px(12));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_segment(
+    hdc: HDC,
+    state: &AppState,
+    l: Layout,
+    rect: RECT,
+    label: &str,
+    selected: bool,
+    target: Target,
+) {
+    let hover = state.hot == Some(target);
+    let pressed = hover && state.pressed == Some(target);
+    let (fill, border, text_color, weight) = if selected {
+        (ACCENT, ACCENT, ON_ACCENT, 600)
+    } else if pressed {
+        (BUTTON_BG_PRESSED, BUTTON_BORDER_HOVER, TEXT_PRIMARY, 500)
+    } else if hover {
+        (SEGMENT_HOVER, BUTTON_BORDER_HOVER, TEXT_PRIMARY, 500)
+    } else {
+        (SEGMENT_BG, rgb(38, 52, 72), SEGMENT_TEXT, 500)
+    };
+    fill_round_border(hdc, rect, l.px(8), fill, border, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        label,
+        12,
+        weight,
+        SEGOE,
+        text_color,
+        rect,
+        DT_CENTERED,
+    );
+    if state.show_focus_ring && state.focus == Focus::Target(target) && state.window_active {
+        let ring = RECT {
+            left: rect.left - l.px(2),
+            top: rect.top - l.px(2),
+            right: rect.right + l.px(2),
+            bottom: rect.bottom + l.px(2),
+        };
+        let ring_color = if selected { TEXT_PRIMARY } else { ACCENT };
+        stroke_round(hdc, ring, l.px(9), ring_color, l.px(2).max(1));
+    }
+}
+
+// ───────────────────────────── sidebar and chrome ─────────────────────────────
+
+fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
+    let width = l.px(200);
+    let height = state.client_h;
+    fill_rect(
+        hdc,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        SIDEBAR_BG,
+    );
+    fill_rect(
+        hdc,
+        RECT {
+            left: width - l.px(1).max(1),
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        SEPARATOR,
+    );
+    // Brand mark.
+    let logo = l.rect((20, 22, 30, 30));
+    fill_round(hdc, logo, l.px(8), ACCENT);
+    draw_text(hdc, l, "R", 17, 700, SEGOE, ON_ACCENT, logo, DT_CENTERED);
+    draw_text(
+        hdc,
+        l,
+        "RustUnion",
+        16,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((58, 21, 132, 22)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Remote desktop",
+        11,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((58, 42, 132, 16)),
+        DT_SINGLE,
+    );
+
+    for page in Page::ALL {
+        let rect = nav_rect(l, page);
+        let active = state.page == page;
+        let target = Target::Nav(page);
+        let hover = state.hot == Some(target);
+        if active {
+            fill_round(hdc, rect, l.px(8), SIDEBAR_ACTIVE);
+            let bar = RECT {
+                left: rect.left,
+                top: rect.top + l.px(9),
+                right: rect.left + l.px(3),
+                bottom: rect.bottom - l.px(9),
+            };
+            fill_round(hdc, bar, l.px(2), ACCENT);
+        } else if hover {
+            fill_round(hdc, rect, l.px(8), SIDEBAR_HOVER);
+        }
+        let icon_color = if active {
+            ACCENT
+        } else if hover {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let icon_size = l.px(18);
+        page_icon(
+            hdc,
+            page,
+            rect.left + l.px(16),
+            rect.top + ((rect.bottom - rect.top) - icon_size) / 2,
+            icon_size,
+            icon_color,
+        );
+        let label_color = if active || hover {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let label_rect = RECT {
+            left: rect.left + l.px(44),
+            top: rect.top,
+            right: rect.right - l.px(8),
+            bottom: rect.bottom,
+        };
+        draw_text(
+            hdc,
+            l,
+            page.title(),
+            14,
+            if active { 600 } else { 500 },
+            SEGOE,
+            label_color,
+            label_rect,
+            DT_SINGLE,
+        );
+        paint_focus_ring(hdc, l, state, target, rect, l.px(8));
+    }
+
+    // Bottom status block.
+    let separator_y = height - l.px(100);
+    fill_rect(
+        hdc,
+        RECT {
+            left: l.px(20),
+            top: separator_y,
+            right: l.px(180),
+            bottom: separator_y + l.px(1).max(1),
+        },
+        SEPARATOR,
+    );
+    let sharing = state.host_running();
+    let viewer = state.viewer_running();
+    let dot_color = if sharing { SUCCESS } else { MUTED_DOT };
+    let dot = l.rect((24, 0, 8, 8));
+    let dot_rect = RECT {
+        left: dot.left,
+        top: separator_y + l.px(19),
+        right: dot.right,
+        bottom: separator_y + l.px(27),
+    };
+    fill_ellipse(hdc, dot_rect, dot_color);
+    let status = match (sharing, viewer) {
+        (true, true) => "Sharing · Viewer open",
+        (true, false) => "Sharing is on",
+        (false, true) => "Viewer is open",
+        (false, false) => "Not sharing",
+    };
+    draw_text(
+        hdc,
+        l,
+        status,
+        12,
+        500,
+        SEGOE,
+        TEXT_SECONDARY,
+        RECT {
+            left: l.px(40),
+            top: separator_y + l.px(13),
+            right: l.px(194),
+            bottom: separator_y + l.px(33),
+        },
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        concat!("Version ", env!("CARGO_PKG_VERSION")),
+        11,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        RECT {
+            left: l.px(20),
+            top: height - l.px(34),
+            right: l.px(190),
+            bottom: height - l.px(16),
+        },
+        DT_SINGLE,
+    );
+}
+
+fn paint_header(hdc: HDC, state: &AppState, l: Layout) {
+    draw_text(
+        hdc,
+        l,
+        state.page.title(),
+        24,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((228, 20, 600, 32)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        state.page.subtitle(),
+        13,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((228, 54, 704, 20)),
+        DT_SINGLE,
+    );
+}
+
+fn paint_footer(hdc: HDC, state: &AppState, l: Layout) {
+    let rect = RECT {
+        left: l.px(228),
+        top: state.client_h - l.px(42),
+        right: l.px(228 + 704),
+        bottom: state.client_h - l.px(18),
+    };
+    if let Some(notice) = &state.notice {
+        draw_text(
+            hdc,
+            l,
+            &notice.text,
+            12,
+            500,
+            SEGOE,
+            if notice.is_error {
+                ERROR
+            } else {
+                TEXT_SECONDARY
+            },
+            rect,
+            DT_SINGLE,
+        );
+    } else if let Some(error) = &state.autostart_error
+        && state.page == Page::Settings
+    {
+        draw_text(
+            hdc,
+            l,
+            &format!("Start with Windows: {error}"),
+            12,
+            500,
+            SEGOE,
+            ERROR,
+            rect,
+            DT_SINGLE,
+        );
+    } else if state.page == Page::Settings {
+        let (text, color) = if state.port_invalid {
+            ("Port must be 1024 to 65535.", ERROR)
+        } else {
+            ("Changes are saved immediately.", TEXT_MUTED)
+        };
+        draw_text(hdc, l, text, 12, 400, SEGOE, color, rect, DT_SINGLE);
+    }
+}
+
+// ───────────────────────────── Share page ─────────────────────────────
+
+fn pretty_address(state: &AppState, addr: &str) -> String {
+    if let Some(port) = addr.strip_prefix("0.0.0.0:")
+        && let Some(ip) = state.local_ip
+    {
+        return format!("{ip}:{port}");
+    }
+    addr.to_string()
+}
+
+fn selected_source_label(state: &AppState) -> String {
+    state
+        .sources
+        .iter()
+        .find(|row| row.id == state.selected_source)
+        .map(|row| row.title.clone())
+        .unwrap_or_else(|| state.selected_source.clone())
+}
+
+fn paint_share(hdc: HDC, state: &AppState, l: Layout) {
+    // Host status card.
+    let card = l.rect((228, 96, 704, 88));
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    let live = state.host_snapshot();
+    let running = state.host_running();
+    let (dot_color, title, subtitle, subtitle_color) = if !running {
+        (
+            MUTED_DOT,
+            "Sharing is off".to_string(),
+            "Choose what to share, then start.".to_string(),
+            TEXT_SECONDARY,
+        )
+    } else {
+        match &live.phase {
+            HostPhase::Starting => (
+                ACCENT,
+                "Starting sharing...".to_string(),
+                "Preparing the capture and the connection.".to_string(),
+                TEXT_SECONDARY,
+            ),
+            HostPhase::Listening { addr } => (
+                ACCENT,
+                "Sharing is on - waiting for a viewer".to_string(),
+                format!(
+                    "Sharing {}. Listening on {}.",
+                    selected_source_label(state),
+                    pretty_address(state, addr)
+                ),
+                TEXT_SECONDARY,
+            ),
+            HostPhase::ViewerConnected { peer } => (
+                SUCCESS,
+                "Viewer connected".to_string(),
+                format!("{peer} is connecting..."),
+                TEXT_SECONDARY,
+            ),
+            HostPhase::Streaming {
+                title,
+                width,
+                height,
+                fps,
+                encoder: _,
+            } => (
+                SUCCESS,
+                "Viewer connected".to_string(),
+                format!("\"{title}\" - {width} x {height} at {fps} fps"),
+                TEXT_SECONDARY,
+            ),
+            HostPhase::Waiting { addr } => {
+                let base = format!(
+                    "Sharing {}. Listening on {}.",
+                    selected_source_label(state),
+                    pretty_address(state, addr)
+                );
+                let subtitle = match &live.last_error {
+                    Some(error) => format!("{base} Last attempt: {error}"),
+                    None => base,
+                };
+                (
+                    ACCENT,
+                    "Sharing is on - waiting for a viewer".to_string(),
+                    subtitle,
+                    TEXT_SECONDARY,
+                )
+            }
+            HostPhase::Failed { error } => {
+                (ERROR, "Sharing stopped".to_string(), error.clone(), ERROR)
+            }
+            HostPhase::Stopped => (
+                MUTED_DOT,
+                "Sharing is off".to_string(),
+                "Choose what to share, then start.".to_string(),
+                TEXT_SECONDARY,
+            ),
+        }
+    };
+    let dot = l.rect((248, 0, 12, 12));
+    fill_ellipse(
+        hdc,
+        RECT {
+            left: dot.left,
+            top: l.px(96 + 24),
+            right: dot.right,
+            bottom: l.px(96 + 36),
+        },
+        dot_color,
+    );
+    draw_text(
+        hdc,
+        l,
+        &title,
+        16,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((270, 96 + 15, 505, 24)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        &subtitle,
+        12,
+        400,
+        SEGOE,
+        subtitle_color,
+        l.rect((270, 96 + 42, 512, 18)),
+        DT_SINGLE,
+    );
+    let button = share_button_rect(l);
+    let hover = state.hot == Some(Target::StartStopSharing);
+    let pressed = hover && state.pressed == Some(Target::StartStopSharing);
+    if running {
+        paint_button(
+            hdc,
+            l,
+            button,
+            "Stop sharing",
+            ButtonKind::Danger,
+            hover,
+            pressed,
+        );
+    } else {
+        paint_button_with_icon(
+            hdc,
+            l,
+            button,
+            "Start sharing",
+            ButtonKind::Primary,
+            hover,
+            pressed,
+            icon_play,
+        );
+    }
+    paint_focus_ring(hdc, l, state, Target::StartStopSharing, button, l.px(8));
+
+    // "What to share" heading and refresh button.
+    draw_text(
+        hdc,
+        l,
+        "What to share",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((228, 194, 260, 22)),
+        DT_SINGLE,
+    );
+    let refresh = refresh_rect(l);
+    let refresh_hover = state.hot == Some(Target::RefreshSources);
+    paint_button(
+        hdc,
+        l,
+        refresh,
+        "Refresh",
+        ButtonKind::Ghost,
+        refresh_hover,
+        refresh_hover && state.pressed == Some(Target::RefreshSources),
+    );
+    paint_focus_ring(hdc, l, state, Target::RefreshSources, refresh, l.px(8));
+
+    // Source list.
+    let list = source_list_rect(l);
+    fill_round_border(hdc, list, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    if let Some(error) = &state.sources_error {
+        draw_text(
+            hdc,
+            l,
+            &format!("Could not list displays and windows: {error}"),
+            12,
+            400,
+            SEGOE,
+            ERROR,
+            RECT {
+                left: list.left + l.px(16),
+                top: list.top + l.px(16),
+                right: list.right - l.px(16),
+                bottom: list.bottom - l.px(16),
+            },
+            DT_WRAP,
+        );
+    } else if state.sources.is_empty() {
+        draw_text(
+            hdc,
+            l,
+            "No displays or windows found. Click Refresh.",
+            12,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            RECT {
+                left: list.left + l.px(16),
+                top: list.top + l.px(16),
+                right: list.right - l.px(16),
+                bottom: list.top + l.px(48),
+            },
+            DT_SINGLE,
+        );
+    } else {
+        let (start, count) = state.visible_source_range();
+        for visible in 0..count {
+            let index = start + visible;
+            let Some(row) = state.sources.get(index) else {
+                continue;
+            };
+            let rect = source_row_rect(l, visible);
+            let target = Target::SourceRow(index);
+            let selected = row.id == state.selected_source;
+            let hover = state.hot == Some(target);
+            if selected {
+                fill_round_border(hdc, rect, l.px(8), ROW_SELECTED, ACCENT, l.px(1).max(1));
+            } else if hover {
+                fill_round(hdc, rect, l.px(8), ROW_HOVER);
+            }
+            let icon_color = if selected { ACCENT } else { TEXT_SECONDARY };
+            let icon_size = l.px(18);
+            let icon_x = rect.left + l.px(12);
+            let icon_y = (rect.top + rect.bottom) / 2 - icon_size / 2;
+            match row.kind {
+                SourceKind::Display => icon_monitor(hdc, icon_x, icon_y, icon_size, icon_color),
+                SourceKind::Window => icon_window(hdc, icon_x, icon_y, icon_size, icon_color),
+            }
+            draw_text(
+                hdc,
+                l,
+                &row.title,
+                13,
+                if selected { 600 } else { 500 },
+                SEGOE,
+                TEXT_PRIMARY,
+                RECT {
+                    left: rect.left + l.px(44),
+                    top: rect.top + l.px(5),
+                    right: rect.right - l.px(30),
+                    bottom: rect.top + l.px(24),
+                },
+                DT_SINGLE,
+            );
+            let kind = match row.kind {
+                SourceKind::Display => "Display",
+                SourceKind::Window => "Window",
+            };
+            draw_text(
+                hdc,
+                l,
+                &format!("{} x {}  ·  {}", row.width, row.height, kind),
+                11,
+                400,
+                SEGOE,
+                if selected { TEXT_SECONDARY } else { TEXT_MUTED },
+                RECT {
+                    left: rect.left + l.px(44),
+                    top: rect.top + l.px(24),
+                    right: rect.right - l.px(30),
+                    bottom: rect.top + l.px(40),
+                },
+                DT_SINGLE,
+            );
+            if selected {
+                let icon_size = l.px(18);
+                icon_check(
+                    hdc,
+                    rect.right - l.px(30),
+                    (rect.top + rect.bottom) / 2 - icon_size / 2,
+                    icon_size,
+                    ACCENT,
+                );
+            }
+            paint_focus_ring(hdc, l, state, target, rect, l.px(8));
+        }
+        // Scrollbar.
+        let total = state.sources.len();
+        if total > VISIBLE_SOURCE_ROWS {
+            let track = RECT {
+                left: list.right - l.px(9),
+                top: list.top + l.px(12),
+                right: list.right - l.px(5),
+                bottom: list.bottom - l.px(12),
+            };
+            fill_round(hdc, track, l.px(2), rgb(30, 41, 59));
+            let track_h = track.bottom - track.top;
+            let thumb_h = ((track_h as f64) * VISIBLE_SOURCE_ROWS as f64 / total as f64)
+                .round()
+                .max(l.px(24) as f64) as i32;
+            let max_scroll = total - VISIBLE_SOURCE_ROWS;
+            let max_top = track_h - thumb_h;
+            let top = track.top
+                + if max_scroll == 0 {
+                    0
+                } else {
+                    ((max_top as f64) * state.source_scroll as f64 / max_scroll as f64).round()
+                        as i32
+                };
+            fill_round(
+                hdc,
+                RECT {
+                    left: track.left,
+                    top,
+                    right: track.right,
+                    bottom: top + thumb_h.min(track_h),
+                },
+                l.px(2),
+                rgb(100, 116, 139),
+            );
+        }
+    }
+
+    // Connection card: pairing code and address for the other PC.
+    let info = l.rect((592, 224, 340, 252));
+    fill_round_border(hdc, info, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "PAIRING CODE",
+        11,
+        600,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((608, 240, 200, 14)),
+        DT_SINGLE,
+    );
+    let code_box = l.rect((608, 258, 308, 44));
+    fill_round_border(
+        hdc,
+        code_box,
+        l.px(10),
+        INPUT_BG,
+        INPUT_BORDER,
+        l.px(1).max(1),
+    );
+    draw_text(
+        hdc,
+        l,
+        &state.code,
+        14,
+        600,
+        CONSOLAS,
+        TEXT_PRIMARY,
+        l.rect((620, 258, 252, 44)),
+        DT_SINGLE,
+    );
+    paint_icon_button(
+        hdc,
+        state,
+        l,
+        copy_code_rect(l),
+        Target::CopyCode,
+        icon_copy,
+    );
+    draw_text(
+        hdc,
+        l,
+        "ADDRESS",
+        11,
+        600,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((608, 318, 200, 14)),
+        DT_SINGLE,
+    );
+    let address_box = l.rect((608, 336, 308, 40));
+    fill_round_border(
+        hdc,
+        address_box,
+        l.px(10),
+        INPUT_BG,
+        INPUT_BORDER,
+        l.px(1).max(1),
+    );
+    draw_text(
+        hdc,
+        l,
+        &state.connect_address(),
+        13,
+        500,
+        CONSOLAS,
+        TEXT_PRIMARY,
+        l.rect((620, 336, 248, 40)),
+        DT_SINGLE,
+    );
+    paint_icon_button(
+        hdc,
+        state,
+        l,
+        copy_address_rect(l),
+        Target::CopyAddress,
+        icon_copy,
+    );
+    if state.settings.allow_lan {
+        draw_text(
+            hdc,
+            l,
+            "On the other PC, open Connect and enter this address and code. Use the copy buttons to move them.",
+            12,
+            400,
+            SEGOE,
+            TEXT_MUTED,
+            l.rect((608, 386, 308, 52)),
+            DT_WRAP,
+        );
+    } else {
+        draw_text(
+            hdc,
+            l,
+            "Only this PC can connect. Turn on \"Allow other PCs\" in Settings to let another PC connect.",
+            12,
+            400,
+            SEGOE,
+            ACCENT,
+            l.rect((608, 386, 308, 52)),
+            DT_WRAP,
+        );
+    }
+    draw_text(
+        hdc,
+        l,
+        &format!(
+            "{} fps  ·  {} Mbit/s  ·  max {} x {}",
+            state.settings.fps,
+            state.settings.bitrate_mbps,
+            state.settings.max_width,
+            state.settings.max_height
+        ),
+        11,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((608, 444, 308, 16)),
+        DT_SINGLE,
+    );
+}
+
+// ───────────────────────────── Connect page ─────────────────────────────
+
+fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
+    let card = l.rect((228, 96, 704, 228));
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Host address",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 112, 300, 16)),
+        DT_SINGLE,
+    );
+    paint_field(
+        hdc,
+        state,
+        l,
+        FieldId::Address,
+        address_field_rect(l),
+        "192.168.1.20:4252",
+        false,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Pairing code",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 184, 300, 16)),
+        DT_SINGLE,
+    );
+    paint_field(
+        hdc,
+        state,
+        l,
+        FieldId::Code,
+        code_field_rect(l),
+        "ABCD-EFGH-IJKL-MNOP-QRST-UVWX",
+        false,
+    );
+
+    // Full-screen toggle.
+    let row = connect_fullscreen_rect(l);
+    let target = Target::Toggle(ToggleId::ViewerFullscreen);
+    let hover = state.hot == Some(target);
+    if hover {
+        fill_round(hdc, row, l.px(8), ROW_HOVER);
+    }
+    let switch_rect = l.rect((246, 260, 40, 22));
+    draw_switch(
+        hdc,
+        switch_rect,
+        state.settings.viewer_fullscreen,
+        hover,
+        l.px(11),
+    );
+    draw_text(
+        hdc,
+        l,
+        "Open in full screen",
+        13,
+        500,
+        SEGOE,
+        if hover { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        RECT {
+            left: row.left + l.px(50),
+            top: row.top,
+            right: row.right,
+            bottom: row.bottom,
+        },
+        DT_SINGLE,
+    );
+    paint_focus_ring(hdc, l, state, target, switch_rect, l.px(11));
+
+    // Connect button.
+    let button = connect_button_rect(l);
+    let button_hover = state.hot == Some(Target::Connect);
+    let button_pressed = button_hover && state.pressed == Some(Target::Connect);
+    if state.viewer_running() {
+        paint_button(
+            hdc,
+            l,
+            button,
+            "Viewer open",
+            ButtonKind::Secondary,
+            button_hover,
+            button_pressed,
+        );
+    } else {
+        paint_button(
+            hdc,
+            l,
+            button,
+            "Connect",
+            ButtonKind::Primary,
+            button_hover,
+            button_pressed,
+        );
+        let icon_size = l.px(15);
+        let icon_x = button.left + l.px(12);
+        let icon_y = (button.top + button.bottom) / 2 - icon_size / 2;
+        icon_arrow(hdc, icon_x, icon_y, icon_size, ON_ACCENT);
+    }
+    paint_focus_ring(hdc, l, state, Target::Connect, button, l.px(8));
+
+    // Help text on the right side of the card.
+    draw_text(
+        hdc,
+        l,
+        "Start RustUnion on the other PC. On its Share page, copy the address and pairing code and enter them here.",
+        12,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((664, 112, 250, 84)),
+        DT_WRAP,
+    );
+    draw_text(
+        hdc,
+        l,
+        "The viewer reconnects by itself when the other PC restarts or the network drops.",
+        12,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((664, 198, 250, 60)),
+        DT_WRAP,
+    );
+
+    // Viewer status line.
+    if state.viewer_running() {
+        draw_text(
+            hdc,
+            l,
+            "Viewer is open. Close it with Ctrl+Alt+Q in the viewer window.",
+            12,
+            500,
+            SEGOE,
+            ACCENT,
+            l.rect((228, 336, 704, 20)),
+            DT_SINGLE,
+        );
+    }
+
+    // "While viewing" card.
+    let tips = l.rect((228, 366, 704, 142));
+    fill_round_border(hdc, tips, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "While viewing",
+        14,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((246, 380, 300, 20)),
+        DT_SINGLE,
+    );
+    let lines = [
+        "Ctrl+Alt+Q closes the viewer locally and releases held keys on the other PC.",
+        "Ctrl+Alt+S brings this RustUnion window up on Settings.",
+        "Esc and every other key are sent to the remote PC.",
+        "If the other PC restarts, the viewer reconnects on its own.",
+    ];
+    for (index, line) in lines.iter().enumerate() {
+        let top = 410 + index as i32 * 22;
+        fill_ellipse(hdc, l.rect((248, top + 6, 5, 5)), ACCENT);
+        draw_text(
+            hdc,
+            l,
+            line,
+            12,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            RECT {
+                left: l.px(262),
+                top: l.px(top),
+                right: l.px(914),
+                bottom: l.px(top + 18),
+            },
+            DT_SINGLE,
+        );
+    }
+}
+
+// ───────────────────────────── Displays page ─────────────────────────────
+
+fn paint_displays(hdc: HDC, state: &AppState, l: Layout) {
+    let canvas = l.rect((228, 96, 704, 336));
+    fill_round_border(hdc, canvas, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    if let Some(error) = &state.displays_error {
+        draw_text(
+            hdc,
+            l,
+            error,
+            13,
+            400,
+            SEGOE,
+            ERROR,
+            l.rect((260, 240, 640, 30)),
+            DT_CENTERED,
+        );
+    }
+    let effective = state
+        .selected_display_index()
+        .or_else(|| state.displays.iter().position(|display| display.primary))
+        .unwrap_or(0);
+    let tiles = display_tiles(state, l);
+    for (index, tile) in tiles.iter().copied().enumerate() {
+        let Some(display) = state.displays.get(index) else {
+            continue;
+        };
+        let target = Target::DisplayTile(index);
+        let selected = index == effective;
+        let hover = state.hot == Some(target);
+        let fill = if selected {
+            ROW_SELECTED
+        } else if hover {
+            CARD_BG_HOVER
+        } else {
+            rgb(30, 43, 60)
+        };
+        let border = if selected {
+            ACCENT
+        } else if hover {
+            CARD_BORDER_HOVER
+        } else {
+            CARD_BORDER
+        };
+        fill_round_border(
+            hdc,
+            tile,
+            l.px(12),
+            fill,
+            border,
+            if selected {
+                l.px(2).max(1)
+            } else {
+                l.px(1).max(1)
+            },
+        );
+        let tile_w = tile.right - tile.left;
+        let tile_h = tile.bottom - tile.top;
+        let center_x = (tile.left + tile.right) / 2;
+        let compact = tile_h < l.px(86) || tile_w < l.px(90);
+        let badge = l.px(26);
+        let content_h = if compact {
+            badge + l.px(4) + l.px(16)
+        } else if display.primary {
+            badge + l.px(5) + l.px(18) + l.px(15) + l.px(15)
+        } else {
+            badge + l.px(5) + l.px(18) + l.px(15)
+        };
+        let top = tile.top + ((tile_h - content_h) / 2).max(l.px(6));
+        let badge_rect = RECT {
+            left: center_x - badge / 2,
+            top,
+            right: center_x + badge / 2,
+            bottom: top + badge,
+        };
+        fill_ellipse(
+            hdc,
+            badge_rect,
+            if selected { ACCENT } else { rgb(71, 85, 105) },
+        );
+        draw_text(
+            hdc,
+            l,
+            &display.number.to_string(),
+            12,
+            700,
+            SEGOE,
+            if selected { ON_ACCENT } else { TEXT_PRIMARY },
+            badge_rect,
+            DT_CENTERED,
+        );
+        if compact {
+            draw_text(
+                hdc,
+                l,
+                &format!("Display {}", display.number),
+                12,
+                600,
+                SEGOE,
+                TEXT_PRIMARY,
+                RECT {
+                    left: tile.left + l.px(4),
+                    top: top + badge + l.px(4),
+                    right: tile.right - l.px(4),
+                    bottom: top + badge + l.px(20),
+                },
+                DT_CENTERED,
+            );
+        } else {
+            draw_text(
+                hdc,
+                l,
+                &format!("Display {}", display.number),
+                14,
+                600,
+                SEGOE,
+                TEXT_PRIMARY,
+                RECT {
+                    left: tile.left + l.px(6),
+                    top: top + badge + l.px(4),
+                    right: tile.right - l.px(6),
+                    bottom: top + badge + l.px(22),
+                },
+                DT_CENTERED,
+            );
+            draw_text(
+                hdc,
+                l,
+                &format!("{} x {}", display.width, display.height),
+                11,
+                400,
+                SEGOE,
+                TEXT_SECONDARY,
+                RECT {
+                    left: tile.left + l.px(6),
+                    top: top + badge + l.px(22),
+                    right: tile.right - l.px(6),
+                    bottom: top + badge + l.px(38),
+                },
+                DT_CENTERED,
+            );
+            if display.primary {
+                draw_text(
+                    hdc,
+                    l,
+                    "Primary",
+                    10,
+                    600,
+                    SEGOE,
+                    ACCENT,
+                    RECT {
+                        left: tile.left + l.px(6),
+                        top: top + badge + l.px(38),
+                        right: tile.right - l.px(6),
+                        bottom: top + badge + l.px(53),
+                    },
+                    DT_CENTERED,
+                );
+            }
+        }
+        if selected && tile_w >= l.px(80) && tile_h >= l.px(64) {
+            let mark = l.px(20);
+            let mark_rect = RECT {
+                left: tile.right - mark - l.px(8),
+                top: tile.top + l.px(8),
+                right: tile.right - l.px(8),
+                bottom: tile.top + l.px(8) + mark,
+            };
+            fill_ellipse(hdc, mark_rect, ACCENT);
+            icon_check(hdc, mark_rect.left, mark_rect.top, mark, ON_ACCENT);
+        }
+        paint_focus_ring(hdc, l, state, target, tile, l.px(12));
+    }
+
+    // Selected display summary and action button.
+    let summary = state.displays.get(effective).map(|display| {
+        format!(
+            "Selected: {}  ·  {} x {}  ·  {}",
+            display.title,
+            display.width,
+            display.height,
+            if display.primary {
+                "Primary"
+            } else {
+                "Secondary"
+            }
+        )
+    });
+    if let Some(text) = summary {
+        draw_text(
+            hdc,
+            l,
+            &text,
+            13,
+            500,
+            SEGOE,
+            TEXT_SECONDARY,
+            l.rect((228, 446, 520, 24)),
+            DT_SINGLE,
+        );
+    }
+    let button = display_button_rect(l);
+    let hover = state.hot == Some(Target::DisplayShareButton);
+    let pressed = hover && state.pressed == Some(Target::DisplayShareButton);
+    if state.host_running() {
+        paint_button(
+            hdc,
+            l,
+            button,
+            "Stop sharing",
+            ButtonKind::Danger,
+            hover,
+            pressed,
+        );
+    } else {
+        paint_button_with_icon(
+            hdc,
+            l,
+            button,
+            "Share this display",
+            ButtonKind::Primary,
+            hover,
+            pressed,
+            icon_play,
+        );
+    }
+    paint_focus_ring(hdc, l, state, Target::DisplayShareButton, button, l.px(8));
+    draw_text(
+        hdc,
+        l,
+        "Click a display to choose what the host shares. Windows and the pairing code are on the Share page.",
+        12,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((228, 492, 704, 18)),
+        DT_SINGLE,
+    );
+}
+
+// ───────────────────────────── Settings page ─────────────────────────────
+
+fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
+    // Sharing card.
+    let sharing = l.rect((228, 96, 344, 302));
+    fill_round_border(hdc, sharing, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Sharing",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 108, 200, 22)),
+        DT_SINGLE,
+    );
+    // Row 0: port.
+    let port_row = l.rect((244, 140, 312, 48));
+    draw_text(
+        hdc,
+        l,
+        "Port",
+        13,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        RECT {
+            left: port_row.left,
+            top: port_row.top + l.px(2),
+            right: l.px(460),
+            bottom: port_row.top + l.px(20),
+        },
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "TCP port for incoming viewers.",
+        11,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        RECT {
+            left: port_row.left,
+            top: port_row.top + l.px(21),
+            right: l.px(460),
+            bottom: port_row.top + l.px(37),
+        },
+        DT_SINGLE,
+    );
+    paint_field(
+        hdc,
+        state,
+        l,
+        FieldId::Port,
+        port_field_rect(l),
+        "4252",
+        state.port_invalid,
+    );
+
+    let row_toggles = [
+        (
+            ToggleId::AllowLan,
+            "Allow other PCs",
+            "Accept viewers on the local network.",
+            state.settings.allow_lan,
+        ),
+        (
+            ToggleId::RemoteInput,
+            "Remote control",
+            "Accept mouse and keyboard input.",
+            state.settings.remote_input,
+        ),
+        (
+            ToggleId::ShowCursor,
+            "Show cursor",
+            "Draw the pointer in display captures.",
+            state.settings.show_cursor,
+        ),
+        (
+            ToggleId::SoftwareEncoder,
+            "Software encoder",
+            "Fallback when hardware encoding fails.",
+            state.settings.software_encoder,
+        ),
+    ];
+    for (index, (toggle, title, description, on)) in row_toggles.iter().enumerate() {
+        let rect = settings_row_rect(l, 1 + index as i32);
+        paint_toggle_row(
+            hdc,
+            state,
+            l,
+            rect,
+            title,
+            description,
+            *on,
+            Target::Toggle(*toggle),
+        );
+    }
+
+    // Startup card.
+    let startup = l.rect((228, 410, 344, 122));
+    fill_round_border(hdc, startup, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Startup",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 420, 200, 22)),
+        DT_SINGLE,
+    );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        autostart_row_rect(l),
+        "Start host with Windows",
+        "Runs hidden in the background at sign-in.",
+        state.autostart_active,
+        Target::Toggle(ToggleId::Autostart),
+    );
+    let label = if state.autostart_active {
+        "At sign-in: "
+    } else {
+        "When turned on: "
+    };
+    draw_text(
+        hdc,
+        l,
+        &format!("{label}{}", state.login_command_display()),
+        10,
+        400,
+        CONSOLAS,
+        TEXT_MUTED,
+        l.rect((244, 502, 312, 16)),
+        DT_SINGLE,
+    );
+
+    // Video card.
+    let video = l.rect((588, 96, 344, 236));
+    fill_round_border(hdc, video, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Video",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((604, 108, 200, 22)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        &format!("Frame rate  ·  {} fps", state.settings.fps),
+        12,
+        500,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((604, 140, 312, 16)),
+        DT_SINGLE,
+    );
+    let fps_index = FPS_CHOICES
+        .iter()
+        .position(|&fps| fps == state.settings.fps)
+        .unwrap_or(2);
+    for (index, fps) in FPS_CHOICES.iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            fps_segment_rect(l, index),
+            &format!("{fps} fps"),
+            index == fps_index,
+            Target::SegmentFps(index),
+        );
+    }
+    draw_text(
+        hdc,
+        l,
+        &format!("Bitrate  ·  {} Mbit/s", state.settings.bitrate_mbps),
+        12,
+        500,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((604, 200, 312, 16)),
+        DT_SINGLE,
+    );
+    let bitrate_index = BITRATE_CHOICES
+        .iter()
+        .position(|&bitrate| bitrate == state.settings.bitrate_mbps)
+        .unwrap_or(2);
+    for (index, bitrate) in BITRATE_CHOICES.iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            bitrate_segment_rect(l, index),
+            &bitrate.to_string(),
+            index == bitrate_index,
+            Target::SegmentBitrate(index),
+        );
+    }
+    draw_text(
+        hdc,
+        l,
+        &format!(
+            "Maximum size  ·  {} x {}",
+            state.settings.max_width, state.settings.max_height
+        ),
+        12,
+        500,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((604, 260, 312, 16)),
+        DT_SINGLE,
+    );
+    let size_index = MAX_SIZE_CHOICES
+        .iter()
+        .position(|&(width, height)| {
+            (width, height) == (state.settings.max_width, state.settings.max_height)
+        })
+        .unwrap_or(1);
+    for (index, label) in ["720p", "1080p", "1440p", "4K"].iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            max_size_segment_rect(l, index),
+            label,
+            index == size_index,
+            Target::SegmentMaxSize(index),
+        );
+    }
+
+    // Viewer card.
+    let viewer = l.rect((588, 344, 344, 138));
+    fill_round_border(hdc, viewer, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Viewer",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((604, 356, 200, 22)),
+        DT_SINGLE,
+    );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        viewer_row_rect(l, 0),
+        "Open full screen",
+        "Start the viewer borderless full screen.",
+        state.settings.viewer_fullscreen,
+        Target::Toggle(ToggleId::ViewerFullscreen),
+    );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        viewer_row_rect(l, 1),
+        "Software decoder",
+        "Fallback when hardware decoding fails.",
+        state.settings.software_decoder,
+        Target::Toggle(ToggleId::SoftwareDecoder),
+    );
+}
+
+/// Paints the whole app window for `state`.
+pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
+    let l = Layout::new(state.dpi);
+    let width = state.client_w.max(1);
+    let height = state.client_h.max(1);
+    fill_rect(
+        hdc,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        BG,
+    );
+    paint_sidebar(hdc, state, l);
+    paint_header(hdc, state, l);
+    match state.page {
+        Page::Share => paint_share(hdc, state, l),
+        Page::Connect => paint_connect(hdc, state, l),
+        Page::Displays => paint_displays(hdc, state, l),
+        Page::Settings => paint_settings(hdc, state, l),
+    }
+    paint_footer(hdc, state, l);
+}

@@ -4,14 +4,25 @@
 or a whole display from one Windows PC to another, lets the viewer control the host with its
 own mouse and keyboard, and reconnects by itself when the host restarts or the network drops.
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
-pairing, the viewer window, input injection, the settings window and Windows autostart.
+pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 0.1.0, tested on one Windows 11 PC over loopback. A session between two separate
+> **Status:** 0.2.0, tested on one Windows 11 PC over loopback. A session between two separate
 > PCs, real physical input injection and a real Windows login with autostart have not been
 > verified yet. See [Verification](#verification).
 
 ## Features
 
+- **App window with four pages** (dark theme, amber accent, custom-drawn, no console window):
+  - **Share** — start and stop sharing, pick a display or window from the live source list,
+    see the pairing code and LAN address with copy buttons, and watch the host status
+    (waiting, viewer connected, streaming).
+  - **Connect** — enter the host address and pairing code and open the viewer; full-screen
+    toggle and built-in tips.
+  - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
+    to choose what to share and start or stop sharing from there.
+  - **Settings** — port, Allow other PCs, Remote control, Show cursor, Software encoder,
+    **Start host with Windows**, frame rate (15/24/30/60), bitrate (2–32 Mbit/s), maximum size
+    (720p to 4K) and viewer options.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -25,13 +36,14 @@ pairing, the viewer window, input injection, the settings window and Windows aut
 - **Safe input release:** held keys and buttons are released when the viewer loses focus, the
   session ends or the peer goes silent. `--record-input FILE` logs input instead of injecting
   it.
-- **In-app settings window:** a dark, custom-drawn window matching the viewer (amber accent,
-  switch card, aligned info rows, inline errors). Turn **Start host with Windows** on or off
-  without opening Windows Settings. Press `Ctrl+Alt+S` in the viewer, or run `rustunion`
-  with no arguments.
-- **Autostart with Windows:** starts `rustunion.exe host --bind 0.0.0.0 --hidden` at login
-  with no console window or tray icon. Custom host options are kept across off/on.
+- **Autostart with Windows:** the switch on the Settings page (or `autostart on|off`) starts
+  the host at login, hidden in the background, with the port, video and input options from
+  the saved app settings.
 - **CLI for scripts:** `list`, `host`, `view`, `demo`, `settings` and `autostart status|on|off`.
+  The binary is a GUI program, so double-clicking it never opens a console; command-line runs
+  from `cmd.exe`, PowerShell, Git Bash or scripts still print their output. In an interactive
+  `cmd.exe` window the prompt returns at once while the output still prints; PowerShell, Git
+  Bash, pipes and scripts wait as usual.
 
 ## Download and install
 
@@ -40,12 +52,23 @@ pairing, the viewer window, input injection, the settings window and Windows aut
 2. Put `rustunion.exe` in any folder. There is no installer and no runtime to install.
 3. Requirements: Windows 10 version 1903 or newer (Windows 11 recommended). On Windows N
    editions, install the Media Feature Pack for H.264.
-4. On the host PC, allow TCP port 4252 (or your `--port`) on private networks when Windows
+4. On the host PC, allow TCP port 4252 (or your port) on private networks when Windows
    Defender Firewall asks.
 
 ## Quick start
 
-### Try it on one PC (loopback)
+### With the app window
+
+1. Start `rustunion.exe` (double-click, or run `rustunion` with no arguments). The app opens
+   on **Share**.
+2. Pick a display or window under **What to share** and click **Start sharing** (or choose a
+   display on **Displays** and click **Share this display**). The status card shows the
+   address and the pairing code; copy them with the buttons next to each field.
+3. On the other PC, open **Connect**, enter the address and pairing code, and click
+   **Connect**. The viewer opens in its own window and reconnects by itself if the connection
+   drops.
+
+### Try it on one PC (loopback, command line)
 
 ```sh
 # Terminal 1: an animated test window titled "RustUnion Demo" (Esc closes it)
@@ -60,7 +83,7 @@ pairing, the viewer window, input injection, the settings window and Windows aut
 
 The next time, `.\rustunion.exe view` alone reuses the saved address and code.
 
-### Between two PCs
+### Between two PCs (command line)
 
 1. On the PC whose screen you want to share (the **host**):
 
@@ -79,20 +102,17 @@ The next time, `.\rustunion.exe view` alone reuses the saved address and code.
    Use the host's LAN address. The viewer dials the host; only the host needs the firewall
    port open. Both PCs must reach each other on the LAN (no NAT traversal).
 
-In the viewer, `Ctrl+Alt+Q` closes the window and releases remote input; `Esc` is sent to the
-remote PC as a normal key. `--fullscreen` opens the viewer borderless full screen and
-`--no-reconnect` exits on disconnect instead of retrying.
+In the viewer, `Ctrl+Alt+Q` closes the window and releases remote input; `Ctrl+Alt+S` brings
+the RustUnion app window up on Settings; `Esc` is sent to the remote PC as a normal key.
+`--fullscreen` opens the viewer borderless full screen and `--no-reconnect` exits on
+disconnect instead of retrying.
 
 ### Start the host with Windows
 
-Open the settings window from the viewer with `Ctrl+Alt+S`, or run:
-
-```sh
-.\rustunion.exe settings
-```
-
-Turn on **Start host with Windows**. Changes apply at once. The info rows show the host
-options that apply at login (or that will apply when switched on) and the pairing-code file.
+Open the app (`rustunion.exe`, `rustunion.exe settings`, or `Ctrl+Alt+S` in the viewer) and
+turn on **Settings → Start host with Windows**. The line under it previews the exact login
+command, and the entry follows later changes to port, video, input and the last shared
+display.
 From the command line:
 
 ```sh
@@ -109,7 +129,8 @@ are needed. To stop a hidden host, turn the switch off and end `rustunion.exe` i
 
 | Command | Purpose |
 | --- | --- |
-| `rustunion` / `rustunion settings` | Open the settings window |
+| `rustunion` | Open the app window on Share |
+| `rustunion settings` | Open the app window on Settings (brings an open window forward) |
 | `rustunion list` | List displays and visible windows with source ids |
 | `rustunion host [OPTIONS]` | Share a display (default) or window and accept remote input |
 | `rustunion view [HOST:PORT] [OPTIONS]` | Connect, view and control a host; retries automatically |
@@ -148,20 +169,34 @@ pixel conversion path.
 
 ## Verification
 
-Checked on the development PC (Windows 11, one machine, loopback, release build):
+Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
+release build 0.2.0):
 
-- `cargo test` — 58 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 79 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
-  mapping, pointer clamping, record mode logging and release, autostart command quoting and
-  private-key registry round trips, custom options across off/on, the sign-in options shown
-  in settings, and the frame gate.
-- `cargo clippy --all-targets -- -D warnings` and release build pass.
-- Encrypted loopback stream: host streams the `RustUnion Demo` window at 570×360 @ 30 fps
-  with the hardware encoder; headless viewer decodes 30 frames (0 decode errors) and writes
-  a PNG snapshot.
-- Settings window at 150% display scaling with private registry keys: off, on,
-  custom-options and error states checked with synthetic window messages and screenshots;
-  changes wrote only the private `Run` key.
+  mapping, pointer clamping, record mode, autostart quoting and private-key registry round
+  trips, settings file parsing and login arguments, display layout fitting, text-field
+  editing and filters, and the frame gate.
+- `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
+  Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
+  print output, and `rustunion 0.2.0` is printed.
+- **App window** at 150% scaling with private registry test keys and a private data folder,
+  driven by synthetic window messages and checked with screenshots of every page: Share
+  (source list, Start sharing → listening on 192.168.1.141:5055, Stop sharing), Connect
+  (typed address, pasted pairing code), Displays (3840×2160 tile, Share this display →
+  listening on 0.0.0.0:4252), Settings (defaults, toggles, 60 fps / 16 Mbit/s / 1440p, port
+  5055 saved, invalid port 999 rejected with `Port must be 1024 to 65535. Kept 5055.`,
+  Start host with Windows writing only the private `Run` value, following settings changes,
+  and clearing it when turned off).
+- **Loopback stream from the app**: with the app hosting the primary display, the headless
+  viewer decoded 3 frames (0 decode errors) with the hardware H.264 encoder; from Connect,
+  the viewer opened as its own process titled
+  `RustUnion - "Display 1 (main)" 1920x1080 @ 30 fps - remote control ...` and the app showed
+  **Viewer connected**. Closing the app also ended the viewer process and stopped the host.
+- **Navigation while maximized**: posting the Settings navigation to a maximized window kept
+  it maximized (it is only restored when minimized).
+- **Single instance**: a second `rustunion.exe settings` exited at once and brought the open
+  window to the Settings page; closing the app exited with code 0.
 
 Full verification details and limits are in [docs/guide.md](docs/guide.md#verification-status).
 
@@ -169,14 +204,14 @@ Not verified:
 
 - A session between two physically separate Windows PCs over a real LAN and firewall.
 - Hardware H.264 decoding in the viewer (the development PC used software decoding).
-- Real physical mouse and keyboard injection into the host desktop (input mapping, record
-  mode and release-on-reset are covered by unit tests only).
+- Real physical mouse and keyboard injection into the host desktop, and closing the viewer
+  with the title-bar X or `Ctrl+Alt+Q` (the app's viewer was closed by ending the test).
 - A real Windows login/logout with autostart on, and the `Ctrl+Alt+S` chord from a physical
   keyboard.
-- DPI scaling above 150%, older Windows 10/11 title-bar theming, and the Windows N editions
-  without the Media Feature Pack.
-- Screen-reader access to the custom-drawn settings controls, Windows high-contrast themes
-  and the Windows text-size setting.
+- Multi-monitor arrangements (the development PC has one display), DPI scaling other than
+  150%, older Windows 10/11 builds, and the Windows N editions without the Media Feature Pack.
+- Screen-reader access to the custom-drawn app controls and Windows high-contrast or
+  text-size settings.
 
 ## Security and limits
 

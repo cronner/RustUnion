@@ -3,11 +3,12 @@
 //!
 //! The crate is split in two layers:
 //!
-//! - Transport-independent pieces (`config`, `pairing`, `protocol`, `secure`, `snapshot`) compile
-//!   on every platform and are unit tested everywhere.
-//! - The capture, encode, decode, display and input pipeline (`demo`, `host`, `input`, `viewer`)
-//!   uses Windows Graphics Capture, Media Foundation and `SendInput`, plus a `winit` + `softbuffer`
-//!   viewer window. It is compiled on Windows only.
+//! - Transport-independent pieces (`config`, `pairing`, `protocol`, `secure`, `settings`,
+//!   `snapshot`, `textfield`) compile on every platform and are unit tested everywhere.
+//! - The app window (`app_ui`, `app_view`, `uikit`), display layout (`displays`), autostart and
+//!   the capture, encode, decode, display and input pipeline (`demo`, `host`, `input`, `viewer`)
+//!   use Windows Graphics Capture, Media Foundation, GDI and `SendInput`, plus a `winit` +
+//!   `softbuffer` viewer window. They are compiled on Windows only.
 //!
 //! The stream uses its own encrypted TCP connection (default port 4252) with a persistent pairing
 //! code. Nothing here depends on another DeskUnion component.
@@ -16,22 +17,30 @@ pub mod config;
 pub mod pairing;
 pub mod protocol;
 pub mod secure;
+pub mod settings;
 pub mod snapshot;
+pub mod textfield;
 
+#[cfg(windows)]
+pub mod app_ui;
+#[cfg(windows)]
+mod app_view;
 #[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
 pub mod demo;
 #[cfg(windows)]
+pub mod displays;
+#[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
-pub mod settings_ui;
+mod uikit;
 #[cfg(windows)]
 pub mod viewer;
 #[cfg(windows)]
 mod winutil;
 
 #[cfg(windows)]
-pub use winutil::hide_console_window;
+pub use winutil::{attach_parent_console, hide_console_window, message_box_error};

@@ -4,7 +4,7 @@ RustUnion is a standalone Windows remote desktop app written in Rust. It streams
 window or a whole display from one Windows PC to another, lets the viewer control the host with
 its own mouse and keyboard, and reconnects on its own when the host is off or the connection
 drops. Everything is inside the one `rustunion.exe`: screen capture, H.264 encoding and decoding,
-encryption, pairing, the viewer window, input injection, the settings window and automatic
+encryption, pairing, the viewer window, input injection, the app window and automatic
 reconnect.
 
 Its encrypted TCP channel (default port 4252) carries video, input and keepalives. RustUnion
@@ -73,17 +73,25 @@ cargo build --release
 The binary is `target/release/rustunion.exe` on Windows. A debug build runs, but the pixel
 conversion path is far slower (about 6–7 fps instead of about 25–29 fps on the development PC).
 
-## Saved pairing code and viewer profile
+## Saved pairing code, viewer profile and app settings
 
-Both programs keep small text files in `%LOCALAPPDATA%\RustUnion` (overridable with the
+RustUnion keeps small text files in `%LOCALAPPDATA%\RustUnion` (overridable with the
 environment variable `RUSTUNION_DATA_DIR`):
 
 - `host-code.txt` — the host's pairing code. A host started without `--code` creates it on first
   start and reuses it after a restart, so viewers can reconnect automatically. `--code` uses the
   given code for this run and does not change the saved file.
 - `viewer.txt` — the last viewer address and pairing code, saved when both values are given on
-the command line (before the first connection attempt). Afterwards `rustunion view`
-without arguments reuses them.
+the command line (before the first connection attempt) or when Connect is used in the app.
+  Afterwards `rustunion view` without arguments reuses them.
+- `settings.txt` — the app's saved settings as `key=value` lines: `port`, `fps`,
+  `bitrate_mbps`, `max_size`, `allow_lan`, `remote_input`, `show_cursor`,
+  `software_encoder`, `software_decoder`, `viewer_fullscreen` and `last_source` (the last
+  shared display, `monitor:<n>`; windows cannot be addressed after a reboot). Deleted or
+  missing values fall back to defaults (port 4252, 30 fps, 8 Mbit/s, 1920x1080, LAN, remote
+  input and cursor on, software encoder/decoder off, `last_source=monitor:0`).
+- `autostart-args.txt` — remembered custom `host` options from the `autostart` CLI only; the
+  app builds its login command from `settings.txt` (see below).
 
 The pairing code is stored in **plain text** in the per-user profile folder. Anyone who can read
 that file can connect to the host while it runs. Both files are only as private as the Windows
@@ -157,6 +165,50 @@ reconnects on its own.
 
 The host keeps listening for the next viewer after a session ends unless it was started with
 `--once`. Only one viewer is served at a time.
+
+## The RustUnion app window
+
+Run `rustunion.exe` with no arguments (or double-click it) to open the app window. It uses
+the dark palette and amber accent of the viewer, opens without a console window, and has four
+pages in the left sidebar:
+
+- **Share** — the host status card (off, starting, waiting for a viewer, viewer connected,
+  stopped with an error), **Start sharing** / **Stop sharing**, and the list of capture
+  sources: every display and visible window with its size. Click a row to choose what to
+  share; **Refresh** rescans and the mouse wheel scrolls long lists. The card on the right
+  shows the pairing code and the address to give the other PC, each with a copy button. While
+  sharing, it shows the listening address and a short summary of the stream.
+- **Connect** — the host address and pairing code fields, an **Open in full screen** switch
+  and **Connect**. A pasted 24-character code is grouped with dashes automatically; the code
+  and address are saved to `viewer.txt`. **Connect** opens the viewer in its own window (a
+  separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
+  while it is open.
+- **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
+  sizes, main display marked). Click a display tile to make it the shared source, then use
+  **Share this display** / **Stop sharing**.
+- **Settings** — all options save at once:
+  - **Sharing:** port (1024–65535; an invalid value is restored when the field loses focus
+    with an error in the footer), **Allow other PCs** (bind `0.0.0.0`; off binds `127.0.0.1`),
+    **Remote control**, **Show cursor**, **Software encoder**.
+  - **Startup:** **Start host with Windows** and the exact login command that applies (or
+    will apply when switched on).
+  - **Video:** frame rate 15/24/30/60, bitrate 2/4/8/16/32 Mbit/s, maximum size
+    720p/1080p/1440p/4K.
+  - **Viewer:** open full screen, software decoder.
+
+Host options are read when sharing starts: stop sharing and start again after changing the
+port, video, input or source options. The window can be resized; the layout scales with the
+Windows display scaling. It is a single instance: starting `rustunion.exe settings` again
+activates the open window and switches it to Settings, and `Ctrl+Alt+S` in the viewer brings
+the app up on Settings (starting it if needed). Fields support the mouse, caret movement,
+selection, Ctrl+A/C/V/X, Tab between controls and Space/Enter to activate buttons and
+switches. Mouse clicks do not show focus rings; they appear after keyboard navigation.
+Closing the app also closes a viewer that was opened from Connect.
+The binary is a Windows GUI program, so double-clicking never opens a console window.
+Command-line subcommands (`--help`, `list`, `host`, `view`, `demo`, `autostart`) still print
+to `cmd.exe`, PowerShell, Git Bash and scripts. In an interactive `cmd.exe` window the prompt
+returns at once while the output still appears; PowerShell, Git Bash, pipes and scripts wait
+for the program to finish.
 
 ## Remote mouse and keyboard
 
@@ -254,19 +306,24 @@ total frames across all sessions and the number of reconnects.
 The host can start together with Windows. Turn it on or off in the app:
 
 - Run `rustunion` with no arguments (or `rustunion settings`), or press
-  **Ctrl+Alt+S** in the viewer window, to open the app's settings window and turn on **Start
-  host with Windows** (or click the switch card).
+  **Ctrl+Alt+S** in the viewer window, to open the app window. On **Settings**, turn on
+  **Start host with Windows** in the Startup card.
 - `rustunion autostart status|on|off` gives the same switch on the command line for
   scripts (`status` is the default when no action is given).
 
 The switch applies at once and is saved for the current user; no administrator rights are
-needed. When it is on, Windows starts `rustunion.exe host --bind 0.0.0.0 --hidden` at
-login: the primary display is shared on port 4252 with remote input enabled, using the saved
-pairing code (`host-code.txt` in the data folder). The host runs hidden in the background
-without a console window or tray icon. `autostart status` shows the stored command. To stop a
-hidden host, turn the switch off and end `rustunion.exe` in Task Manager (or sign out).
-Start `rustunion host --bind 0.0.0.0` without `--hidden` when you want to see the pairing
-code and log in a console window.
+needed. When it is on, the app writes the login command from the current settings:
+`rustunion.exe host --bind 0.0.0.0 --port <port> --fps <fps> --bitrate-mbps <n>
+--max-size <WxH> [--no-cursor] [--no-input] [--software] --id <source> --hidden` (the line
+below the switch previews it, shortened with an ellipsis). At login Windows starts that
+command: the chosen display (the saved `last_source`, a `monitor:<n>` id) is shared on the
+chosen port with remote input enabled, using the saved pairing code (`host-code.txt` in the
+data folder). The host runs hidden in the
+background without a console window or tray icon. Changing settings while the switch is on
+rewrites the entry. `autostart status` shows the stored command. To stop a hidden host, turn
+the switch off and end `rustunion.exe` in Task Manager (or sign out). Start
+`rustunion host --bind 0.0.0.0` without `--hidden` when you want to see the pairing code and
+log in a console window.
 
 The CLI can store extra `host` options after `--`; `--bind 0.0.0.0` and `--hidden` are added
 automatically unless they are given. The options are checked with the same parser as `host`
@@ -276,17 +333,13 @@ before they are saved (for example, `--port 0` and a malformed `--code` are reje
 rustunion autostart on -- --port 4300 --fps 60 --no-input
 ```
 
-The switch keeps custom `host` options stored in the entry: turning it off remembers them in
+The CLI keeps custom `host` options stored in the entry: turning it off remembers them in
 `autostart-args.txt` in the data folder and turning it on applies them again (with the current
-executable path); without stored options it uses the default command above. The settings window
-uses the same dark palette and amber accent as the viewer: a heading, one switch card with the
-toggle on the right, two aligned info rows and Close at the bottom right. The first info row
-shows the host options that apply at sign-in, or that will apply when the switch is turned on
-(including remembered custom options), and the second shows the pairing-code file; long options
-are shortened with an ellipsis. It works with mouse and keyboard: click the card or Close, Tab
-moves focus, Space/Enter activates, and Esc closes the window. The entry is a single value named
-`RustUnionHost` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; only that
-value is touched. If the entry is turned off in Task Manager's Startup tab, `autostart status`
+executable path); without stored options it uses the default command
+`host --bind 0.0.0.0 --hidden`. The app does not use `autostart-args.txt`: its switch always
+builds the command from `settings.txt`, and turning it off clears the value. The entry is a
+single value named `RustUnionHost` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+only that value is touched. If the entry is turned off in Task Manager's Startup tab, `autostart status`
 reports it as off and turning
 the in-app switch on clears that choice. The host refreshes the stored path by itself when it
 starts from a new location (same executable name): the old path is replaced and the `host`
@@ -322,13 +375,17 @@ options are kept. You can also run `autostart on` again after moving `rustunion.
 - A static window produces only an initial frame (and periodic IDRs once input frames arrive);
   Windows Graphics Capture delivers frames when the window content changes.
 - The viewer window is software-rendered with `softbuffer` and uses nearest-neighbour scaling.
-- Autostart is controlled in the app's settings window (`rustunion settings` or
-  Ctrl+Alt+S in the viewer) and stored under the per-user `Run` key. The host runs hidden at
-  login with no tray icon, so stopping it needs Task Manager (or turning the switch off and
-  ending the process). Log lines are not saved to a file. Keep the pairing code file if viewers
-  should reconnect after a reboot. The settings window is custom-drawn with GDI: its switch
-  and Close button are not exposed to screen readers (UI Automation/MSAA) and do not follow
-  Windows high-contrast themes or the Windows text-size setting.
+- The app shows and controls only the host it started itself. A host started at login by
+autostart or from the command line is not shown in the app; **Start sharing** then reports
+that the port or address is in use. Stop that host from Task Manager first.
+- Autostart is controlled on the app's Settings page (`rustunion settings` or Ctrl+Alt+S in
+  the viewer) and stored under the per-user `Run` key. The host runs hidden at login with no
+  tray icon, so stopping it needs Task Manager (or turning the switch off and ending the
+  process). Log lines are not saved to a file. Keep the pairing code file if viewers should
+  reconnect after a reboot. The app window is custom-drawn with GDI: its buttons, switches,
+  fields and tiles are not exposed to screen readers (UI Automation/MSAA) and do not follow
+  Windows high-contrast themes or the Windows text-size setting. Multi-monitor layouts and
+  DPI scaling other than 150% have not been checked in the app window.
 
 ## Heritage and design notes
 
@@ -346,8 +403,8 @@ with no dependency on DeskUnion.
 - Optional client-area crop for window capture and a hardware overlay renderer for 4K/60 fps.
 - Optional transfer of clipboard and files between the two PCs.
 - A saved-connections list and quality presets in the viewer.
-- Screen-reader names and roles (UI Automation) and high-contrast support for the settings
-  window.
+- Screen-reader names and roles (UI Automation) and high-contrast support for the app window.
+- Multi-monitor layout checks and DPI scaling above 150% for the app window.
 
 ## Dependencies and license
 
@@ -359,9 +416,10 @@ RustUnion is licensed under GPL-3.0-or-later. All dependencies are compatible wi
 
 ## Verification status
 
-Verified on the development PC (Windows 11, one machine, loopback, release build 0.1.0):
+Verified on the development PC (Windows 11, one 3840×2160 display, 150% scaling, one machine,
+loopback, release build 0.2.0):
 
-- `cargo test` — 58 unit tests: pairing code parsing and keys, protocol encode/decode, input
+- `cargo test` — 79 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
   handshake/roundtrip/wrong-code rejection over real loopback TCP sockets, PNG snapshot
   writing, demo pattern, blit scaling/letterboxing/dimming, retry backoff and total
@@ -369,33 +427,62 @@ Verified on the development PC (Windows 11, one machine, loopback, release build
   release-preserving eviction, scan-code table, pointer mapping with drag clamping, wheel
   accumulation, monitor/window input rectangles, record mode input logging and release,
   autostart command quoting/default args and registry round-trip with the StartupApproved
-  on/off value, moved-path reconcile, in-app switch keeping custom host options across off/on
-  and the options shown in the settings window, and the keyframe/backpressure gate state
-  machine.
-- `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass.
-  `rustunion.exe --version` prints `rustunion 0.1.0`, and `--help` lists all six subcommands.
-- **One-shot encrypted loopback stream**: the host streamed `RustUnion Demo` at 570×360 @
-  30 fps with the Intel Quick Sync hardware H.264 encoder. The headless viewer decoded 30
-  frames (32 received, 1 keyframe, 0 decode errors, software decoder) and saved a 570×360 PNG
-  snapshot.
-- **Settings window**: `rustunion settings` opened the custom-drawn dark window at 150%
-  display scaling with private registry test keys. Screenshots of the off, on, custom-options
-  and error states were checked: title bar `RustUnion — Settings`, heading, switch card with
-  the amber toggle on the right, aligned info rows and Close button all fit inside the logical
-  520×300 client area without clipping or overlap. A script sent window messages (not physical
-  mouse or keyboard input): the window first showed the switch off with no login entry;
-  clicking the card turned it on and wrote
-  `"<path>\rustunion.exe" host --bind 0.0.0.0 --hidden`; a repeated Space keydown
-  (auto-repeat bit set) did nothing; Tab moved focus to Close and Enter closed the window with
-  exit code 0. A second run started with the entry written by
-  `autostart on -- --port 4300 --fps 60 --no-input`: the window showed
-  `host --bind 0.0.0.0 --port 4300 --fps 60 --no-inpu…` (ellipsis), a card click turned it off,
-  removed the `Run` value and saved the options in `autostart-args.txt`, and the next click
-  turned it on again with the custom command restored and the file removed. Clicking Close
-  ended the process with exit code 0. An invalid private registry key path showed the inline
-  error `Could not read the setting: ...` on one line without covering the Close button, and
-  Esc closed it with exit code 0. All private test keys were deleted and the real `Run` value
-  was absent afterwards.
+  on/off value, moved-path reconcile, in-app switch keeping custom host options across off/on,
+  settings file defaults/parsing/saving and login arguments, display layout fitting, text
+  field editing/selection/filters/code grouping, layout scaling, and the keyframe/backpressure
+  gate state machine.
+- `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass. The
+  executable's PE subsystem is Windows GUI (2); `rustunion.exe --version` prints
+  `rustunion 0.2.0` and `--help` lists the subcommands from Git Bash, and
+  `cmd /c "rustunion.exe --version"` also prints output.
+- **App window pages**: launched with a private `RUSTUNION_DATA_DIR` and private registry
+  test keys (`RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`), driven by
+  synthetic window messages at 150% scaling, and checked with client-area screenshots:
+  - **Share**: title `RustUnion`, logical client 960×640, sidebar with Share/Connect/Displays/
+    Settings, status card, source list (`Display 1 (main)` 3840×2160 plus visible windows),
+    Refresh, pairing code and address box with copy buttons, complete 29-character code shown
+    without clipping, Start sharing button. Clicking **Start sharing** changed the card to
+    `Sharing is on - waiting for a viewer` with `Listening on 192.168.1.141:<port>` and
+    `Stop sharing`; netstat showed the app process listening on `0.0.0.0:5055` after the port
+    change described below. Clicking **Stop sharing** returned to `Sharing is off`.
+  - **Connect**: placeholder sample address/code when empty; typed `192.168.1.50:4252` into
+    the address field; a clipboard `WM_PASTE` of `abcd efgh ijkl mnop qrst uvwx` produced
+    `ABCD-EFGH-IJKL-MNOP-QRST-UVWX`.
+  - **Displays**: the 3840×2160 display drawn as one tile with number, name, size, `Primary`
+    and check mark inside the layout card; the selected-source line, **Share this display**
+    and **Stop sharing** states. Clicking **Share this display** started the host
+    (`0.0.0.0:4252 LISTENING`, process id of the app); stopping closed it.
+  - **Settings**: port, **Allow other PCs**, **Remote control**, **Show cursor**, **Software
+    encoder**, **Start host with Windows** with command preview, frame rate, bitrate, maximum
+    size, viewer switches. Clicking 60 fps, 16 Mbit/s and 1440p wrote `fps=60`,
+    `bitrate_mbps=16`, `max_size=2560x1440` to `settings.txt`. Setting the port to 5055 saved
+    `port=5055`; typing `999` and leaving the field restored `5055` and showed
+    `Port must be 1024 to 65535. Kept 5055.` in the footer without saving the bad value.
+  - **Autostart**: turning **Start host with Windows** on wrote only the private `Run` value
+    `"<path>\rustunion.exe" host --bind 0.0.0.0 --port 4252 --fps 30 --bitrate-mbps 8 --max-size 1920x1080 --id monitor:0 --hidden`.
+    After changing fps/bitrate/size/port the same value was rewritten with the new options;
+    turning the switch off removed the value. The private registry key was deleted afterwards.
+  - **Single instance**: while the app was open on Share, a second `rustunion.exe settings`
+    exited at once and the open window switched to the Settings page. Closing it ended the
+    process (exit code 0).
+- **Loopback stream from the app**: with the app hosting the primary display on port 4252,
+  `rustunion.exe view 127.0.0.1:4252 --code <code> --headless --exit-after-frames 3
+  --no-reconnect --timeout 25` connected, authenticated, reported `Stream: "Display 1 (main)"
+  1920x1080 @ 30 fps (H.264, remote control)` and decoded 3 frames (0 decode errors, software
+  decoder, exit FrameLimit). The host log showed the Intel Quick Sync hardware H.264 encoder
+  and returned to `Waiting for the next viewer`.
+- **Viewer from Connect**: after typing `127.0.0.1:4252` and pasting the host code, clicking
+  **Connect** saved `viewer.txt`, changed the button to `Viewer open`, showed the tip notice,
+  and started a child `rustunion.exe` process whose window title was `RustUnion - "Display 1
+  (main)" 1920x1080 @ 30 fps - remote control (Ctrl+Alt+S settings, Ctrl+Alt+Q exits)`. The
+  app's Share page showed **Viewer connected** with `"Display 1 (main)" - 1920 x 1080 at 30
+  fps` and the footer `Sharing · Viewer open`. The viewer window content itself was not
+  inspected or saved. A second run repeated the flow and closed the app with `WM_CLOSE`: the
+  viewer child process ended with the app, the host stopped and port 4252 was no longer
+  listening. Closing the viewer itself from its window or with `Ctrl+Alt+Q` was not
+exercised.
+- **Navigation and window state**: a maximized window stayed maximized when the Settings
+navigation was posted to it (the window is restored only when minimized).
 
 Not verified:
 
@@ -406,15 +493,18 @@ Not verified:
   actually dragging a window with `SendInput`. Input mapping, record mode and release-on-reset
   are covered by unit tests; UIPI/elevated windows and the host's real screen mapping need a
   two-PC check.
+- Closing the viewer from the app flow with the title-bar X or `Ctrl+Alt+Q`, and the
+  `Ctrl+Alt+S` chord from a physical keyboard (the viewer's close and shortcut handling are
+  unchanged from 0.1.0 and unit-tested; `open_settings` is covered by the single-instance
+  navigation test above, and viewer closing from the app was not exercised).
 - A real Windows login/logout with autostart on, including the detached console of
-  `host --hidden`. The login entry and StartupApproved handling are covered by unit tests with
-  private test keys; the settings window check above used synthetic messages.
-- Opening the settings window with `Ctrl+Alt+S` from a physical keyboard (the chord matching
-  is unit-tested and the window was opened with `rustunion settings`). `Ctrl+Alt+Q`,
-  `--fullscreen`, and clicking Close with a physical mouse were not exercised.
-- DPI scaling above 150% (for example 200%), older Windows 10/11 DWM title-bar colors, and
-  Windows N editions without the Media Feature Pack.
-- Screen-reader access to the custom-drawn settings controls, Windows high-contrast themes and
-  the Windows text-size setting.
+  `host --hidden`. The login entry and StartupApproved handling are covered by unit tests and
+  the private-key app test above.
+- Multi-monitor arrangements (the development PC has one display), so the multi-tile layout,
+  clicking between tiles and mixed-DPI monitor rows were not seen at runtime.
+- DPI scaling other than 150% (for example 100% or 200%), older Windows 10/11 DWM title-bar
+  colors/theming, and Windows N editions without the Media Feature Pack.
+- Screen-reader access to the custom-drawn app controls (buttons, switches, text fields,
+  display tiles), Windows high-contrast themes and the Windows text-size setting.
 - Rendered performance on other GPUs, 4K sources or 60 fps targets.
 - Capture of elevated (UAC) or DRM-protected windows.

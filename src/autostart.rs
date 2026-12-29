@@ -1,4 +1,4 @@
-//! Start the host together with Windows, controlled from the app's settings window (or the
+//! Start the host together with Windows, controlled from the app's Settings page (or the
 //! matching CLI subcommand for scripts).
 //!
 //! The entry lives in the per-user `Run` key
@@ -218,7 +218,7 @@ pub fn set_enabled(enabled: bool) -> Result<Option<String>, String> {
 }
 
 /// Host options that the login entry uses, or would use when switched on (including remembered
-/// custom options while the switch is off), for display in the settings window.
+/// custom options while the switch is off), for display in the app's Settings page.
 pub fn signin_args() -> String {
     signin_args_at(&run_key_path(), &stored_args_path())
 }
@@ -736,7 +736,7 @@ mod tests {
         );
 
         // Custom options stored by the CLI survive an off/on cycle through the switch, and
-        // the settings window shows the same options while the switch is on or off.
+        // the app's Settings page shows these options while the switch is on or off.
         let custom = r#""C:\Apps\rustunion.exe" host --bind 0.0.0.0 --port 4300 --fps 60 --no-input --hidden"#;
         let custom_args = "--bind 0.0.0.0 --port 4300 --fps 60 --no-input --hidden";
         reg::write_string(&keys.0, RUN_VALUE_NAME, custom).expect("write custom command");

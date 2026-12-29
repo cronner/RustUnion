@@ -1,5 +1,6 @@
-//! Command line front end for `rustunion`.
+//! Front end for `rustunion`: the desktop app window and the command line.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 use std::net::IpAddr;
@@ -12,7 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
     name = "rustunion",
     version,
     about = "Standalone Windows remote desktop: share or control a screen over an encrypted connection",
-    after_help = "Run without a command to open the settings window (for example the \"Start host with Windows\" switch)."
+    after_help = "Run without a command to open the RustUnion app window (Share, Connect, Displays and Settings)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,7 +30,7 @@ enum Command {
     View(ViewArgs),
     /// Open an animated test window for loopback tests
     Demo(DemoArgs),
-    /// Open the settings window (start the host with Windows)
+    /// Open the app window on the Settings page
     Settings,
     /// Show or change whether the host starts with Windows (same setting as in the app)
     Autostart(AutostartArgs),
@@ -161,13 +162,27 @@ fn parse_size(input: &str) -> Result<(u32, u32), String> {
 }
 
 fn main() -> std::process::ExitCode {
+    // The binary is a GUI-subsystem program so double-clicking it never opens a console. For
+    // command-line use, give output a visible stream when started from cmd.exe or PowerShell.
+    #[cfg(windows)]
+    if std::env::args_os().len() > 1 {
+        rustunion::attach_parent_console();
+    }
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
     let cli = Cli::parse();
+    let gui_launch = matches!(cli.command, None | Some(Command::Settings));
     match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            if gui_launch {
+                #[cfg(windows)]
+                rustunion::message_box_error("RustUnion", &error);
+                #[cfg(not(windows))]
+                eprintln!("error: {error}");
+            } else {
+                eprintln!("error: {error}");
+            }
             std::process::ExitCode::from(1)
         }
     }
@@ -180,7 +195,7 @@ fn run(cli: Cli) -> Result<(), String> {
     use rustunion::{demo, host, viewer};
 
     match cli.command {
-        None => rustunion::settings_ui::show_settings_window(),
+        None => rustunion::app_ui::show_app(rustunion::app_ui::Page::Share),
         Some(Command::List) => {
             let rows = host::list_sources()?;
             println!("{:<18} {:<8} {:<11} TITLE", "ID", "KIND", "SIZE");
@@ -274,7 +289,7 @@ fn run(cli: Cli) -> Result<(), String> {
             height: args.size.1,
             fps: args.fps,
         }),
-        Some(Command::Settings) => rustunion::settings_ui::show_settings_window(),
+        Some(Command::Settings) => rustunion::app_ui::show_app(rustunion::app_ui::Page::Settings),
         Some(Command::Autostart(args)) => run_autostart(args),
     }
 }
