@@ -9,6 +9,18 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+### Changed
+
+- **Docs: two-PC test plan and results (2026-12-29, release 2026.12.4).** Recorded what was
+  verified on two real Windows PCs over a LAN (host `AI-PC`, client `cronner-pc`): remote
+  desktop and **Use input** at the same time, app **Find**, live 1920x1080 @ 30 fps frames,
+  stop independence, viewer reconnect, and what is still not tested (physical mouse/keyboard
+  edge crossing and injection, `Ctrl+Alt+Q`, window handoff, real clipboard, viewer input,
+  hardware H.264 decoding, reverse direction/other PCs, and more). Also recorded a status
+  bug found: after the host stops **Share input**, the client **Use input** page keeps
+  showing `Connected to ...` / `Mouse & keyboard: In use` while the link retries. Details:
+  `docs/desk-two-pc-test.md` and `docs/guide.md`.
+
 ## [2026.12.4] - 2026-12-29
 
 ### Changed

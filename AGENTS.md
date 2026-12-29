@@ -335,10 +335,23 @@ cargo build --release
 - No code was taken from RustDesk (AGPL-3.0) because combining it with GPL-3.0-or-later would
   put the app under AGPL-3.0's network source offer; RustDesk also has no edge KVM or window
   handoff. Desk mode follows the GPL-compatible DeskUnion hook flow with attribution.
-- Not verified: two separate PCs over a real LAN, discovery across two real PCs and a real
-  firewall, hardware H.264 decoding in the viewer, real
-  physical input injection, real desk-mode edge crossing/injection/`Ctrl+Alt+Q`, clipboard
-  transfer through the real Windows clipboard, and dragging a real window across the edge,
-  a real Windows login with autostart, the `Ctrl+Alt+S` chord from physical keys,
-  multi-monitor layouts, DPI scaling other than 150%, and older Windows builds. Keep this
-  list honest. `docs/desk-two-pc-test.md` is the checklist for the two-PC items.
+- Two real PCs over a real LAN were verified on 2026-12-29 (release 2026.12.4): `AI-PC`
+  (Windows 11 IoT Enterprise LTSC 26100, 150% DPI) hosting and `cronner-pc` (Windows 11 Pro
+  10.0.26300, 100% DPI) viewing, remote desktop and desk link at the same time, app **Find**
+  for the desk host, footers/status lines, stop independence (host remote desktop stop,
+  client Use input stop, host Share input stop, viewer `WM_CLOSE`), and viewer reconnect.
+  No physical mouse or keyboard was moved.
+- Not verified: physical desk-mode edge crossing/injection/`Ctrl+Alt+Q`, window handoff,
+  clipboard transfer through the real Windows clipboard, hardware H.264 decoding in the
+  viewer, real physical input injection (remote desktop or desk), real Windows login with
+  autostart, the `Ctrl+Alt+S` chord from physical keys, multi-monitor layouts, DPI scaling
+  other than 100% and 150%, older Windows builds, CLI `discover`/remote desktop **Find**
+  on two PCs, and two-PC runs other than the 2026-12-29 `AI-PC` host → `cronner-pc` client
+  LAN run (reverse direction, Wi-Fi/VLAN, Public firewall profile). Keep this list honest.
+  `docs/desk-two-pc-test.md` has the step list and the remaining physical checklist.
+- Known issue (2026-12-29 two-PC run, not fixed): when the sharing PC stops **Share input**,
+  the client's **Use input** page keeps showing `Connected to ...` and `Mouse & keyboard: In
+  use` while the desk thread retries (TCP 4260 is closed on both PCs), instead of
+  `Connection lost. Retrying...`; clicking **Stop** clears it. Remote desktop is not
+  affected. Cause: the client reconnect error path in `desk_win.rs` does not emit
+  `DeskEvent::Disconnected` when `reconnect` is true.

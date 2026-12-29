@@ -635,7 +635,7 @@ options are kept. You can also run `autostart on` again after moving `rustunion.
   reconnect after a reboot. The app window is custom-drawn with GDI: its buttons, switches,
   fields and tiles are not exposed to screen readers (UI Automation/MSAA) and do not follow
   Windows high-contrast themes or the Windows text-size setting. Multi-monitor layouts and
-  DPI scaling other than 150% have not been checked in the app window.
+  DPI scaling other than 100% and 150% have not been checked in the app window.
 
 ## Heritage and design notes
 
@@ -706,7 +706,7 @@ dependency `winresource` (MIT), which embeds the app icon and version strings in
 
 Verified on the development PC (Windows 11, one display, 150% scaling, one machine,
 loopback, release build 2026.12.4 for the split, desk and discovery checks, 2026.12.2 for
-the earlier desk checks):
+the earlier desk checks), unless a bullet says it was run on two real PCs:
 
 - `cargo test` — 122 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
@@ -792,6 +792,26 @@ the earlier desk checks):
   option.` (`desk_allow_lan=1`), and a remote desktop host with **Allow other PCs** on bound
   `0.0.0.0:4252` + UDP `0.0.0.0:4252` while the desk host stayed on `127.0.0.1:4260`. All
   listeners were gone after stopping; closing the app exited with code 0.
+- **Two real Windows PCs over a LAN** (release build 2026.12.4, 2026-12-29; host `AI-PC`,
+  Windows 11 IoT Enterprise LTSC 26100, 3840×2160 at 150%; client `cronner-pc`, Windows 11
+  Pro 10.0.26300, 2560×1440 at 100%; Private firewall rule; private data folders and
+  autostart keys; synthetic window messages; screenshots read with Windows OCR; no real
+  mouse or keyboard moved): remote desktop viewing and **Use input** ran at the same time
+  over the LAN (TCP/UDP 4252 and 4260; host `Viewer connected` / `"Display 1 (main)" - 1920
+  x 1080 at 30 fps`; viewer title `RustUnion - "Display 1 (main)" 1920x1080 @ 30 fps -
+  remote control (Ctrl+Alt+S settings, Ctrl+Alt+Q exits)` with changing live frames; client
+  **Find** filled `192.168.1.141:4260` (`Found "AI-PC" at 192.168.1.141:4260 (edge
+  right).`) and connected (`Connected to "AI-PC".`); footers `Remote desktop: Sharing` /
+  `Mouse & keyboard: Sharing` on the host and `Remote desktop: Viewer open` / `Mouse &
+  keyboard: In use` on the client). Stopping host remote desktop sharing, client **Use
+  input**, host **Share input**, or closing the viewer with `WM_CLOSE` left the other part
+  running; the viewer reconnected by itself after sharing restarted, and reopening it from
+  **Connect** restored live frames. **Known issue found:** after the host stops **Share
+  input**, the client Use input page still shows `Connected to ...` and `Mouse & keyboard:
+  In use` (checked again 10 s later) although TCP 4260 is closed on both PCs, instead of
+  `Connection lost. Retrying...`; the reconnect error path in `desk_win.rs` does not emit
+  `DeskEvent::Disconnected` when `reconnect` is true. Clicking **Stop** clears it; remote
+  desktop stays live. Step-by-step details: `docs/desk-two-pc-test.md`.
 - **App window pages**: launched with a private `RUSTUNION_DATA_DIR` and private registry
   test keys (`RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`), driven by
   synthetic window messages at 150% scaling, and checked with client-area screenshots:
@@ -884,19 +904,22 @@ navigation was posted to it (the window is restored only when minimized).
 
 Not verified:
 
-- A session between two physically separate Windows PCs, through a real LAN and firewall.
-- The separated app on two physically separate PCs: the split pages, the two status rows and
-  simultaneous use were checked on one PC over loopback and a local listener only.
-- Auto discovery between two physically separate PCs across a real LAN, Wi-Fi or firewall,
-  and stepping through several found PCs with **Find** (one PC can run only one responder per
-  UDP port): the responder, the search, the single-PC fill and the stepping logic
-  (unit-tested) were checked on one PC over the broadcast loopback (and unit tests over
-  loopback unicast) only.
+- Two-PC runs other than the 2026-12-29 `AI-PC` host → `cronner-pc` client LAN run: the
+  reverse direction, other Windows builds or PCs, Wi-Fi/VLAN, the Public firewall profile,
+  real login/autostart, and using the app windows with a physical mouse and keyboard. The
+  app's **Find** for the desk host was checked on the two real PCs; remote desktop **Find**,
+  CLI `discover`, and stepping through several found PCs were not.
+- Auto discovery across Wi-Fi, VLAN or Public firewall profiles, and stepping through
+  several found PCs with **Find** (one PC can run only one responder per UDP port): the
+  responder, the search, the single-PC fill and the stepping logic (unit-tested) were
+  checked on one PC, and one desk host was found from the second real PC with **Find** on
+  2026-12-29.
 - Desk mode between two PCs with a real physical mouse and keyboard: edge crossing, parked
   cursor, relative motion/buttons/wheel/keys, `SendInput` injection on the other PC,
   `Ctrl+Alt+Q`, the barrier-edge return, and real drags across the edge. The protocol,
-  geometry, hooks and encryption are unit-tested over loopback and the listener starts from
-  the app, but no physical mouse or keyboard was moved in any test.
+  geometry, hooks and encryption are unit-tested over loopback, the listener starts from the
+  app, and the app-level desk link and status ran on two real PCs on 2026-12-29, but no
+  physical mouse or keyboard was moved in any test.
 - The physical window handoff was not tested: dragging a real window by its title bar over the
   edge, the hidden window receiving injected input, and dragging the viewer window back over
   the edge. The pieces (WGC on alpha-0 layered windows, temporary host, positioned viewer)
@@ -909,18 +932,20 @@ Not verified:
   development PC).
 - Real physical mouse and keyboard input from the viewer into the host desktop, including
   actually dragging a window with `SendInput`. Input mapping, record mode and release-on-reset
-  are covered by unit tests; UIPI/elevated windows and the host's real screen mapping need a
-  two-PC check.
+  are covered by unit tests; UIPI/elevated windows and physical input from the viewer into a
+  real second PC were not tested.
 - Closing the viewer from the app flow with the title-bar X or `Ctrl+Alt+Q`, and the
-  `Ctrl+Alt+S` chord from a physical keyboard (the viewer's close and shortcut handling are
-  unchanged from 0.1.0 and unit-tested; `open_settings` is covered by the single-instance
-  navigation test above, and viewer closing from the app was not exercised).
+  `Ctrl+Alt+S` chord from a physical keyboard (the viewer was closed with `WM_CLOSE` and
+  reopened from **Connect** on two real PCs on 2026-12-29; the title-bar X click and
+  `Ctrl+Alt+Q` were not exercised; viewer close and shortcut handling are unit-tested and
+  `open_settings` is covered by the single-instance navigation test above).
 - A real Windows login/logout with autostart on, including the detached console of
   `host --hidden`. The login entry and StartupApproved handling are covered by unit tests and
   the private-key app test above.
-- Multi-monitor arrangements (the development PC has one display), so the multi-tile layout,
-  clicking between tiles and mixed-DPI monitor rows were not seen at runtime.
-- DPI scaling other than 150% (for example 100% or 200%), older Windows 10/11 DWM title-bar
+- Multi-monitor arrangements (the development PC and both two-PC machines had one display
+  each), so the multi-tile layout, clicking between tiles and mixed-DPI monitor rows were
+  not seen at runtime.
+- DPI scaling other than 100% and 150% (for example 200%), older Windows 10/11 DWM title-bar
   colors/theming, and Windows N editions without the Media Feature Pack.
 - Screen-reader access to the custom-drawn app controls (buttons, switches, text fields,
   display tiles), Windows high-contrast themes and the Windows text-size setting.

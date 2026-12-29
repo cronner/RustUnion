@@ -8,10 +8,12 @@ separate parts that run on their own and can be used at the same time. Everythin
 `rustunion.exe`: capture, H.264 encoding and decoding, encryption, pairing, the viewer
 window, input injection, the app window and Windows autostart.
 
-> **Status:** 2026.12.4, tested on one Windows 11 PC over loopback. A session between two separate
-> PCs, real physical input injection, real edge crossing between two PCs, clipboard transfer
-> between two PCs, LAN auto discovery across two PCs and a real Windows login with autostart
-> have not been verified yet. See [Verification](#verification).
+> **Status:** 2026.12.4. Verified on one Windows 11 PC over loopback and on two real Windows
+> 11 PCs on one LAN (remote desktop + mouse & keyboard link at the same time, app **Find**
+> for the desk host, stop independence and viewer reconnect). Real physical input injection,
+> real edge crossing between two PCs, window handoff, clipboard transfer between two PCs,
+> hardware H.264 decoding, CLI discovery across two PCs and a real Windows login with
+> autostart have not been verified yet. See [Verification](#verification).
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -266,7 +268,7 @@ pixel conversion path.
 
 Checked on the development PC (Windows 11, one display, 150% scaling, loopback, release build
 2026.12.4 for the split, desk and discovery checks, 2026.12.2/2026.12.3 for the earlier desk
-and discovery checks):
+and discovery checks), unless a bullet says it was run on two real PCs:
 
 - `cargo test` — 122 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
@@ -388,6 +390,22 @@ and discovery checks):
   `ProductVersion`) and `rustunion.exe`. The app window reported big, small and class icons
   (48×48 and 24×24) and its footer showed `Version 2026.12.0`; the viewer and demo windows
   had the 64×64 icon as their small icon; title-bar screenshots showed the amber "R" icon.
+- **Two real Windows PCs over LAN** (release build 2026.12.4, 2026-12-29; host `AI-PC`,
+  Windows 11 IoT Enterprise LTSC 26100, 3840×2160 at 150%; client `cronner-pc`, Windows 11
+  Pro 10.0.26300, 2560×1440 at 100%; Private firewall rule; private data folders and
+  autostart keys; synthetic window messages; screenshots read with Windows OCR; no real
+  mouse or keyboard moved): remote desktop viewing and **Use input** ran at the same time
+  over the LAN (TCP 4252 and 4260; host 4K → viewer 1920×1080 @ 30 fps with changing frames;
+  app **Find** showed `Found "AI-PC" at 192.168.1.141:4260 (edge right).`; host footer
+  `Remote desktop: Sharing` / `Mouse & keyboard: Sharing`, client footer `Remote desktop:
+  Viewer open` / `Mouse & keyboard: In use`). Stopping host remote desktop sharing, client
+  **Use input**, host **Share input**, or closing the viewer (`WM_CLOSE`) left the other part
+  running; the viewer reconnected by itself after sharing restarted, and reopening it from
+  **Connect** restored live frames. Known status issue found in the run: after the host stops
+  **Share input**, the client **Use input** page still shows `Connected to "AI-PC".` and
+  `Mouse & keyboard: In use` while the link retries (remote desktop stays live). Step list,
+  exact strings and limits: [docs/desk-two-pc-test.md](docs/desk-two-pc-test.md) and
+  [docs/guide.md](docs/guide.md#verification-status).
 - **Single instance**: a second `rustunion.exe settings` exited at once and brought the open
   window to the Settings page; closing the app exited with code 0.
 
@@ -395,23 +413,23 @@ Full verification details and limits are in [docs/guide.md](docs/guide.md#verifi
 
 Not verified:
 
-- A session between two physically separate Windows PCs over a real LAN and firewall.
-- Auto discovery between two physically separate PCs over a real LAN, Wi-Fi or firewall, and
-  stepping through several found PCs with **Find** (one PC can only run one responder per UDP
-  port); the responder, search, single-PC fill and the stepping logic (unit-tested) were
-  checked on one PC only.
+- Two-PC runs other than the 2026-12-29 `AI-PC` host → `cronner-pc` client LAN run: the
+  reverse direction, other Windows builds or PCs, Wi-Fi/VLAN, the Public firewall profile,
+  and real login/autostart.
+- Auto discovery over Wi-Fi, VLAN or a Public firewall profile, remote desktop **Find**, CLI
+  `discover` on two PCs, and stepping through several found PCs with **Find** (one PC can run
+  only one responder per UDP port); the responder, search and stepping logic are unit-tested,
+  and one desk host was found from the second real PC with **Find** on 2026-12-29.
 - Hardware H.264 decoding in the viewer (the development PC used software decoding).
-- Real physical mouse and keyboard injection into the host desktop, and closing the viewer
-  from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone viewer closed cleanly
-  on `WM_CLOSE`).
-- The separated app on two physically separate PCs: the split pages, the two sidebar status
-  rows and simultaneous behavior were checked on one PC over loopback and a local listener
-  only.
+- Real physical mouse and keyboard input into the host desktop (viewer or desk mode), and
+  closing the viewer from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone
+  viewer closed cleanly on `WM_CLOSE`; the viewer was also closed with `WM_CLOSE` and
+  reopened from **Connect** on two real PCs on 2026-12-29).
 - Desk mode on two separate PCs with real physical mouse and keyboard: edge crossing,
   `SendInput` injection on the other PC, `Ctrl+Alt+Q`, and teleporting the cursor back. The
   hooks and injection are Windows APIs, the protocol and geometry are unit-tested over
-  loopback, and the app listener and viewer placement were exercised, but no physical mouse
-  or keyboard was moved.
+  loopback; the app-level desk link and status ran on two real PCs on 2026-12-29, but no
+  physical mouse or keyboard was moved.
 - Dragging a real window across the edge (window handoff). The pieces were checked
   separately: Windows Graphics Capture streams an alpha-0 layered window, the temporary
   stream host works, and the viewer opens at the requested position and size; the physical
@@ -424,8 +442,9 @@ Not verified:
   through the shell and matched), and icon rendering at other DPI scalings.
 - A real Windows login/logout with autostart on, and the `Ctrl+Alt+S` chord from a physical
   keyboard.
-- Multi-monitor arrangements (the development PC has one display), DPI scaling other than
-  150%, older Windows 10/11 builds, and the Windows N editions without the Media Feature Pack.
+- Multi-monitor arrangements (the two-PC PCs had one display each), DPI scaling other than
+  100% and 150% (for example 200%), older Windows 10/11 builds, and the Windows N editions
+  without the Media Feature Pack.
 - Screen-reader access to the custom-drawn app controls and Windows high-contrast or
   text-size settings.
 
