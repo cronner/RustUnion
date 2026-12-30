@@ -13,15 +13,17 @@
 //!
 //! The edge-crossing geometry and the hook flow follow DeskUnion (GPL-3.0-or-later), which is a
 //! hard fork of lan-mouse: the pointer is parked in the middle of a display while the other PC
-//! receives relative motion, and the cursor is warped slightly inside the entry edge.
+//! receives logical-pixel motion at an absolute position, and the cursor is warped slightly
+//! inside the entry edge.
 
 use thiserror::Error;
 
 /// Default TCP port for desk mode. The streaming host uses 4252, so both can run side by side.
 pub const DESK_DEFAULT_PORT: u16 = 4260;
 
-/// Version of the desk message format. Version 2 adds `Clipboard`.
-pub const DESK_PROTOCOL_VERSION: u16 = 2;
+/// Version of the desk message format. Version 2 adds `Clipboard`; version 3 changes `Move`
+/// to logical (96-DPI) pixels and absolute pointer positioning on the client.
+pub const DESK_PROTOCOL_VERSION: u16 = 3;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -225,11 +227,13 @@ impl DeskButton {
 /// One input event forwarded from the PC with the physical mouse and keyboard to the other PC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeskInput {
-    /// Relative pointer motion in pixels.
+    /// Relative pointer motion in logical (96-DPI) pixels. The receiving PC applies it at its
+    /// own DPI scale with absolute pointer positioning, so Windows mouse speed and pointer
+    /// acceleration on the receiving PC are not applied a second time.
     Move {
-        /// Horizontal distance.
+        /// Horizontal distance in logical pixels.
         dx: i16,
-        /// Vertical distance.
+        /// Vertical distance in logical pixels.
         dy: i16,
     },
     /// A mouse button changed state.
@@ -785,8 +789,89 @@ pub fn crossed_edge(prev: (i32, i32), curr: (i32, i32), displays: &[DisplayRect]
     })
 }
 
+/// Whether `point` is the outermost inside pixel on `edge` of the display layout. Absolute
+/// pointer placement keeps the cursor inside the desktop, so the receiving PC checks this to
+/// know when the pointer has reached its barrier edge. Shared edges between adjacent displays
+/// are not outer barrier edges.
+pub fn at_barrier_edge(displays: &[DisplayRect], point: (i32, i32), edge: Edge) -> bool {
+    let Some(display) = display_at(displays, point) else {
+        return false;
+    };
+    // The point is on a display. It is on the outer barrier edge when its coordinate is the
+    // outermost pixel of the whole layout.
+    match edge {
+        Edge::Left => {
+            point.0
+                == displays
+                    .iter()
+                    .map(|d| d.left)
+                    .min()
+                    .unwrap_or(display.left)
+        }
+        Edge::Right => {
+            point.0
+                == displays
+                    .iter()
+                    .map(|d| d.right)
+                    .max()
+                    .unwrap_or(display.right)
+                    - 1
+        }
+        Edge::Top => point.1 == displays.iter().map(|d| d.top).min().unwrap_or(display.top),
+        Edge::Bottom => {
+            point.1
+                == displays
+                    .iter()
+                    .map(|d| d.bottom)
+                    .max()
+                    .unwrap_or(display.bottom)
+                    - 1
+        }
+    }
+}
+
+/// Converts a physical-pixel pointer delta at `dpi` into logical (96-DPI) pixels. The
+/// fractional remainder is carried in `remainder` between calls so small motions are not lost.
+pub fn scale_to_logical(delta: i32, dpi: u32, remainder: &mut i32) -> i32 {
+    let dpi = i32::try_from(dpi).ok().filter(|&d| d > 0).unwrap_or(96);
+    let total = delta.saturating_mul(96).saturating_add(*remainder);
+    let logical = total / dpi;
+    *remainder = total - logical * dpi;
+    logical
+}
+
+/// Applies logical (96-DPI) motion to a cursor tracked in physical virtual-desktop pixels at
+/// 1/96-pixel units (`cursor_q = physical pixel * 96`). `bounds` is `(left, top, width,
+/// height)` in physical pixels. Returns the new physical cursor position clamped to `bounds`.
+pub fn logical_motion_step(
+    cursor_q: &mut (i64, i64),
+    dx: i32,
+    dy: i32,
+    dpi: u32,
+    bounds: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (left, top, width, height) = bounds;
+    let min_x = i64::from(left);
+    let min_y = i64::from(top);
+    let max_x = i64::from(left) + i64::from(width.max(1)) - 1;
+    let max_y = i64::from(top) + i64::from(height.max(1)) - 1;
+    let dpi = i64::from(dpi.max(1));
+    let round = |q: i64| -> i64 { if q >= 0 { (q + 48) / 96 } else { (q - 48) / 96 } };
+    let qx = cursor_q.0 + i64::from(dx) * dpi;
+    let qy = cursor_q.1 + i64::from(dy) * dpi;
+    let raw_x = round(qx);
+    let raw_y = round(qy);
+    let x = raw_x.clamp(min_x, max_x);
+    let y = raw_y.clamp(min_y, max_y);
+    // Keep the fractional pixel while inside the desktop; drop it only when clamped at an
+    // edge so reversing direction reacts at once.
+    cursor_q.0 = if x != raw_x { x * 96 } else { qx };
+    cursor_q.1 = if y != raw_y { y * 96 } else { qy };
+    (x as i32, y as i32)
+}
+
 /// Center of the display that contains `from` (or of the first display). The cursor is parked
-/// here while the other PC receives relative motion.
+/// here while the other PC receives pointer-motion deltas.
 pub fn parking_point(displays: &[DisplayRect], from: (i32, i32)) -> Option<(i32, i32)> {
     let display = nearest_display(displays, from)?;
     Some((
@@ -1419,6 +1504,107 @@ mod tests {
         assert_eq!(a.local_change(2, Some("fra B")), None);
         assert!(!a.seq_changed(2));
         assert!(!b.seq_changed(2));
+    }
+
+    #[test]
+    fn mouse_motion_scales_between_dpi_and_keeps_remainders() {
+        // At 100% scaling physical and logical pixels are the same.
+        let mut remainder = 0;
+        assert_eq!(scale_to_logical(5, 96, &mut remainder), 5);
+        assert_eq!(scale_to_logical(-3, 96, &mut remainder), -3);
+        assert_eq!(remainder, 0);
+        // At 150% scaling three 1-pixel motions become two logical pixels.
+        let mut remainder = 0;
+        let steps: Vec<i32> = (0..3)
+            .map(|_| scale_to_logical(1, 144, &mut remainder))
+            .collect();
+        assert_eq!(steps, vec![0, 1, 1]);
+        assert_eq!(remainder, 0);
+        // Negative motion is symmetric.
+        let mut remainder = 0;
+        let steps: Vec<i32> = (0..3)
+            .map(|_| scale_to_logical(-1, 144, &mut remainder))
+            .collect();
+        assert_eq!(steps, vec![0, -1, -1]);
+        assert_eq!(remainder, 0);
+        // At 200% scaling two physical pixels become one logical pixel.
+        let mut remainder = 0;
+        assert_eq!(scale_to_logical(1, 192, &mut remainder), 0);
+        assert_eq!(scale_to_logical(1, 192, &mut remainder), 1);
+        assert_eq!(remainder, 0);
+        // A display below 100% scaling makes logical pixels larger than physical ones.
+        let mut remainder = 0;
+        assert_eq!(scale_to_logical(3, 72, &mut remainder), 4);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn absolute_cursor_follows_logical_motion_and_clamps_at_edges() {
+        // 100% scaling: 1 logical pixel is 1 physical pixel.
+        let bounds = (0, 0, 1920, 1080);
+        let mut cursor_q = (100 * 96, 200 * 96);
+        assert_eq!(
+            logical_motion_step(&mut cursor_q, 10, -5, 96, bounds),
+            (110, 195)
+        );
+        // 150% scaling: four single logical-pixel steps give six physical pixels in total,
+        // and the .5 pixels are spread over the steps instead of being dropped.
+        let mut cursor_q = (0, 0);
+        let positions: Vec<i32> = (0..4)
+            .map(|_| logical_motion_step(&mut cursor_q, 1, 0, 144, bounds).0)
+            .collect();
+        assert_eq!(positions, vec![2, 3, 5, 6]);
+        // Clamping at the last pixel and at a negative left edge; reversing moves at once.
+        let mut cursor_q = (1919 * 96, 1079 * 96);
+        assert_eq!(
+            logical_motion_step(&mut cursor_q, 20, 20, 96, bounds),
+            (1919, 1079)
+        );
+        assert_eq!(
+            logical_motion_step(&mut cursor_q, -1, -1, 96, bounds),
+            (1918, 1078)
+        );
+        let multi = (-1920, 0, 3840, 1080);
+        let mut cursor_q = (-1915 * 96, 540 * 96);
+        assert_eq!(
+            logical_motion_step(&mut cursor_q, -20, 0, 96, multi),
+            (-1920, 540)
+        );
+        assert_eq!(logical_motion_step(&mut cursor_q, 1, 0, 96, multi).0, -1919);
+    }
+
+    #[test]
+    fn barrier_edge_is_only_the_outer_pixels() {
+        let single = [DisplayRect::new(0, 0, 1920, 1080)];
+        assert!(at_barrier_edge(&single, (0, 500), Edge::Left));
+        assert!(at_barrier_edge(&single, (1919, 500), Edge::Right));
+        assert!(at_barrier_edge(&single, (500, 0), Edge::Top));
+        assert!(at_barrier_edge(&single, (500, 1079), Edge::Bottom));
+        assert!(!at_barrier_edge(&single, (1, 500), Edge::Left));
+        assert!(!at_barrier_edge(&single, (1918, 500), Edge::Right));
+        assert!(!at_barrier_edge(&single, (500, 1), Edge::Top));
+        assert!(!at_barrier_edge(&single, (500, 1078), Edge::Bottom));
+        // The inner edge where two displays touch is not a barrier edge.
+        let side_by_side = [
+            DisplayRect::new(0, 0, 1920, 1080),
+            DisplayRect::new(1920, 0, 1920, 1080),
+        ];
+        assert!(at_barrier_edge(&side_by_side, (0, 500), Edge::Left));
+        assert!(at_barrier_edge(&side_by_side, (3839, 500), Edge::Right));
+        assert!(!at_barrier_edge(&side_by_side, (1919, 500), Edge::Right));
+        assert!(!at_barrier_edge(&side_by_side, (1920, 500), Edge::Left));
+        assert!(!at_barrier_edge(&single, (1920, 500), Edge::Right));
+        // Displays stacked vertically share their left and right edges; only the top of the
+        // upper display and the bottom of the lower display are barrier edges.
+        let stacked = [
+            DisplayRect::new(0, 0, 1920, 1080),
+            DisplayRect::new(0, 1080, 1920, 1080),
+        ];
+        assert!(at_barrier_edge(&stacked, (500, 0), Edge::Top));
+        assert!(at_barrier_edge(&stacked, (500, 2159), Edge::Bottom));
+        assert!(at_barrier_edge(&stacked, (0, 1500), Edge::Left));
+        assert!(!at_barrier_edge(&stacked, (500, 1080), Edge::Top));
+        assert!(!at_barrier_edge(&stacked, (500, 1079), Edge::Bottom));
     }
 
     /// A maximum-size clipboard message must pass through a real encrypted connection: one

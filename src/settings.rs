@@ -254,45 +254,6 @@ impl Settings {
     pub fn bitrate_bps(&self) -> u32 {
         self.bitrate_mbps.saturating_mul(1_000_000)
     }
-
-    /// Extra host arguments for the Windows login entry (without the `host` word itself and
-    /// without `--hidden`, which the autostart module adds). `display_source` is added as
-    /// `--id` when it names a display; windows cannot be addressed after a reboot.
-    pub fn login_host_args(&self, display_source: Option<&str>) -> Vec<String> {
-        let mut args = vec![
-            "--bind".to_string(),
-            if self.allow_lan {
-                "0.0.0.0"
-            } else {
-                "127.0.0.1"
-            }
-            .to_string(),
-            "--port".to_string(),
-            self.port.to_string(),
-            "--fps".to_string(),
-            self.fps.to_string(),
-            "--bitrate-mbps".to_string(),
-            self.bitrate_mbps.to_string(),
-            "--max-size".to_string(),
-            format!("{}x{}", self.max_width, self.max_height),
-        ];
-        if !self.show_cursor {
-            args.push("--no-cursor".into());
-        }
-        if !self.remote_input {
-            args.push("--no-input".into());
-        }
-        if self.software_encoder {
-            args.push("--software".into());
-        }
-        if let Some(source) = display_source
-            && valid_monitor_id(source)
-        {
-            args.push("--id".into());
-            args.push(source.to_string());
-        }
-        args
-    }
 }
 
 #[cfg(test)]
@@ -396,64 +357,5 @@ mod tests {
         assert_eq!(Settings::load(&dir), settings);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(Settings::load(&dir), Settings::default());
-    }
-
-    #[test]
-    fn login_args_follow_settings_and_only_add_display_ids() {
-        let settings = Settings::default();
-        let args = settings.login_host_args(Some("monitor:1"));
-        assert_eq!(
-            args,
-            vec![
-                "--bind",
-                "0.0.0.0",
-                "--port",
-                "4252",
-                "--fps",
-                "30",
-                "--bitrate-mbps",
-                "8",
-                "--max-size",
-                "1920x1080",
-                "--id",
-                "monitor:1",
-            ]
-        );
-        let custom = Settings {
-            port: 4300,
-            fps: 60,
-            bitrate_mbps: 16,
-            max_width: 1280,
-            max_height: 720,
-            allow_lan: false,
-            remote_input: false,
-            show_cursor: false,
-            software_encoder: true,
-            ..Settings::default()
-        };
-        let args = custom.login_host_args(Some("window:12345"));
-        assert_eq!(
-            args,
-            vec![
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "4300",
-                "--fps",
-                "60",
-                "--bitrate-mbps",
-                "16",
-                "--max-size",
-                "1280x720",
-                "--no-cursor",
-                "--no-input",
-                "--software",
-            ]
-        );
-        assert!(
-            custom
-                .login_host_args(Some("monitor:0"))
-                .contains(&"--id".to_string())
-        );
     }
 }

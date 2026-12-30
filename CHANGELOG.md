@@ -9,8 +9,70 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2026.12.5] - 2026-12-30
+
+### Added
+
+- **Windows installer.** `rustunion-2026.12.5-windows-x64-setup.exe` installs RustUnion for
+  the current user without administrator rights (default `%LOCALAPPDATA%\Programs\RustUnion`),
+  with a Start menu shortcut, an optional desktop shortcut and an optional **Start with
+  Windows** task that writes the same `"<exe>" --tray` login entry. Uninstall removes the app
+  and its autostart entry when it points to the installed copy; the pairing code, settings
+  and viewer profile stay in `%LOCALAPPDATA%\RustUnion`. The installer is not code-signed,
+  so Windows SmartScreen may ask for confirmation. Built with Inno Setup 6.7.4 from
+  `installer/rustunion.iss`; a silent install and uninstall were tested, but the optional
+  Start with Windows task was not selected in that test.
+- **Notification-area icon and minimize to tray.** The minimize button now hides the app
+  window from the taskbar and shows its icon in the notification area by the clock. Click or
+  double-click the icon to restore the window; right-click it for **Open RustUnion** and
+  **Exit**. **Exit** stops sharing the same way as closing the window. The icon is registered
+  again when Explorer restarts, and minimizing falls back to a normal minimized window if
+  the icon cannot be registered. Not yet checked on a physical desktop. The `--tray` flag
+  starts the app hidden in the notification area.
+- **Start with Windows in the notification area.** The Settings switch is now **Start with
+  Windows** (previously **Start host with Windows**) and shows `tray; same code` with
+  the pairing code. It writes `"<rustunion.exe>" --tray` in the existing `RustUnionHost`
+  `Run` value: at login RustUnion opens hidden in the notification area and starts remote
+  desktop sharing with the saved settings and the same pairing code from `host-code.txt`.
+  Mouse & keyboard sharing still does not start automatically. If a display or the capture
+  service is not ready at login, the tray start retries sharing every 5 seconds until the
+  host is listening. An older hidden-host entry for this executable is replaced when the app
+  starts (an entry for another executable name is left alone), settings changes rewrite the
+  entry, and `rustunion autostart on` without extra options writes the tray entry;
+  `autostart on -- <host options>` keeps the legacy hidden host with custom options, which
+  `autostart off` removes without saving them for later. Not yet tested with a real Windows
+  login.
+- **Shorter pairing codes and New code.** New host pairing codes have 16 characters (80 bits)
+  in four groups, such as `ABCD-EFGH-IJKL-MNOP`, instead of 24 characters (120 bits). Older
+  24-character codes in `host-code.txt`, `viewer.txt` or typed into **Connect** / **Use
+  input** are still accepted. **New code** on **Share** and **Share input** saves a fresh
+  code to `host-code.txt`; a running remote desktop host or **Share input** stops and starts
+  again with the new code, and **Use input** keeps its current session until it stops.
+- **Settings tabs.** The Settings page now has two tabs, **Remote desktop** and **Mouse &
+  keyboard**. Remote desktop, startup, video and viewer options are on the first tab; the
+  second has only **Allow another PC** (`desk_allow_lan`) and notes about port 4260, the
+  shared pairing code and **New code**.
+
 ### Changed
 
+- **Desk protocol version 3.** `DeskInput::Move` now carries logical (96-DPI) pixels instead
+  of physical pixels, and the receiving PC places the pointer at an absolute desktop
+  position. Desk mode therefore needs the same RustUnion build on both PCs; older peers are
+  rejected at the greeting.
+- **Lower-latency video.** The host no longer encodes a periodic IDR every five seconds;
+  keyframes are sent at the start, after dropped frames and when the viewer requests one.
+  The backlog queue between capture and network is two frames instead of four, the encode
+  loop polls every 1 ms instead of 2 ms, and the viewer's same-width blit path skips the
+  per-pixel scale table. These changes reduce queued frames and stalls; the actual latency
+  on two PCs has not been measured yet.
+- **Danish and other keyboard layouts.** Remote desktop input and desk input now share one
+  key builder that sends each key as the virtual key for the foreground window's keyboard
+  layout, without `KEYEVENTF_SCANCODE` (Windows ignores `wVk` when that flag is set), with
+  the scan code in `wScan`; it falls back to scan codes only when the layout has no virtual
+  key. The target window translates the virtual key with its own layout, so Danish Æ/Ø/Å and
+  AltGr characters (for example `@` on AltGr+2) follow the layout active on the receiving
+  PC. Unit tests translate the generated keys through `ToUnicodeEx` with the Danish layout;
+  real two-PC input has not been re-tested yet.
 - **Docs: two-PC test plan and results (2026-12-29, release 2026.12.4).** Recorded what was
   verified on two real Windows PCs over a LAN (host `AI-PC`, client `cronner-pc`): remote
   desktop and **Use input** at the same time, app **Find**, live 1920x1080 @ 30 fps frames,
@@ -18,8 +80,33 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
   edge crossing and injection, `Ctrl+Alt+Q`, window handoff, real clipboard, viewer input,
   hardware H.264 decoding, reverse direction/other PCs, and more). Also recorded a status
   bug found: after the host stops **Share input**, the client **Use input** page keeps
-  showing `Connected to ...` / `Mouse & keyboard: In use` while the link retries. Details:
-  `docs/desk-two-pc-test.md` and `docs/guide.md`.
+  showing `Connected to ...` / `Mouse & keyboard: In use` while the link retries. The bug
+  was fixed in the same unreleased cycle (see Fixed). Details: `docs/desk-two-pc-test.md`
+  and `docs/guide.md`.
+
+### Fixed
+
+- **Pointer too fast on the other PC (desk mode).** The sharing PC measured motion in physical
+  pixels and injected it as relative mouse events on the other PC, so display scaling
+  (for example 150% on the sharing PC and 100% on the other) and the receiving PC's Windows
+  pointer speed and acceleration multiplied the motion. Motion is now converted to logical
+  pixels with the DPI of the display where the sharing PC parks the cursor (fractional
+  remainders are carried), and the other PC applies it at its own DPI by placing the pointer
+  absolutely (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`). The barrier return also
+  checks the outermost inside pixel of the edge, because absolute placement keeps the pointer
+  on the desktop. Unit tests cover the conversion, remainders, pointer stepping and edge
+  detection; two-PC pointer speed has not been re-tested yet.
+- **Dragging a window to the other PC.** Window handoff tested the title-bar hit again at the
+  edge crossing with the old button-down coordinates. By then the window had moved with the
+  pointer, so the point was no longer on its title bar and the window was not handed off.
+  The sharing PC now records the window under the button press and accepts it at the
+  crossing when that same window is still the foreground window, visible and titled. A
+  failed handoff is also shown in the app status instead of only being logged.
+- **Use input status after the other PC stops Share input.** The desk client's reconnect
+  error path now emits `DeskEvent::Disconnected` once a session has connected, so the page
+  leaves `Connected to ...` / `In use` and shows `Connection lost. Retrying...` while it
+  retries. A failed first connect stays in `Connecting...` instead of claiming a lost
+  connection. Remote desktop is not affected. Not yet re-tested on two real PCs.
 
 ## [2026.12.4] - 2026-12-29
 

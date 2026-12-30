@@ -28,15 +28,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VSC_TO_VK_EX,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1,
+    XBUTTON2,
 };
 use windows::core::BOOL;
 
@@ -372,6 +374,82 @@ pub fn key_to_scancode(key: KeyCode) -> Option<u16> {
     Some(code)
 }
 
+/// Virtual key for `scancode` in `layout`. Returns 0 when the layout has no mapping.
+fn virtual_key_for_layout(scancode: u16, layout: HKL) -> u16 {
+    // SAFETY: MapVirtualKeyExW only reads the layout handle and translates one scan code.
+    let mapped = unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, Some(layout)) };
+    if mapped != 0 {
+        return u16::try_from(mapped).unwrap_or(0);
+    }
+    if scancode > 0xff {
+        // Some layouts only map the low byte of an extended key.
+        // SAFETY: same call as above, with the low-byte form of the scan code.
+        let low = unsafe {
+            MapVirtualKeyExW(
+                u32::from(scancode & 0x00ff),
+                MAPVK_VSC_TO_VK_EX,
+                Some(layout),
+            )
+        };
+        return u16::try_from(low).unwrap_or(0);
+    }
+    0
+}
+
+/// Keyboard layout of the foreground window's thread, or of the calling thread when there is
+/// no foreground window.
+pub(crate) fn foreground_keyboard_layout() -> HKL {
+    // SAFETY: these calls only read the foreground window, its thread id and that thread's
+    // keyboard layout; null handles are checked and 0 selects the current thread.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        GetKeyboardLayout(thread)
+    }
+}
+
+/// Keyboard event data for one set-1 scan code in `layout`.
+///
+/// Windows ignores `wVk` when `KEYEVENTF_SCANCODE` is set, so the event normally carries the
+/// layout's virtual key in `wVk` without that flag (the scan code stays in `wScan`). The target
+/// window then translates the virtual key with its own keyboard layout, so a Danish layout on
+/// the receiving PC applies to remote input. Only when the layout has no virtual key for the
+/// scan code does the event fall back to scan-code injection.
+fn key_data(scancode: u16, layout: HKL, pressed: bool) -> KEYBDINPUT {
+    let extended = scancode > 0xff;
+    let vk = virtual_key_for_layout(scancode, layout);
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if vk == 0 {
+        flags |= KEYEVENTF_SCANCODE;
+    }
+    KEYBDINPUT {
+        wVk: VIRTUAL_KEY(vk),
+        wScan: scancode & 0xff,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: 0,
+    }
+}
+
+/// Keyboard input for one set-1 scan code, using the foreground window's keyboard layout.
+pub(crate) fn keyboard_input(scancode: u16, pressed: bool) -> INPUT {
+    let ki = key_data(scancode, foreground_keyboard_layout(), pressed);
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki },
+    }
+}
+
 /// A rectangle on the Windows desktop in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetRect {
@@ -431,7 +509,7 @@ thread_local! {
 
 /// The capture thread and the input thread must use physical pixels; make this thread
 /// per-monitor DPI aware once.
-fn ensure_dpi_awareness() {
+pub(crate) fn ensure_dpi_awareness() {
     DPI_AWARE.with(|flag| {
         if !flag.replace(true) {
             // SAFETY: plain Win32 call with a constant argument that only changes the calling
@@ -858,20 +936,8 @@ impl InputHandler {
     }
 
     fn inject_key(&mut self, scancode: u16, pressed: bool) {
-        let mut flags = KEYEVENTF_SCANCODE;
-        if scancode > 0xff {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !pressed {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        self.send_keyboard(KEYBDINPUT {
-            wVk: VIRTUAL_KEY::default(),
-            wScan: scancode & 0xff,
-            dwFlags: flags,
-            time: 0,
-            dwExtraInfo: 0,
-        });
+        let ki = key_data(scancode, foreground_keyboard_layout(), pressed);
+        self.send_keyboard(ki);
     }
 
     /// Releases every held key and button and counts one reset request.
@@ -953,6 +1019,87 @@ mod tests {
         assert_eq!(key_to_scancode(KeyCode::NumpadEnter), Some(0xE01C));
         assert_eq!(key_to_scancode(KeyCode::ControlRight), Some(0xE01D));
         assert_eq!(key_to_scancode(KeyCode::Pause), None);
+    }
+
+    #[test]
+    fn keyboard_input_uses_layout_vk_without_scancode_flag() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            ACTIVATE_KEYBOARD_LAYOUT_FLAGS, LoadKeyboardLayoutW, ToUnicodeEx, VK_2, VK_CONTROL,
+            VK_LEFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SHIFT, VK_Y, VK_Z,
+        };
+        use windows::core::w;
+        // SAFETY: preloading layouts changes neither the active layout nor any setting; the
+        // returned handles are only passed to the translation functions.
+        let (Ok(us), Ok(danish), Ok(german)) = (unsafe {
+            (
+                LoadKeyboardLayoutW(w!("00000409"), ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)),
+                LoadKeyboardLayoutW(w!("00000406"), ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)),
+                LoadKeyboardLayoutW(w!("00000407"), ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)),
+            )
+        }) else {
+            return;
+        };
+        let translate = |ki: &KEYBDINPUT, keys: &[u8; 256]| -> Vec<u16> {
+            let mut out = [0u16; 8];
+            // SAFETY: the keyboard state and output buffer are valid for the call.
+            let count = unsafe {
+                ToUnicodeEx(
+                    ki.wVk.0.into(),
+                    ki.wScan.into(),
+                    keys,
+                    &mut out,
+                    0,
+                    Some(danish),
+                )
+            };
+            let count = usize::try_from(count).unwrap_or(0).min(out.len());
+            out[..count].to_vec()
+        };
+        let none = [0u8; 256];
+        // Keys are injected with the layout's virtual key and without KEYEVENTF_SCANCODE,
+        // because Windows ignores wVk when that flag is set.
+        for (scancode, expected) in [(0x28u16, 'ø'), (0x27, 'æ'), (0x1a, 'å')] {
+            let ki = key_data(scancode, danish, true);
+            assert_ne!(
+                ki.wVk.0, 0,
+                "scan code 0x{scancode:02x} needs a virtual key"
+            );
+            assert!(!ki.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert_eq!(ki.wScan, scancode);
+            assert_eq!(translate(&ki, &none), vec![expected as u16]);
+            let up = key_data(scancode, danish, false);
+            assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert!(!up.dwFlags.contains(KEYEVENTF_SCANCODE));
+        }
+        // Shift gives the capital Danish letters.
+        let mut shift = [0u8; 256];
+        shift[VK_SHIFT.0 as usize] = 0x80;
+        assert_eq!(
+            translate(&key_data(0x28, danish, true), &shift),
+            vec!['Ø' as u16]
+        );
+        // AltGr (Ctrl+Alt) + 2 gives @ on a Danish layout. ToUnicodeEx reads the generic
+        // Ctrl and Alt state bits, which Windows sets while AltGr is held.
+        let mut altgr = [0u8; 256];
+        altgr[VK_CONTROL.0 as usize] = 0x80;
+        altgr[VK_MENU.0 as usize] = 0x80;
+        let two = key_data(0x03, danish, true);
+        assert_eq!(two.wVk.0, VK_2.0);
+        assert_eq!(translate(&two, &altgr), vec!['@' as u16]);
+        // Extended keys map to their right-side virtual keys, not the left-side ones.
+        for (scancode, expected) in [
+            (0xE01Du16, VK_RCONTROL.0),
+            (0xE038, VK_RMENU.0),
+            (0xE04B, VK_LEFT.0),
+        ] {
+            let ki = key_data(scancode, us, true);
+            assert_eq!(ki.wVk.0, expected, "extended scan code 0x{scancode:04x}");
+            assert!(ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            assert!(!ki.dwFlags.contains(KEYEVENTF_SCANCODE));
+        }
+        // Physical Z (scan code 0x2C) is Z on a US layout and Y on a German layout.
+        assert_eq!(key_data(0x2c, us, true).wVk.0, VK_Z.0);
+        assert_eq!(key_data(0x2c, german, true).wVk.0, VK_Y.0);
     }
 
     #[test]

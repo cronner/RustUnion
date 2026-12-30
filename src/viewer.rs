@@ -1063,29 +1063,48 @@ fn blit_frame(frame: &VideoFrame, buffer: &mut [u32], win_w: u32, win_h: u32, di
     if dw == 0 || dh == 0 {
         return;
     }
-    let xmap: Vec<usize> = (0..dw)
-        .map(|dx| (u64::from(dx) * u64::from(fw) / u64::from(dw)) as usize)
-        .collect();
+    let xmap: Vec<usize> = if dw == fw {
+        Vec::new()
+    } else {
+        (0..dw)
+            .map(|dx| (u64::from(dx) * u64::from(fw) / u64::from(dw)) as usize)
+            .collect()
+    };
     for dy in 0..dh {
         let sy = (u64::from(dy) * u64::from(fh) / u64::from(dh)) as usize;
         let row = planes.row(0, sy, fw, fh);
         let out_start = (oy + dy) as usize * win_w as usize + ox as usize;
-        if out_start + dw as usize > buffer.len() {
+        let Some(out_row) = buffer.get_mut(out_start..out_start + dw as usize) else {
             break;
-        }
-        for (dx, &sx) in xmap.iter().enumerate() {
-            let px = &row[sx * 4..sx * 4 + 4];
-            let (mut r, mut g, mut b) = if bgra {
+        };
+        let pixel = |px: &[u8]| -> (u32, u32, u32) {
+            let (r, g, b) = if bgra {
                 (u32::from(px[2]), u32::from(px[1]), u32::from(px[0]))
             } else {
                 (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
             };
             if dim {
-                r = r * DIM_PERCENT / 100;
-                g = g * DIM_PERCENT / 100;
-                b = b * DIM_PERCENT / 100;
+                (
+                    r * DIM_PERCENT / 100,
+                    g * DIM_PERCENT / 100,
+                    b * DIM_PERCENT / 100,
+                )
+            } else {
+                (r, g, b)
             }
-            buffer[out_start + dx] = (r << 16) | (g << 8) | b;
+        };
+        if xmap.is_empty() {
+            // Same width: walk the source row directly, with no per-pixel index table.
+            for (dx, px) in row.as_chunks::<4>().0.iter().take(dw as usize).enumerate() {
+                let (r, g, b) = pixel(px);
+                out_row[dx] = (r << 16) | (g << 8) | b;
+            }
+        } else {
+            for (dx, &sx) in xmap.iter().enumerate() {
+                let px = &row[sx * 4..sx * 4 + 4];
+                let (r, g, b) = pixel(px);
+                out_row[dx] = (r << 16) | (g << 8) | b;
+            }
         }
     }
 }

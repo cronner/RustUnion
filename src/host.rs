@@ -40,8 +40,9 @@ use crate::winutil::{coded_size_for, is_peer_gone, system_backend, truncate_utf8
 const MAX_SIDE: u32 = 8192;
 /// Largest frame rate the CLI allows.
 const MAX_FPS: u32 = 240;
-/// Frames that may wait for the network thread before new encoded frames are dropped.
-const FRAME_QUEUE_DEPTH: usize = 4;
+/// Frames that may wait for the network thread before new encoded frames are dropped. Two
+/// frames absorb a short burst without adding more than about a frame of delay at 30 fps.
+const FRAME_QUEUE_DEPTH: usize = 2;
 
 /// What kind of source a row in [`list_sources`] describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,8 +603,10 @@ impl SessionSetup {
         );
         let mut config = EncoderConfig::h264(coded_w, coded_h, options.fps, options.bitrate_bps);
         config.content = ContentHint::Screen;
-        // Periodic IDR every five seconds in addition to on-demand keyframes.
-        config.keyframe_interval = Some(options.fps.saturating_mul(5).max(1));
+        // Keyframes only when needed: the first frame, after frame drops, and when the viewer
+        // asks. A periodic IDR (the old five-second interval) stalled the low-latency stream
+        // while a large keyframe was sent.
+        config.keyframe_interval = None;
         config.implementation = if options.software {
             ImplPreference::SoftwareOnly
         } else {
@@ -1089,7 +1092,7 @@ fn stream_loop(
         {
             break;
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
 
     let stats = encoder.stats();

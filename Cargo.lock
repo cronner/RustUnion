@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "rustunion"
-version = "2026.12.4"
+version = "2026.12.5"
 dependencies = [
  "clap",
  "env_logger",

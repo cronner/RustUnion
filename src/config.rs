@@ -79,6 +79,17 @@ pub fn load_or_create_host_code(dir: &Path) -> Result<(String, bool), String> {
     Ok((display_code(&canonical), true))
 }
 
+/// Replaces the saved host pairing code with a fresh random one and returns it in display
+/// form. Running hosts keep the code they started with until they restart.
+pub fn rotate_host_code(dir: &Path) -> Result<String, String> {
+    let display = generate_code().map_err(|e| format!("could not generate pairing code: {e}"))?;
+    let canonical =
+        normalize_code(&display).map_err(|e| format!("generated an invalid pairing code: {e}"))?;
+    let display = display_code(&canonical);
+    write_private(&host_code_path(dir), &format!("{display}\n"))?;
+    Ok(display)
+}
+
 /// Path of the saved host code, for messages and documentation.
 pub fn host_code_path(dir: &Path) -> PathBuf {
     dir.join(HOST_CODE_FILE)
@@ -233,6 +244,27 @@ mod tests {
         assert!(!created_again);
         assert_eq!(first, second);
         assert!(host_code_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_the_host_code_writes_a_new_code() {
+        let dir = temp_dir("rotate");
+        let _ = fs::remove_dir_all(&dir);
+        let (first, created) = load_or_create_host_code(&dir).unwrap();
+        assert!(created);
+        let second = rotate_host_code(&dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(normalize_code(&second).unwrap().len(), 16);
+        let (loaded, created_again) = load_or_create_host_code(&dir).unwrap();
+        assert!(!created_again);
+        assert_eq!(loaded, second);
+        // A saved 24-character code from an older version is still loaded as it is.
+        let legacy = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX";
+        fs::write(host_code_path(&dir), format!("{legacy}\n")).unwrap();
+        let (loaded, created_again) = load_or_create_host_code(&dir).unwrap();
+        assert!(!created_again);
+        assert_eq!(loaded, legacy);
         let _ = fs::remove_dir_all(&dir);
     }
 

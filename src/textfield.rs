@@ -267,7 +267,7 @@ impl TextField {
                     .map(|ch| ch.to_ascii_uppercase())
                     .collect();
                 if raw.chars().count() > 1
-                    && letters.len() == 24
+                    && (letters.len() == 16 || letters.len() == 24)
                     && letters
                         .iter()
                         .all(|ch| ch.is_ascii_uppercase() || ('2'..='7').contains(ch))
@@ -284,6 +284,9 @@ impl TextField {
                     return;
                 }
                 self.delete_selection();
+                // 29 characters is the older form with dashes; a new pasted code is also
+                // grouped in its 19-character form above. Typing a new 16-character code
+                // stays below the limit.
                 for ch in raw
                     .chars()
                     .map(|ch| ch.to_ascii_uppercase())
@@ -353,13 +356,21 @@ mod tests {
     #[test]
     fn pasting_a_complete_code_formats_it_in_groups() {
         let mut field = TextField::default();
-        field.insert_text(FieldId::Code, "abcd efgh ijkl mnop qrst uvwx");
-        assert_eq!(field.text(), "ABCD-EFGH-IJKL-MNOP-QRST-UVWX");
-        assert_eq!(field.caret(), 29);
+        field.insert_text(FieldId::Code, "abcd efgh ijkl mnop");
+        assert_eq!(field.text(), "ABCD-EFGH-IJKL-MNOP");
+        assert_eq!(field.caret(), 19);
+        // Older 24-character codes from hosts that already saved one are grouped too.
+        let mut legacy = TextField::default();
+        legacy.insert_text(FieldId::Code, "abcd efgh ijkl mnop qrst uvwx");
+        assert_eq!(legacy.text(), "ABCD-EFGH-IJKL-MNOP-QRST-UVWX");
+        assert_eq!(legacy.caret(), 29);
         // A code with an invalid character is filtered instead of formatted.
         let mut bad = TextField::default();
         bad.insert_text(FieldId::Code, "ABCDEFGHIJKLMNOPQRSTUVW0");
         assert_eq!(bad.text(), "ABCDEFGHIJKLMNOPQRSTUVW");
+        let mut bad_new = TextField::default();
+        bad_new.insert_text(FieldId::Code, "ABCDEFGHIJKLMNOP0");
+        assert_eq!(bad_new.text(), "ABCDEFGHIJKLMNOP");
     }
 
     #[test]

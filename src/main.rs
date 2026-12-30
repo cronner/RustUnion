@@ -16,6 +16,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
     after_help = "Run without a command to open the RustUnion app window: Remote desktop (Share, Connect, Displays), Mouse & keyboard (Share input, Use input) and Settings."
 )]
 struct Cli {
+    /// Open the app in the notification area instead of on the desktop (used by Start with
+    /// Windows)
+    #[arg(long)]
+    tray: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -36,7 +40,8 @@ enum Command {
     Demo(DemoArgs),
     /// Open the app window on the Settings page
     Settings,
-    /// Show or change whether the host starts with Windows (same setting as in the app)
+    /// Show or change whether RustUnion starts with Windows in the notification area (same
+    /// setting as in the app)
     Autostart(AutostartArgs),
 }
 
@@ -217,7 +222,8 @@ struct AutostartArgs {
     /// Show status, turn the login entry on, or turn it off
     #[arg(value_enum, default_value_t = AutostartAction::Status)]
     action: AutostartAction,
-    /// Extra options for `host` at login, after `--` (default when on: --bind 0.0.0.0 --hidden)
+    /// Legacy: extra options for a hidden `host` at login, after `--` (without them the app
+    /// starts in the notification area and shares with the saved settings and pairing code)
     #[arg(last = true)]
     host_args: Vec<String>,
 }
@@ -307,7 +313,11 @@ fn run(cli: Cli) -> Result<(), String> {
     use rustunion::discovery::{self, Service, ServiceKind};
     use rustunion::{demo, host, viewer};
 
+    let start_in_tray = cli.tray;
     match cli.command {
+        None if start_in_tray => {
+            rustunion::app_ui::show_app_in_tray(rustunion::app_ui::Page::Share)
+        }
         None => rustunion::app_ui::show_app(rustunion::app_ui::Page::Share),
         Some(Command::List) => {
             let rows = host::list_sources()?;
@@ -567,6 +577,16 @@ fn run_autostart(args: AutostartArgs) -> Result<(), String> {
             }
             autostart::disable()?;
             println!("Autostart turned off. The Windows login entry was removed.");
+            Ok(())
+        }
+        AutostartAction::On if args.host_args.is_empty() => {
+            let command = autostart::enable_tray()?;
+            println!(
+                "Autostart turned on. At Windows login RustUnion starts in the notification area:\n  {command}"
+            );
+            println!(
+                "Sharing starts automatically with the same saved pairing code (host-code.txt). Change it in the app settings (`rustunion settings`) or with `rustunion autostart off`."
+            );
             Ok(())
         }
         AutostartAction::On => {

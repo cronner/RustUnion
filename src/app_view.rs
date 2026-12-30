@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{HDC, IntersectClipRect, RestoreDC, SaveDC};
 use windows::core::{PCWSTR, w};
 
 use crate::app_ui::{
-    AppState, DeskRole, Focus, HostPhase, Page, Target, ToggleId, VISIBLE_SOURCE_ROWS,
+    AppState, DeskRole, Focus, HostPhase, Page, SettingsTab, Target, ToggleId, VISIBLE_SOURCE_ROWS,
     desk_status_summary, remote_status_summary,
 };
 use crate::desk::Edge;
@@ -71,6 +71,22 @@ fn copy_code_rect(l: Layout) -> RECT {
 
 fn copy_address_rect(l: Layout) -> RECT {
     l.rect((878, 340, 32, 32))
+}
+
+fn share_code_refresh_rect(l: Layout) -> RECT {
+    l.rect((806, 232, 108, 24))
+}
+
+fn desk_code_refresh_rect(l: Layout) -> RECT {
+    l.rect((806, 272, 108, 26))
+}
+
+fn settings_tab_rect(l: Layout, index: usize) -> RECT {
+    l.rect((228 + index as i32 * 208, 56, 200, 30))
+}
+
+fn settings_mouse_card(l: Layout) -> RECT {
+    l.rect((228, 96, 704, 196))
 }
 
 fn address_field_rect(l: Layout) -> RECT {
@@ -169,7 +185,7 @@ fn desk_connect_button_rect(l: Layout) -> RECT {
 }
 
 fn desk_settings_row_rect(l: Layout) -> RECT {
-    l.rect((604, 524, 312, 42))
+    l.rect((240, 170, 676, 50))
 }
 
 fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
@@ -212,6 +228,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                 out.push((source_row_rect(l, row), Target::SourceRow(start + row)));
             }
             out.push((copy_code_rect(l), Target::CopyCode));
+            out.push((share_code_refresh_rect(l), Target::RefreshCode));
             out.push((copy_address_rect(l), Target::CopyAddress));
         }
         Page::Connect => {
@@ -229,6 +246,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                 out.push((desk_edge_rect(l, index), Target::SegmentDeskEdge(index)));
             }
             out.push((desk_share_button_rect(l), Target::DeskShareToggle));
+            out.push((desk_code_refresh_rect(l), Target::RefreshCode));
             out.push((
                 desk_allow_row_rect(l),
                 Target::Toggle(ToggleId::DeskAllowLan),
@@ -250,47 +268,56 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             out.push((display_button_rect(l), Target::DisplayShareButton));
         }
         Page::Settings => {
-            out.push((port_field_rect(l), Target::Field(FieldId::Port)));
-            let row_toggles = [
-                ToggleId::AllowLan,
-                ToggleId::RemoteInput,
-                ToggleId::ShowCursor,
-                ToggleId::SoftwareEncoder,
-            ];
-            for (index, toggle) in row_toggles.iter().enumerate() {
-                out.push((
-                    settings_row_rect(l, 1 + index as i32),
-                    Target::Toggle(*toggle),
-                ));
+            for index in 0..SettingsTab::ALL.len() {
+                out.push((settings_tab_rect(l, index), Target::SettingsTab(index)));
             }
-            out.push((autostart_row_rect(l), Target::Toggle(ToggleId::Autostart)));
-            for index in 0..FPS_CHOICES.len() {
-                out.push((fps_segment_rect(l, index), Target::SegmentFps(index)));
+            match state.settings_tab {
+                SettingsTab::RemoteDesktop => {
+                    out.push((port_field_rect(l), Target::Field(FieldId::Port)));
+                    let row_toggles = [
+                        ToggleId::AllowLan,
+                        ToggleId::RemoteInput,
+                        ToggleId::ShowCursor,
+                        ToggleId::SoftwareEncoder,
+                    ];
+                    for (index, toggle) in row_toggles.iter().enumerate() {
+                        out.push((
+                            settings_row_rect(l, 1 + index as i32),
+                            Target::Toggle(*toggle),
+                        ));
+                    }
+                    out.push((autostart_row_rect(l), Target::Toggle(ToggleId::Autostart)));
+                    for index in 0..FPS_CHOICES.len() {
+                        out.push((fps_segment_rect(l, index), Target::SegmentFps(index)));
+                    }
+                    for index in 0..BITRATE_CHOICES.len() {
+                        out.push((
+                            bitrate_segment_rect(l, index),
+                            Target::SegmentBitrate(index),
+                        ));
+                    }
+                    for index in 0..MAX_SIZE_CHOICES.len() {
+                        out.push((
+                            max_size_segment_rect(l, index),
+                            Target::SegmentMaxSize(index),
+                        ));
+                    }
+                    out.push((
+                        viewer_row_rect(l, 0),
+                        Target::Toggle(ToggleId::ViewerFullscreen),
+                    ));
+                    out.push((
+                        viewer_row_rect(l, 1),
+                        Target::Toggle(ToggleId::SoftwareDecoder),
+                    ));
+                }
+                SettingsTab::MouseKeyboard => {
+                    out.push((
+                        desk_settings_row_rect(l),
+                        Target::Toggle(ToggleId::DeskAllowLan),
+                    ));
+                }
             }
-            for index in 0..BITRATE_CHOICES.len() {
-                out.push((
-                    bitrate_segment_rect(l, index),
-                    Target::SegmentBitrate(index),
-                ));
-            }
-            for index in 0..MAX_SIZE_CHOICES.len() {
-                out.push((
-                    max_size_segment_rect(l, index),
-                    Target::SegmentMaxSize(index),
-                ));
-            }
-            out.push((
-                viewer_row_rect(l, 0),
-                Target::Toggle(ToggleId::ViewerFullscreen),
-            ));
-            out.push((
-                viewer_row_rect(l, 1),
-                Target::Toggle(ToggleId::SoftwareDecoder),
-            ));
-            out.push((
-                desk_settings_row_rect(l),
-                Target::Toggle(ToggleId::DeskAllowLan),
-            ));
         }
     }
     out
@@ -1126,17 +1153,20 @@ fn paint_header(hdc: HDC, state: &AppState, l: Layout) {
         l.rect((228, 20, 600, 32)),
         DT_SINGLE,
     );
-    draw_text(
-        hdc,
-        l,
-        state.page.subtitle(),
-        13,
-        400,
-        SEGOE,
-        TEXT_SECONDARY,
-        l.rect((228, 54, 704, 20)),
-        DT_SINGLE,
-    );
+    // Settings draws its two tabs in the subtitle row instead.
+    if state.page != Page::Settings {
+        draw_text(
+            hdc,
+            l,
+            state.page.subtitle(),
+            13,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            l.rect((228, 54, 704, 20)),
+            DT_SINGLE,
+        );
+    }
 }
 
 fn paint_footer(hdc: HDC, state: &AppState, l: Layout) {
@@ -1525,9 +1555,23 @@ fn paint_share(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_MUTED,
-        l.rect((608, 240, 200, 14)),
+        l.rect((608, 238, 190, 14)),
         DT_SINGLE,
     );
+    let refresh_target = Target::RefreshCode;
+    let refresh_hover = state.hot == Some(refresh_target);
+    let refresh_pressed = refresh_hover && state.pressed == Some(refresh_target);
+    let refresh_button = share_code_refresh_rect(l);
+    paint_button(
+        hdc,
+        l,
+        refresh_button,
+        "New code",
+        ButtonKind::Secondary,
+        refresh_hover,
+        refresh_pressed,
+    );
+    paint_focus_ring(hdc, l, state, refresh_target, refresh_button, l.px(8));
     let code_box = l.rect((608, 258, 308, 44));
     fill_round_border(
         hdc,
@@ -1695,7 +1739,7 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
         l,
         FieldId::Code,
         code_field_rect(l),
-        "ABCD-EFGH-IJKL-MNOP-QRST-UVWX",
+        "ABCD-EFGH-IJKL-MNOP",
         false,
     );
 
@@ -1960,9 +2004,23 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
         400,
         CONSOLAS,
         TEXT_MUTED,
-        l.rect((246, 276, 660, 18)),
+        l.rect((246, 276, 550, 18)),
         DT_SINGLE,
     );
+    let refresh_target = Target::RefreshCode;
+    let refresh_hover = state.hot == Some(refresh_target);
+    let refresh_pressed = refresh_hover && state.pressed == Some(refresh_target);
+    let refresh_button = desk_code_refresh_rect(l);
+    paint_button(
+        hdc,
+        l,
+        refresh_button,
+        "New code",
+        ButtonKind::Secondary,
+        refresh_hover,
+        refresh_pressed,
+    );
+    paint_focus_ring(hdc, l, state, refresh_target, refresh_button, l.px(8));
     paint_toggle_row(
         hdc,
         state,
@@ -2386,6 +2444,21 @@ fn paint_displays(hdc: HDC, state: &AppState, l: Layout) {
 // ───────────────────────────── Settings page ─────────────────────────────
 
 fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
+    for (index, tab) in SettingsTab::ALL.iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            settings_tab_rect(l, index),
+            tab.title(),
+            state.settings_tab == *tab,
+            Target::SettingsTab(index),
+        );
+    }
+    if state.settings_tab == SettingsTab::MouseKeyboard {
+        paint_mouse_settings(hdc, state, l);
+        return;
+    }
     // Sharing card.
     let sharing = l.rect((228, 96, 344, 302));
     fill_round_border(hdc, sharing, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
@@ -2503,8 +2576,8 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         state,
         l,
         autostart_row_rect(l),
-        "Start host with Windows",
-        "Runs hidden in the background at sign-in.",
+        "Start with Windows",
+        "Starts in tray with the same pairing code.",
         state.autostart_active,
         Target::Toggle(ToggleId::Autostart),
     );
@@ -2516,7 +2589,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        &format!("{label}{}", state.login_command_display()),
+        &format!("{label}{}", state.login_summary()),
         10,
         400,
         CONSOLAS,
@@ -2657,10 +2730,13 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         state.settings.software_decoder,
         Target::Toggle(ToggleId::SoftwareDecoder),
     );
+}
 
-    // Mouse & keyboard card: its own LAN switch, independent of the remote desktop host.
-    let desk = l.rect((588, 492, 344, 84));
-    fill_round_border(hdc, desk, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+/// Mouse & keyboard tab: only options for Share input and Use input. Remote desktop host and
+/// viewer options live on the other tab.
+fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
+    let card = settings_mouse_card(l);
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
         l,
@@ -2669,8 +2745,19 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_PRIMARY,
-        l.rect((604, 502, 300, 20)),
+        l.rect((244, 108, 400, 22)),
         DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Used by Share input and Use input. Mouse & keyboard sharing never starts with Windows.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((244, 134, 660, 22)),
+        DT_WRAP,
     );
     paint_toggle_row(
         hdc,
@@ -2681,6 +2768,28 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         "Accept mouse & keyboard links on the local network.",
         state.settings.desk_allow_lan,
         Target::Toggle(ToggleId::DeskAllowLan),
+    );
+    draw_text(
+        hdc,
+        l,
+        "The desk link uses TCP port 4260 and the same pairing code as remote desktop.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((244, 232, 660, 20)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Change the code with New code on the Share or Share input page. Running sharing restarts with it.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((244, 256, 660, 20)),
+        DT_SINGLE,
     );
 }
 

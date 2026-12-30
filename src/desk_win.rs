@@ -5,7 +5,7 @@
 //!
 //! - The **sharing PC** (`listen`) owns the physical mouse and keyboard. Its low-level hooks
 //!   watch for the pointer crossing the configured screen edge. When it does, the cursor is
-//!   parked in the middle of the display, further relative motion, buttons and key presses are
+//!   parked in the middle of the display, further pointer-motion deltas, buttons and key presses are
 //!   sent over the encrypted desk link, and the other PC injects them with `SendInput`. Control
 //!   returns when the other PC's pointer touches its barrier edge again (or when the user
 //!   presses `Ctrl+Alt+Q` on the sharing PC).
@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
@@ -42,39 +43,42 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_LBUTTON, VK_MENU,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_CONTROL, VK_LBUTTON, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, DispatchMessageW, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION, HTSYSMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
-    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXPADDEDBORDER,
-    SM_CYCAPTION, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    BringWindowToTop, CallNextHookEx, DispatchMessageW, GA_ROOT, GWL_EXSTYLE, GetAncestor,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HTCAPTION, HTSYSMENU, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SM_CXPADDEDBORDER, SM_CXVIRTUALSCREEN, SM_CYCAPTION,
+    SM_CYSIZEFRAME, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 use crate::config;
 use crate::desk::{
     ClipboardTracker, DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput,
     DeskMessage, DisplayRect, Edge, MAX_CLIPBOARD_LEN, MAX_NAME_LEN, MAX_TITLE_LEN,
-    clamp_to_display, crossed_edge, parking_point, return_point, returned_window_position,
-    vertical_fraction, viewer_placement, warp_point,
+    at_barrier_edge, clamp_to_display, crossed_edge, logical_motion_step, parking_point,
+    return_point, returned_window_position, scale_to_logical, vertical_fraction, viewer_placement,
+    warp_point,
 };
 use crate::displays;
 use crate::host::{self, HostOptions, SourceChoice};
@@ -187,7 +191,12 @@ thread_local! {
     static ENTRY: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
     static PREV: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
     static DISPLAYS: std::cell::RefCell<Option<(Vec<DisplayRect>, Instant)>> = const { std::cell::RefCell::new(None) };
-    static LEFT_DOWN_AT: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    /// Window whose title bar was under the physical left-button press that is still held.
+    static LEFT_DOWN_WINDOW: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+    /// DPI of the display the server parks the cursor on while remote control is active.
+    static ACTIVE_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(96) };
+    /// Fractional logical-pixel remainders for the server's motion conversion.
+    static MOTION_REMAINDER: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn current_displays() -> Vec<DisplayRect> {
@@ -239,17 +248,47 @@ fn cursor_position() -> (i32, i32) {
     (point.x, point.y)
 }
 
-/// The window being dragged with a physical left-button press, if any.
-fn dragged_window() -> Option<WindowCandidate> {
-    let down = LEFT_DOWN_AT.with(std::cell::Cell::get)?;
-    // SAFETY: GetForegroundWindow has no preconditions and may return null.
-    let hwnd = unsafe { GetForegroundWindow() };
+/// DPI of the monitor nearest to `point`, falling back to the system DPI.
+fn dpi_at_point(point: (i32, i32)) -> u32 {
+    // SAFETY: MonitorFromPoint only reads the point; GetDpiForMonitor writes two u32 values.
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: point.0,
+                y: point.1,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            return dx;
+        }
+        let dpi = GetDpiForSystem();
+        if dpi > 0 { dpi } else { 96 }
+    }
+}
+
+/// The physical-pixel bounds of the virtual desktop: `(left, top, width, height)`.
+fn virtual_desktop() -> (i32, i32, i32, i32) {
+    // SAFETY: GetSystemMetrics only reads system constants.
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+/// A normal, visible, titled window that is not the desktop shell or our own process.
+fn valid_drag_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
-        return None;
+        return false;
     }
     // SAFETY: `hwnd` is a handle returned by the system; the call fails harmlessly if it is stale.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return None;
+        return false;
     }
     let class = class_name(hwnd);
     if matches!(
@@ -260,20 +299,50 @@ fn dragged_window() -> Option<WindowCandidate> {
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
     ) {
-        return None;
+        return false;
     }
     if process_id(hwnd) == std::process::id() {
+        return false;
+    }
+    !window_title(hwnd).trim().is_empty()
+}
+
+/// The top-level window whose title bar is under `point`, if it can be handed off. Called at
+/// the physical left-button press, while the window is still under the pointer. The window is
+/// found with `WindowFromPoint` rather than `GetForegroundWindow`, because a press on an
+/// inactive window's title bar happens before Windows activates it.
+fn caption_window_at(point: (i32, i32)) -> Option<isize> {
+    // SAFETY: WindowFromPoint only reads the window under the given screen point.
+    let under = unsafe {
+        WindowFromPoint(POINT {
+            x: point.0,
+            y: point.1,
+        })
+    };
+    if under.0.is_null() {
         return None;
     }
-    if window_title(hwnd).trim().is_empty() {
+    // SAFETY: GetAncestor reads the root of a window handle and returns null if it is invalid.
+    let hwnd = unsafe { GetAncestor(under, GA_ROOT) };
+    if !valid_drag_window(hwnd) || !caption_hit(hwnd, point) {
         return None;
     }
-    if !caption_hit(hwnd, down) {
+    Some(hwnd.0 as isize)
+}
+
+/// The window being dragged with a physical left-button press, if any.
+///
+/// The title-bar hit is recorded when the button goes down. It must not be tested again at
+/// the crossing point with the old press coordinates: the window has moved with the pointer
+/// by then, so those coordinates are no longer on its title bar.
+fn dragged_window() -> Option<WindowCandidate> {
+    let expected = LEFT_DOWN_WINDOW.with(std::cell::Cell::get)?;
+    // SAFETY: GetForegroundWindow has no preconditions and may return null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() || hwnd.0 as isize != expected || !valid_drag_window(hwnd) {
         return None;
     }
-    Some(WindowCandidate {
-        hwnd: hwnd.0 as isize,
-    })
+    Some(WindowCandidate { hwnd: expected })
 }
 
 /// Move the cursor back from the barrier edge and leave remote control on the hook thread.
@@ -281,7 +350,8 @@ fn release_active() {
     if !ACTIVE.with(|cell| cell.replace(false)) {
         return;
     }
-    LEFT_DOWN_AT.with(|cell| cell.set(None));
+    LEFT_DOWN_WINDOW.with(|cell| cell.set(None));
+    MOTION_REMAINDER.with(|cell| cell.set((0, 0)));
     let edge = BARRIER_EDGE.with(std::cell::Cell::get);
     let entry = ENTRY.with(std::cell::Cell::get);
     let point = with_displays(|displays| return_point(displays, entry, edge));
@@ -306,8 +376,20 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
             // put the cursor back on the parking point so the next event is relative to it.
             let current = cursor_position();
             let parking = ORIGIN.with(std::cell::Cell::get);
-            let dx = (pos.0 - current.0).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-            let dy = (pos.1 - current.1).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            let dx_phys = pos.0 - current.0;
+            let dy_phys = pos.1 - current.1;
+            // The hook reports physical pixels. Send logical (96-DPI) pixels so the receiving
+            // PC's own display scaling and mouse acceleration do not multiply the speed.
+            let dpi = ACTIVE_DPI.with(std::cell::Cell::get);
+            let (dx, dy) = MOTION_REMAINDER.with(|cell| {
+                let mut remainder = cell.get();
+                let dx = scale_to_logical(dx_phys, dpi, &mut remainder.0);
+                let dy = scale_to_logical(dy_phys, dpi, &mut remainder.1);
+                cell.set(remainder);
+                (dx, dy)
+            });
+            let dx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            let dy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
             if current != parking {
                 // SAFETY: the parking point lies on a display.
                 unsafe {
@@ -343,7 +425,9 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
             ORIGIN.with(|cell| cell.set(parking));
             ENTRY.with(|cell| cell.set(entry));
             PREV.with(|cell| cell.set(Some(pos)));
-            LEFT_DOWN_AT.with(|cell| cell.set(None));
+            LEFT_DOWN_WINDOW.with(|cell| cell.set(None));
+            ACTIVE_DPI.with(|cell| cell.set(dpi_at_point(parking)));
+            MOTION_REMAINDER.with(|cell| cell.set((0, 0)));
             // SAFETY: parking is a screen coordinate inside a display.
             unsafe {
                 let _ = SetCursorPos(parking.0, parking.1);
@@ -362,14 +446,14 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
     }
     if !active {
         if message == WM_LBUTTONDOWN {
-            LEFT_DOWN_AT.with(|cell| cell.set(Some(pos)));
+            LEFT_DOWN_WINDOW.with(|cell| cell.set(caption_window_at(pos)));
         } else if message == WM_LBUTTONUP {
-            LEFT_DOWN_AT.with(|cell| cell.set(None));
+            LEFT_DOWN_WINDOW.with(|cell| cell.set(None));
         }
         return false;
     }
     if message == WM_LBUTTONUP {
-        LEFT_DOWN_AT.with(|cell| cell.set(None));
+        LEFT_DOWN_WINDOW.with(|cell| cell.set(None));
     }
     let pressed = matches!(
         message,
@@ -420,8 +504,13 @@ fn client_mouse(message: u32, pos: (i32, i32)) -> bool {
     }
     let prev = PREV.with(std::cell::Cell::get).unwrap_or(pos);
     let barrier = BARRIER_EDGE.with(std::cell::Cell::get);
-    let crossed = with_displays(|displays| crossed_edge(prev, pos, displays) == Some(barrier));
-    if crossed {
+    // Absolute pointer placement keeps the cursor inside the desktop, so also check the
+    // outermost inside pixel of the barrier edge.
+    let reached = with_displays(|displays| {
+        crossed_edge(prev, pos, displays) == Some(barrier)
+            || at_barrier_edge(displays, pos, barrier)
+    });
+    if reached {
         let was_active = EMULATION_ACTIVE.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -693,6 +782,8 @@ fn hook_thread_main(
 struct Emulator {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<DeskButton>,
+    /// Physical cursor position in virtual-desktop pixels, tracked at 1/96-pixel units.
+    cursor_q: Option<(i64, i64)>,
 }
 
 impl Emulator {
@@ -700,14 +791,46 @@ impl Emulator {
         Self {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
+            cursor_q: None,
         }
+    }
+
+    /// Resets the tracked pointer to the physical `point` where remote control starts.
+    fn set_cursor(&mut self, point: (i32, i32)) {
+        self.cursor_q = Some((i64::from(point.0) * 96, i64::from(point.1) * 96));
+    }
+
+    /// Moves the pointer by `dx, dy` logical (96-DPI) pixels using absolute placement. Absolute
+    /// placement does not pass through the receiving PC's pointer-speed and acceleration
+    /// settings, so the motion stays at the speed the physical mouse had on the sharing PC.
+    fn move_pointer(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let bounds = virtual_desktop();
+        if bounds.2 <= 0 || bounds.3 <= 0 {
+            return Ok(());
+        }
+        let current = cursor_position();
+        let dpi = dpi_at_point(current);
+        let mut cursor_q = self
+            .cursor_q
+            .unwrap_or((i64::from(current.0) * 96, i64::from(current.1) * 96));
+        let (x, y) = logical_motion_step(&mut cursor_q, dx, dy, dpi, bounds);
+        self.cursor_q = Some(cursor_q);
+        let (nx, ny) =
+            crate::input::normalized_to_desktop(x, y, bounds.0, bounds.1, bounds.2, bounds.3);
+        mouse_input(
+            nx,
+            ny,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            0,
+        )
     }
 
     fn apply(&mut self, input: DeskInput) -> Result<(), String> {
         match input {
-            DeskInput::Move { dx, dy } => {
-                mouse_input(i32::from(dx), i32::from(dy), MOUSEEVENTF_MOVE, 0)
-            }
+            DeskInput::Move { dx, dy } => self.move_pointer(i32::from(dx), i32::from(dy)),
             DeskInput::Button { button, pressed } => {
                 if pressed {
                     self.buttons.insert(button);
@@ -764,6 +887,7 @@ impl Emulator {
             let (flags, data) = button_flags(button, false);
             let _ = mouse_input(0, 0, flags, data);
         }
+        self.cursor_q = None;
     }
 }
 
@@ -817,18 +941,16 @@ fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> R
 }
 
 fn key_input(scancode: u16, flags: KEYBD_EVENT_FLAGS) -> Result<(), String> {
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: scancode,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+    // One shared builder for remote desktop and desk mode: it uses the foreground window's
+    // keyboard layout for the virtual key (without KEYEVENTF_SCANCODE, where Windows ignores
+    // wVk), so a Danish layout on the PC that receives input applies to the remote key.
+    let full = if flags.contains(KEYEVENTF_EXTENDEDKEY) {
+        scancode | 0xE000
+    } else {
+        scancode
     };
+    let pressed = !flags.contains(KEYEVENTF_KEYUP);
+    let input = crate::input::keyboard_input(full, pressed);
     send_input(&input)
 }
 
@@ -1859,7 +1981,12 @@ fn run_host_session(
                                 });
                                 guard.handoff = Some(handoff);
                             }
-                            Err(e) => eprintln!("Could not hand off the dragged window: {e}"),
+                            Err(e) => {
+                                eprintln!("Could not hand off the dragged window: {e}");
+                                emit(DeskEvent::Error(format!(
+                                    "Could not hand off the dragged window: {e}"
+                                )));
+                            }
                         }
                     } else if let Some(handoff) = guard.handoff.as_mut() {
                         set_handoff_remote(handoff, true);
@@ -1981,19 +2108,32 @@ pub fn run_desk_client_controlled(
         .map(|name| safe_text(name, MAX_NAME_LEN, "Windows PC"))
         .unwrap_or_else(computer_name);
     let mut backoff = Duration::from_millis(250);
+    let mut was_connected = false;
     loop {
         if stop.load(Ordering::Acquire) {
             on_event(DeskEvent::Stopped);
             return Ok(());
         }
         let address_text = format_host_port(&host, port);
-        match run_client_once(&host, port, &code, &psk, &client_name, &stop, &on_event) {
+        match run_client_once(
+            &host,
+            port,
+            &code,
+            &psk,
+            &client_name,
+            &stop,
+            &mut was_connected,
+            &on_event,
+        ) {
             Ok(ClientOnce::Stopped) => {
                 on_event(DeskEvent::Stopped);
                 return Ok(());
             }
             Ok(ClientOnce::Ended) => {
-                on_event(DeskEvent::Disconnected);
+                if was_connected {
+                    on_event(DeskEvent::Disconnected);
+                    was_connected = false;
+                }
                 if !options.reconnect {
                     on_event(DeskEvent::Stopped);
                     return Ok(());
@@ -2005,6 +2145,12 @@ pub fn run_desk_client_controlled(
                 if !options.reconnect {
                     on_event(DeskEvent::Error(e.clone()));
                     return Err(e);
+                }
+                // Only a session that reached Connected must leave that phase. A failed first
+                // connect stays in Connecting... instead of claiming the connection was lost.
+                if was_connected {
+                    on_event(DeskEvent::Disconnected);
+                    was_connected = false;
                 }
             }
         }
@@ -2032,6 +2178,7 @@ fn run_client_once(
     psk: &[u8; 32],
     client_name: &str,
     stop: &Arc<AtomicBool>,
+    was_connected: &mut bool,
     emit: &DeskCallback,
 ) -> Result<ClientOnce, String> {
     let socket = to_socket_addr(host, port)?;
@@ -2084,6 +2231,7 @@ fn run_client_once(
         "Connected to \"{server_name}\" ({address_text}); it sits at this PC's {} edge.",
         server_edge.opposite().name()
     );
+    *was_connected = true;
     emit(DeskEvent::Connected {
         name: server_name,
         peer: address_text,
@@ -2195,6 +2343,8 @@ fn run_client_session(
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
 ) -> Result<(), String> {
+    // Use physical pixels for display rectangles, warp points and absolute pointer placement.
+    crate::input::ensure_dpi_awareness();
     let emulation_active = Arc::new(AtomicBool::new(false));
     let hook = HookThread::start(HookConfig {
         role: HookRole::Client,
@@ -2238,6 +2388,9 @@ fn run_client_session(
                                     let _ = SetCursorPos(point.0, point.1);
                                 }
                                 hook.resync(point);
+                                input.emulator.set_cursor(point);
+                            } else {
+                                input.emulator.set_cursor(cursor_position());
                             }
                             input.emulation_active.store(true, Ordering::Release);
                             emit(DeskEvent::ControlEntered);

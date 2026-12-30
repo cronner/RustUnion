@@ -64,20 +64,40 @@ frames (1920×1080 at 30 fps) from the 4K host, the status lines and footers abo
 reconnect after a host stop/start, and that stopping or closing one part (host remote desktop
 sharing, client Use input, host Share input, or the viewer) leaves the other part running.
 
-**Known status bug found:** when the host stops **Share input**, the client's **Use input**
-page keeps showing `Connected to "AI-PC".` and `Mouse & keyboard: In use` while the desk
-thread retries in the background (the client error path with `reconnect: true` does not emit
-`DeskEvent::Disconnected`). TCP 4260 is closed on both PCs and remote desktop is unaffected.
-Clicking **Stop** resets the page.
+**Status bug found (fixed after the test, not yet re-tested on two PCs):** when the host
+stops **Share input**, the client's **Use input** page kept showing `Connected to "AI-PC".`
+and `Mouse & keyboard: In use` while the desk thread retried in the background (the client
+error path with `reconnect: true` did not emit `DeskEvent::Disconnected`). TCP 4260 was
+closed on both PCs and remote desktop was unaffected. Clicking **Stop** reset the page. The
+error path now emits `DeskEvent::Disconnected`, so the page should show `Connection lost.
+Retrying...` on the next test.
 
-**Still not tested:** physical mouse/keyboard edge crossing, cursor parking/warp/relative
-motion/buttons/wheel/keys, `SendInput` injection, `Ctrl+Alt+Q`, and the barrier-edge return;
-window handoff; clipboard sync through the real Windows clipboard; keyboard/mouse input into
-the host through the viewer; closing the viewer with the title-bar X or `Ctrl+Alt+Q` (it was
-closed with `WM_CLOSE`); hardware H.264 decoding in the viewer; CLI `discover`, remote
-desktop **Find** and stepping through several found PCs on two PCs; the reverse sharing
-direction, other Windows builds/PCs, Wi-Fi/VLAN, Public firewall profile, multi-monitor,
-other DPI scaling, and real login/autostart.
+**User report after 2026.12.4 (not yet re-tested):** on the real two-PC setup (sharing PC
+at 150% scaling, other PC at 100%) edge crossing with the physical mouse worked, but the
+pointer was much too fast on the other PC. That report is the reason for the protocol-version
+3 pointer fix (logical pixels and absolute placement on the receiving PC).
+
+**Still not tested by the developer:** cursor parking/warp/pointer motion/buttons/wheel/keys
+and `SendInput` injection with the protocol-version-3 fix, `Ctrl+Alt+Q`, the barrier-edge
+return, and whether the pointer speed matches across different display scaling and mouse
+settings; window handoff; clipboard sync through the real Windows clipboard; keyboard/mouse
+input into the host through the viewer; closing the viewer with the title-bar X or
+`Ctrl+Alt+Q` (it was closed with `WM_CLOSE`); hardware H.264 decoding in the viewer; CLI
+`discover`, remote desktop **Find** and stepping through several found PCs on two PCs; the
+notification-area icon and menu, minimize to tray, the `--tray` start and **Start with
+Windows** at a real login; the reverse sharing direction, other Windows builds/PCs,
+Wi-Fi/VLAN, Public firewall profile, multi-monitor, other DPI scaling, and real
+login/autostart.
+
+**Changes in 2026.12.5, not yet tested on two PCs:** 16-character pairing
+codes and **New code** (including restart of a running host or Share input), the two
+**Settings** tabs, Danish keyboard layout input on the receiving PC, the lower-latency video
+settings (no periodic IDR, two-frame queue), the status line after the other PC stops **Share
+input**, dragging a real window across the edge with the fixed handoff tracking, the
+pointer-speed fix (desk protocol version 3: logical pixels and absolute pointer placement on
+the receiving PC), minimize to the notification area and **Start with Windows** in the
+notification area. The pointer-speed fix is a response to the 2026.12.4 test where the
+pointer was much too fast after crossing from the 150% sharing PC to the 100% PC.
 
 ## Before you start
 
@@ -92,8 +112,9 @@ other DPI scaling, and real login/autostart.
   viewer connects to, so allow the program rather than only port 4260.
 - On the sharing PC: **Share input → Allow another PC on the network** on (the default), and
   **Remote control** on (needed for a handed-off window to take input). Or start it from the
-  command line with `--bind 0.0.0.0`. **Allow other PCs** on **Settings** is the remote
-  desktop host's switch and does not change mouse & keyboard sharing.
+  command line with `--bind 0.0.0.0`. **Allow other PCs** on **Settings → Remote desktop**
+  is the remote desktop host's switch and does not change mouse & keyboard sharing;
+  **Allow another PC** is on the **Mouse & keyboard** tab and on **Share input**.
 - Use a normal desktop session on both PCs. UAC prompts, the lock screen and other secure
   desktops are outside desk mode.
 - Close full-screen exclusive games; some games and anti-cheat tools block synthetic input.
@@ -103,7 +124,8 @@ other DPI scaling, and real login/autostart.
 1. Sharing PC (the one with the physical mouse and keyboard): open **Share input**, choose
    the edge where the other PC sits (for example **Right** if the other PC is to the right),
    and click **Share**. The card shows `Listening on 0.0.0.0:4260; waiting for the other PC.`
-   and the pairing code. Note this PC's address, for example `192.168.1.20`.
+   and the 16-character pairing code (four groups, for example `ABCD-EFGH-IJKL-MNOP`).
+   Note this PC's address, for example `192.168.1.20`.
    Command line: `rustunion.exe desk share --edge right`.
 2. Other PC: open **Use input** and click **Find** next to the address: the sharing PC's
    address is filled in and the footer shows its name, address and edge (click **Find** again
@@ -122,10 +144,16 @@ On the sharing PC:
 
 - [ ] Move the pointer to the chosen edge and keep moving. It leaves the sharing PC and moves
       on the other PC.
+- [ ] Move the pointer on the other PC at a normal pace and across the screen: the speed
+      matches the sharing PC's pointer (also when the PCs have different display scaling, for
+      example 150% and 100%, or different Windows pointer-speed settings). Small slow moves
+      are smooth and do not jump. Both PCs must run the same build (desk protocol version 3).
 - [ ] Click, double-click, right-click and drag on the other PC.
 - [ ] Use the wheel (and a tilt wheel or horizontal wheel, if the mouse has one).
 - [ ] Type on the other PC: letters, capital letters, symbols, `Enter`, `Tab`, `Backspace`,
       arrow keys and a shortcut with `Ctrl` and `Alt`.
+- [ ] With the other PC on a Danish layout, type `æ`, `ø`, `å` and capital `Æ`, `Ø`, `Å`, plus
+      AltGr characters such as `@`: the characters follow the receiving PC's keyboard layout.
 - [ ] Hold `Shift` while moving to select text, then release it: selection works and the key
       is not stuck.
 - [ ] Move the pointer back to the other PC's edge on the side facing the sharing PC (the
@@ -135,6 +163,59 @@ On the sharing PC:
       Control returns at once.
 - [ ] Press `Caps Lock` once while the other PC has control: both PCs agree on its state after
       control returns, and no key stays held.
+
+## Check the pairing code and Settings
+
+- [ ] On the sharing PC, open **Share** (and **Share input**): the pairing code has 16
+      characters in four groups, such as `ABCD-EFGH-IJKL-MNOP`.
+- [ ] With **Share input** (and/or the remote desktop host) running, click **New code**. The
+      shown code changes to a different 16-character code and sharing restarts with it. A
+      viewer or **Use input** still using the old code is refused; entering the new code on
+      the other PC connects again.
+- [ ] The new code is the same on **Share** and **Share input**, and a restart of RustUnion
+      keeps it (it is saved in `host-code.txt`).
+- [ ] Open **Settings**: the tabs **Remote desktop** and **Mouse & keyboard** show separate
+      cards. The remote desktop, startup, video and viewer options are only on **Remote
+      desktop**; the **Mouse & keyboard** tab has only **Allow another PC** and the notes.
+- [ ] An older 24-character code in `host-code.txt` or typed on **Connect** / **Use input**
+      still connects (backward compatibility).
+
+## Check the notification area and Start with Windows
+
+- [ ] Minimize the app window with the minimize button: it disappears from the taskbar and
+      the amber "R" icon appears in the notification area by the clock. Sharing keeps
+      running.
+- [ ] Click the notification-area icon: the window returns and the icon disappears from the
+      notification area. Minimize again and try double-click too.
+- [ ] Minimize again, right-click the icon and choose **Open RustUnion**: the window returns.
+      Minimize, right-click and choose **Exit**: the app closes and sharing stops (the host
+      port is no longer listening).
+- [ ] On **Settings → Remote desktop**, the Startup card has **Start with Windows** and the
+      line `At sign-in: tray; same code ...` (or `When turned on: ...`) with the same
+      code as **Share**.
+- [ ] Turn on **Start with Windows** while using private test registry keys or a test PC:
+      `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `RustUnionHost` becomes
+      `"<path>\rustunion.exe" --tray`. Turn it off again: the value disappears.
+- [ ] Optional on a test PC: sign out and sign in again with **Start with Windows** on.
+      RustUnion starts hidden in the notification area, remote desktop sharing listens on
+      the saved port, and the other PC connects with the same pairing code. If a display or
+      capture service is not ready at login, sharing retries every 5 seconds until it
+      listens. Clicking the icon opens the window showing the same code; **Exit** stops
+      sharing. Mouse & keyboard sharing does not start by itself.
+
+## Check the installer
+
+- [ ] Run `rustunion-2026.12.5-windows-x64-setup.exe` as a normal user: no administrator
+      prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
+      Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
+      optional **Start with Windows** task separately.
+- [ ] With the **Start with Windows** task selected, `RustUnionHost` under
+      `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
+      `rustunion.exe --tray`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2026.12.5`.
+- [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
+      removed, `RustUnionHost` is removed when it pointed to the installed copy, and
+      `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
 
 ## Check copy and paste
 
@@ -178,12 +259,15 @@ While both PCs show connected (control can be on either PC):
 | **Find** finds no PC, or `desk connect` without an address reports none | UDP 4260 must be allowed on the sharing PC (Windows Firewall, Private network); the sharing PC must be sharing input (**Share input → Share**) with **Allow another PC on the network** on (or `--bind 0.0.0.0`); both PCs must be on the same network and not on guest Wi-Fi or VLAN isolation. Typing the address always works. |
 | Pairing or handshake errors | The pairing code must be identical on both PCs; copy it from the sharing PC. |
 | The pointer crosses the edge, but nothing happens | Some security tools block Windows hooks. Close games and overlays and start RustUnion normally. |
+| The pointer is much too fast on the other PC | Both PCs must run the same build with the protocol-version-3 pointer fix; older builds use physical pixels and relative injection. Also check Windows' pointer speed and acceleration settings on the PC with the physical mouse, since the other PC follows the sharing PC's pointer speed. |
 | The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. |
 | Paste gets nothing | Text only, at most 65 000 bytes (about 64 KiB). The link must be connected, and another app may be holding the clipboard briefly, so try again. |
 | A handed-off window does not open | Allow `rustunion.exe` on Private networks and make sure **Remote control** is on for the sharing PC; the viewer connects to the temporary stream there. |
 | A handed-off window looks frozen | Its program may be busy or showing a UAC prompt. The window still lives on the sharing PC; only its picture is streamed. |
 | Typing goes to the wrong place after a handoff | Click once inside the viewer window, then type. |
-| Use input still says `Connected to ...` after the other PC stopped **Share input** | Known status bug (2026-12-29). The desk link is closed and retries in the background. Click **Stop**, then **Connect** again, or wait for the other PC to share input again. Remote desktop keeps working. |
+| Use input still says `Connected to ...` after the other PC stopped **Share input** | On 2026.12.4 and older this was a known status bug. Newer builds show `Connection lost. Retrying...`; if not, click **Stop**, then **Connect** again, or wait for the other PC to share input again. Remote desktop keeps working. |
+| The other PC rejects the code after **New code** | Enter the new 16-character code on the other PC (or copy it again). **New code** replaces the saved host code, so the old code no longer works. |
+| Typing gives US symbols instead of Danish `æ ø å` | Check that the receiving PC has the Danish layout active for the foreground window and that both PCs run a build with the layout-aware input fix; click inside the target window and try again. |
 
 ## What to expect
 

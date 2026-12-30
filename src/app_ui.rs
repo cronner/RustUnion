@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,17 +48,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic, KillTimer,
-    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadIconW, LoadImageW, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON,
-    WNDCLASS_STYLES, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WNDCLASS_STYLES, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -91,16 +96,21 @@ const MIN_CLIENT_H: i32 = 640;
 
 // Messages not exposed by the windows crate modules imported above.
 const WM_DESTROY: u32 = 0x0002;
+const WM_NULL: u32 = 0x0000;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_CLOSE: u32 = 0x0010;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_COMMAND: u32 = 0x0111;
+const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_SIZE: u32 = 0x0005;
 const WM_CHAR: u32 = 0x0102;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_TRAY_RBUTTONUP: u32 = 0x0205;
+const WM_TRAY_CONTEXTMENU: u32 = 0x007B;
 const WM_MOUSELEAVE: u32 = 0x0675;
 const WM_CUT: u32 = 0x0300;
 const WM_COPY: u32 = 0x0301;
@@ -113,7 +123,22 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_APP: u32 = 0x8000;
 /// Posted to the app window to bring it up on a page (`wparam` = [`Page`] index).
 pub(crate) const WM_APP_NAVIGATE: u32 = WM_APP + 1;
+/// Tray icon callback message (mouse events arrive in the low word of `lparam`).
+const WM_APP_TRAY: u32 = WM_APP + 2;
+/// Posted to restore the window from the notification area without changing the page.
+const WM_APP_RESTORE: u32 = WM_APP + 3;
 const TIMER_POLL: usize = 1;
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_MENU_OPEN: usize = 1;
+const TRAY_MENU_EXIT: usize = 2;
+const SC_MINIMIZE: usize = 0xF020;
+const SIZE_MINIMIZED: usize = 1;
+
+/// Window message that Explorer broadcasts when the taskbar is created again; filled in before
+/// the window is created so a restarted Explorer gets the tray icon back.
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// Loaded notification-area icon, kept for the lifetime of the process.
+static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 const CS_DBLCLKS: u32 = 0x0008;
 const VK_KEY_A: u16 = 0x41;
 const VK_KEY_C: u16 = 0x43;
@@ -133,7 +158,7 @@ pub enum Page {
     ShareInput = 3,
     /// Mouse & keyboard: use another PC's mouse, keyboard and copied text.
     UseInput = 4,
-    /// Remote desktop, mouse & keyboard, viewer and startup options.
+    /// Remote desktop (its own tab) and mouse & keyboard options.
     Settings = 5,
 }
 
@@ -170,7 +195,7 @@ impl Page {
             Page::UseInput => {
                 "Use another PC's mouse, keyboard and copied text, and get windows sent over."
             }
-            Page::Settings => "Remote desktop, mouse & keyboard, viewer and startup options.",
+            Page::Settings => "Choose remote desktop or mouse & keyboard settings.",
         }
     }
 
@@ -201,6 +226,29 @@ pub(crate) enum ToggleId {
     Autostart,
 }
 
+/// Tabs on the Settings page: remote desktop options and mouse & keyboard options are kept
+/// apart instead of being mixed in one grid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsTab {
+    /// Remote desktop host, video, viewer and startup options.
+    RemoteDesktop = 0,
+    /// Mouse & keyboard (Share input / Use input) options.
+    MouseKeyboard = 1,
+}
+
+impl SettingsTab {
+    /// Both tabs in display order.
+    pub const ALL: [SettingsTab; 2] = [SettingsTab::RemoteDesktop, SettingsTab::MouseKeyboard];
+
+    /// Tab label.
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsTab::RemoteDesktop => "Remote desktop",
+            SettingsTab::MouseKeyboard => "Mouse & keyboard",
+        }
+    }
+}
+
 /// Every clickable element in the app window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Target {
@@ -210,6 +258,8 @@ pub(crate) enum Target {
     RefreshSources,
     CopyCode,
     CopyAddress,
+    RefreshCode,
+    SettingsTab(usize),
     Connect,
     Field(FieldId),
     Toggle(ToggleId),
@@ -348,6 +398,27 @@ impl HostLive {
             }
         }
     }
+}
+
+/// True when the remote desktop host got past startup (it is listening or serving a viewer).
+fn host_phase_active(phase: &HostPhase) -> bool {
+    matches!(
+        phase,
+        HostPhase::Listening { .. }
+            | HostPhase::ViewerConnected { .. }
+            | HostPhase::Streaming { .. }
+            | HostPhase::Waiting { .. }
+    )
+}
+
+/// True when a pending tray autostart should try `start_sharing` again.
+fn auto_start_due(
+    pending: bool,
+    host_running: bool,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    pending && !host_running && retry_at.is_some_and(|at| now >= at)
 }
 
 /// Background host thread and its shared status.
@@ -502,6 +573,9 @@ impl DeskUi {
 /// How long fresh discovery results are reused by Find before searching again.
 const SCAN_FRESH: Duration = Duration::from_secs(15);
 
+/// How long a tray start at login waits before trying to start sharing again.
+const AUTO_START_RETRY: Duration = Duration::from_secs(5);
+
 /// Background LAN search started by a Find button, and its latest results.
 #[derive(Default)]
 pub(crate) struct ScanUi {
@@ -542,6 +616,11 @@ pub(crate) struct AppState {
     pub caret_blink_on: bool,
     pub notice: Option<Notice>,
     pub code: String,
+    pub settings_tab: SettingsTab,
+    /// Restart the remote desktop host after its thread stops (new pairing code).
+    pub restart_host: bool,
+    /// Restart Share input after its thread stops (new pairing code).
+    pub restart_desk_host: bool,
     pub local_ip: Option<Ipv4Addr>,
     pub sources: Vec<SourceRow>,
     pub sources_error: Option<String>,
@@ -557,6 +636,14 @@ pub(crate) struct AppState {
     pub viewer_handle: Option<Child>,
     pub autostart_active: bool,
     pub autostart_error: Option<String>,
+    /// True while the window is hidden in the notification area instead of on the taskbar.
+    pub tray_hidden: bool,
+    /// True while our notification-area icon is registered with Explorer.
+    pub tray_visible: bool,
+    /// True after a tray start at login until sharing is listening (or the user stops it).
+    pub auto_start_pending: bool,
+    /// When the next automatic sharing retry is due while `auto_start_pending` is set.
+    pub auto_start_retry_at: Option<Instant>,
     pub port_invalid: bool,
     pub timer_ticks: u32,
 }
@@ -629,14 +716,9 @@ impl AppState {
         }
     }
 
-    /// The host command line the login entry uses or would use.
-    pub(crate) fn login_command_display(&self) -> String {
-        let args = autostart::prepare_host_args(
-            &self
-                .settings
-                .login_host_args(Some(&self.settings.last_source)),
-        );
-        format!("host {}", args.join(" "))
+    /// Short description of the login entry shown under the Start with Windows switch.
+    pub(crate) fn login_summary(&self) -> String {
+        format!("tray; same code {}", self.code)
     }
 }
 
@@ -646,16 +728,129 @@ fn invalidate(hwnd: HWND) {
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
+/// Small app icon for the notification area; loaded once and kept for the lifetime of the
+/// process.
+fn tray_icon() -> HICON {
+    let cached = TRAY_ICON_HANDLE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return HICON(cached as *mut c_void);
+    }
+    // SAFETY: a null module name asks for this executable's module handle.
+    let icon = match unsafe { GetModuleHandleW(None) } {
+        Ok(module) => load_app_icon(HINSTANCE(module.0), SM_CXSMICON),
+        // SAFETY: the generic application icon is a shared system resource.
+        Err(_) => unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+    };
+    if !icon.0.is_null() {
+        TRAY_ICON_HANDLE.store(icon.0 as isize, Ordering::Relaxed);
+    }
+    icon
+}
+
+/// Registers the notification-area icon so the hidden window stays reachable near the clock.
+fn add_tray_icon(hwnd: HWND, state: &mut AppState) {
+    if state.tray_visible {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: tray_icon(),
+        ..Default::default()
+    };
+    for (slot, unit) in data.szTip.iter_mut().zip(WINDOW_TITLE.encode_utf16()) {
+        *slot = unit;
+    }
+    // SAFETY: `data` is initialized for this window and the icon handle outlives the call.
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+        state.tray_visible = true;
+    }
+}
+
+/// Removes the notification-area icon if it is registered.
+fn remove_tray_icon(hwnd: HWND, state: &mut AppState) {
+    if !state.tray_visible {
+        return;
+    }
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    // SAFETY: `data` identifies the icon registered with this window and id.
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    state.tray_visible = false;
+}
+
+/// Hides the window in the notification area. Returns false when no tray icon is available, so
+/// the caller can fall back to a normal minimized window.
+fn minimize_to_tray(hwnd: HWND, state: &mut AppState) -> bool {
+    if state.tray_hidden {
+        return true;
+    }
+    add_tray_icon(hwnd, state);
+    if !state.tray_visible {
+        return false;
+    }
+    state.tray_hidden = true;
+    // SAFETY: `hwnd` is our window; hiding removes its taskbar button.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    true
+}
+
+/// Shows the window again and removes its notification-area icon.
+fn restore_from_tray(hwnd: HWND, state: &mut AppState) {
+    remove_tray_icon(hwnd, state);
+    state.tray_hidden = false;
+    // SAFETY: `hwnd` is our window; these calls only change its show state and z-order.
+    unsafe {
+        let show = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, show);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    invalidate(hwnd);
+}
+
+/// Right-click menu for the notification-area icon: open the window or exit RustUnion.
+fn show_tray_menu(hwnd: HWND) {
+    // SAFETY: `hwnd` is our window; the menu and point are local values and the menu is destroyed
+    // after the call. SetForegroundWindow lets the menu close when the user clicks elsewhere.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_OPEN, w!("Open RustUnion"));
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_EXIT, w!("Exit"));
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn save_settings(state: &mut AppState) {
     if let Err(error) = state.settings.save(&state.data_dir) {
         state.notice = Some(Notice::error(format!("Could not save settings: {error}")));
     }
-}
-
-fn login_args(state: &AppState) -> Vec<String> {
-    state
-        .settings
-        .login_host_args(Some(&state.settings.last_source))
 }
 
 /// Rewrites the Windows login entry after a settings change while autostart is on.
@@ -663,7 +858,7 @@ fn sync_login_entry(state: &mut AppState) {
     if !state.autostart_active {
         return;
     }
-    match autostart::enable(&login_args(state)) {
+    match autostart::enable_tray() {
         Ok(_) => state.autostart_error = None,
         Err(error) => {
             state.autostart_error = Some(error.clone());
@@ -686,19 +881,37 @@ fn refresh_autostart(state: &mut AppState) {
     }
 }
 
+/// Replaces an older hidden-host login entry with the tray entry when the app starts, so the
+/// Start with Windows switch always means "starts in the notification area with the same code".
+fn migrate_legacy_autostart(state: &mut AppState) {
+    if !state.autostart_active {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let legacy = autostart::status()
+        .ok()
+        .and_then(|status| status.command)
+        .is_some_and(|command| autostart::is_own_host_command(&command, &exe));
+    if legacy && let Err(error) = autostart::enable_tray() {
+        state.autostart_error = Some(error);
+    }
+}
+
 fn enable_autostart(state: &mut AppState) {
-    match autostart::enable(&login_args(state)) {
+    match autostart::enable_tray() {
         Ok(_) => {
             state.autostart_active = true;
             state.autostart_error = None;
             state.notice = Some(Notice::info(
-                "Host will start with Windows. It runs hidden in the background.",
+                "RustUnion will start with Windows in the notification area. Sharing uses the same pairing code.",
             ));
         }
         Err(error) => {
             state.autostart_error = Some(error.clone());
             state.notice = Some(Notice::error(format!(
-                "Could not turn on Start host with Windows: {error}"
+                "Could not turn on Start with Windows: {error}"
             )));
         }
     }
@@ -708,13 +921,15 @@ fn disable_autostart(state: &mut AppState) {
     match autostart::disable() {
         Ok(()) => {
             state.autostart_active = false;
+            state.auto_start_pending = false;
+            state.auto_start_retry_at = None;
             state.autostart_error = None;
-            state.notice = Some(Notice::info("Host will not start with Windows."));
+            state.notice = Some(Notice::info("RustUnion will not start with Windows."));
         }
         Err(error) => {
             state.autostart_error = Some(error.clone());
             state.notice = Some(Notice::error(format!(
-                "Could not turn off Start host with Windows: {error}"
+                "Could not turn off Start with Windows: {error}"
             )));
         }
     }
@@ -904,6 +1119,7 @@ fn start_sharing(state: &mut AppState) {
     if state.host.handle.is_some() {
         return;
     }
+    state.restart_host = false;
     if state.sources.is_empty() {
         load_sources(state);
     }
@@ -984,10 +1200,44 @@ fn start_sharing(state: &mut AppState) {
 }
 
 fn stop_sharing(state: &mut AppState) {
+    state.restart_host = false;
+    state.auto_start_pending = false;
+    state.auto_start_retry_at = None;
     if let Some(stop) = &state.host.stop {
         stop.store(true, Ordering::Release);
         state.notice = Some(Notice::info("Stopping sharing..."));
     }
+}
+
+/// Replaces the saved host pairing code and applies it to running sharing tasks. A running
+/// remote desktop host or Share input stops and starts again with the new code (done on the
+/// next UI poll, after the old thread has ended). Use input is not affected.
+fn refresh_pairing_code(state: &mut AppState) {
+    let code = match config::rotate_host_code(&state.data_dir) {
+        Ok(code) => code,
+        Err(error) => {
+            state.notice = Some(Notice::error(format!(
+                "Could not create a new pairing code: {error}"
+            )));
+            return;
+        }
+    };
+    state.code = code;
+    let host_running = state.host_running();
+    if host_running {
+        stop_sharing(state);
+        state.restart_host = true;
+    }
+    let desk_host_running = state.desk_running() && state.desk_snapshot().role == DeskRole::Host;
+    if desk_host_running {
+        stop_desk(state);
+        state.restart_desk_host = true;
+    }
+    state.notice = Some(Notice::info(if host_running || desk_host_running {
+        "New pairing code saved. Restarting sharing with the new code..."
+    } else {
+        "New pairing code saved. Enter it on the other PC."
+    }));
 }
 
 /// Bind address for a host: all interfaces when its LAN switch is on, loopback otherwise. The
@@ -1005,6 +1255,7 @@ fn start_desk_host(state: &mut AppState) {
     if state.desk.handle.is_some() {
         return;
     }
+    state.restart_desk_host = false;
     let edge = state.desk.edge;
     let options = DeskHostOptions {
         bind: bind_addr(state.settings.desk_allow_lan),
@@ -1145,6 +1396,7 @@ fn start_desk_client(state: &mut AppState) {
 }
 
 fn stop_desk(state: &mut AppState) {
+    state.restart_desk_host = false;
     if let Some(stop) = &state.desk.stop {
         stop.store(true, Ordering::Release);
         state.notice = Some(Notice::info("Stopping mouse & keyboard task..."));
@@ -1429,6 +1681,8 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
             if state.host_running() {
                 stop_sharing(state);
             } else {
+                state.auto_start_pending = false;
+                state.auto_start_retry_at = None;
                 start_sharing(state);
             }
         }
@@ -1444,6 +1698,16 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
         Target::CopyAddress => {
             let address = state.connect_address();
             copy_to_clipboard(hwnd, state, &address, "Address");
+        }
+        Target::RefreshCode => refresh_pairing_code(state),
+        Target::SettingsTab(index) => {
+            if let Some(&tab) = SettingsTab::ALL.get(index) {
+                state.settings_tab = tab;
+                state.notice = None;
+                if let Focus::Target(Target::SettingsTab(_)) = state.focus {
+                    state.focus = Focus::Target(Target::SettingsTab(index));
+                }
+            }
         }
         Target::Connect => connect_viewer(state),
         Target::DeskShareToggle => toggle_desk(state, DeskRole::Host),
@@ -1541,6 +1805,8 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
                         save_settings(state);
                         sync_login_entry(state);
                     }
+                    state.auto_start_pending = false;
+                    state.auto_start_retry_at = None;
                     start_sharing(state);
                 } else {
                     state.notice = Some(Notice::error("No display found to share."));
@@ -1562,6 +1828,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                 order.push(Focus::Target(Target::SourceRow(index)));
             }
             order.push(Focus::Target(Target::CopyCode));
+            order.push(Focus::Target(Target::RefreshCode));
             order.push(Focus::Target(Target::CopyAddress));
         }
         Page::Connect => {
@@ -1582,6 +1849,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                 order.push(Focus::Target(Target::SegmentDeskEdge(index)));
             }
             order.push(Focus::Target(Target::DeskShareToggle));
+            order.push(Focus::Target(Target::RefreshCode));
             order.push(Focus::Target(Target::Toggle(ToggleId::DeskAllowLan)));
         }
         Page::UseInput => {
@@ -1591,31 +1859,40 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             order.push(Focus::Target(Target::DeskConnectToggle));
         }
         Page::Settings => {
-            order.push(Focus::Field(FieldId::Port));
-            for toggle in [
-                ToggleId::AllowLan,
-                ToggleId::RemoteInput,
-                ToggleId::ShowCursor,
-                ToggleId::SoftwareEncoder,
-            ] {
-                order.push(Focus::Target(Target::Toggle(toggle)));
+            for index in 0..SettingsTab::ALL.len() {
+                order.push(Focus::Target(Target::SettingsTab(index)));
             }
-            for index in 0..FPS_CHOICES.len() {
-                order.push(Focus::Target(Target::SegmentFps(index)));
-            }
-            for index in 0..BITRATE_CHOICES.len() {
-                order.push(Focus::Target(Target::SegmentBitrate(index)));
-            }
-            for index in 0..MAX_SIZE_CHOICES.len() {
-                order.push(Focus::Target(Target::SegmentMaxSize(index)));
-            }
-            for toggle in [
-                ToggleId::ViewerFullscreen,
-                ToggleId::SoftwareDecoder,
-                ToggleId::DeskAllowLan,
-                ToggleId::Autostart,
-            ] {
-                order.push(Focus::Target(Target::Toggle(toggle)));
+            match state.settings_tab {
+                SettingsTab::RemoteDesktop => {
+                    order.push(Focus::Field(FieldId::Port));
+                    for toggle in [
+                        ToggleId::AllowLan,
+                        ToggleId::RemoteInput,
+                        ToggleId::ShowCursor,
+                        ToggleId::SoftwareEncoder,
+                    ] {
+                        order.push(Focus::Target(Target::Toggle(toggle)));
+                    }
+                    for index in 0..FPS_CHOICES.len() {
+                        order.push(Focus::Target(Target::SegmentFps(index)));
+                    }
+                    for index in 0..BITRATE_CHOICES.len() {
+                        order.push(Focus::Target(Target::SegmentBitrate(index)));
+                    }
+                    for index in 0..MAX_SIZE_CHOICES.len() {
+                        order.push(Focus::Target(Target::SegmentMaxSize(index)));
+                    }
+                    for toggle in [
+                        ToggleId::ViewerFullscreen,
+                        ToggleId::SoftwareDecoder,
+                        ToggleId::Autostart,
+                    ] {
+                        order.push(Focus::Target(Target::Toggle(toggle)));
+                    }
+                }
+                SettingsTab::MouseKeyboard => {
+                    order.push(Focus::Target(Target::Toggle(ToggleId::DeskAllowLan)));
+                }
             }
         }
     }
@@ -1916,6 +2193,32 @@ fn field_click(hwnd: HWND, state: &mut AppState, id: FieldId, x: i32, shift: boo
 
 fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
     let mut dirty = false;
+    // Explorer may start a little after the app at Windows login, or restart later; keep trying
+    // to register the tray icon while the window is hidden.
+    if state.tray_hidden && !state.tray_visible {
+        add_tray_icon(hwnd, state);
+    }
+    // A tray start at login retries sharing until the host is listening, for example when a
+    // display or the capture service is not ready yet.
+    if state.auto_start_pending {
+        let active = {
+            let live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
+            host_phase_active(&live.phase)
+        };
+        if active {
+            state.auto_start_pending = false;
+            state.auto_start_retry_at = None;
+        } else if auto_start_due(
+            state.auto_start_pending,
+            state.host_running(),
+            state.auto_start_retry_at,
+            Instant::now(),
+        ) {
+            state.auto_start_retry_at = Some(Instant::now() + AUTO_START_RETRY);
+            start_sharing(state);
+            dirty = true;
+        }
+    }
     if state
         .host
         .handle
@@ -1938,6 +2241,15 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
             }
             Err(_) => {
                 state.notice = Some(Notice::error("The sharing task stopped unexpectedly."));
+            }
+        }
+        if state.restart_host {
+            state.restart_host = false;
+            start_sharing(state);
+            if state.host_running() {
+                state.notice = Some(Notice::info(
+                    "New pairing code saved. Sharing restarted with the new code.",
+                ));
             }
         }
         dirty = true;
@@ -1972,6 +2284,15 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
             Err(_) => {
                 state.notice = Some(Notice::error(
                     "The mouse & keyboard task stopped unexpectedly.",
+                ));
+            }
+        }
+        if state.restart_desk_host {
+            state.restart_desk_host = false;
+            start_desk_host(state);
+            if state.desk.handle.is_some() {
+                state.notice = Some(Notice::info(
+                    "New pairing code saved. Share input restarted with the new code.",
                 ));
             }
         }
@@ -2118,6 +2439,17 @@ unsafe extern "system" fn app_wndproc(
     // so any non-null value points at the live AppState box.
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
     let has_state = !state_ptr.is_null();
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+    if has_state && taskbar_created != 0 && msg == taskbar_created {
+        // Explorer restarted: register the icon again if the window is hidden in the tray.
+        // SAFETY: the state pointer is live for this message.
+        let state = unsafe { &mut *state_ptr };
+        state.tray_visible = false;
+        if state.tray_hidden {
+            add_tray_icon(hwnd, state);
+        }
+        return LRESULT(0);
+    }
 
     match msg {
         WM_PAINT => {
@@ -2165,6 +2497,10 @@ unsafe extern "system" fn app_wndproc(
             if has_state {
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
+                if wparam.0 == SIZE_MINIMIZED && !state.tray_hidden && minimize_to_tray(hwnd, state)
+                {
+                    return LRESULT(0);
+                }
                 let mut client = RECT::default();
                 // SAFETY: `hwnd` is our window and `client` is a valid RECT output.
                 let _ = unsafe { GetClientRect(hwnd, &mut client) };
@@ -2173,6 +2509,15 @@ unsafe extern "system" fn app_wndproc(
                 invalidate(hwnd);
             }
             return LRESULT(0);
+        }
+        WM_SYSCOMMAND => {
+            if has_state && (wparam.0 & 0xFFF0) == SC_MINIMIZE {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                if minimize_to_tray(hwnd, state) {
+                    return LRESULT(0);
+                }
+            }
         }
         WM_GETMINMAXINFO => {
             if has_state {
@@ -2244,9 +2589,47 @@ unsafe extern "system" fn app_wndproc(
                     state.focus = Focus::None;
                     invalidate(hwnd);
                 }
+                // Restore only when minimized or hidden in the tray so a maximized window
+                // stays maximized.
+                restore_from_tray(hwnd, state);
             }
-            // Restore only when minimized so a maximized window stays maximized.
-            activate_window(hwnd);
+            return LRESULT(0);
+        }
+        WM_APP_RESTORE => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                restore_from_tray(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_TRAY => {
+            if has_state {
+                let event = (lparam.0 as u32) & 0xFFFF;
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(hwnd, state),
+                    WM_TRAY_RBUTTONUP | WM_TRAY_CONTEXTMENU => show_tray_menu(hwnd),
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                match wparam.0 & 0xFFFF {
+                    TRAY_MENU_OPEN => restore_from_tray(hwnd, state),
+                    TRAY_MENU_EXIT => {
+                        remove_tray_icon(hwnd, state);
+                        // SAFETY: `hwnd` is our window; closing follows the normal stop path.
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    }
+                    _ => {}
+                }
+            }
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -2509,6 +2892,7 @@ unsafe extern "system" fn app_wndproc(
             if has_state {
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
+                remove_tray_icon(hwnd, state);
                 if let Some(stop) = &state.host.stop {
                     stop.store(true, Ordering::Release);
                 }
@@ -2539,6 +2923,11 @@ unsafe extern "system" fn app_wndproc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            if has_state {
+                // SAFETY: the state pointer is live for this message.
+                let state = unsafe { &mut *state_ptr };
+                remove_tray_icon(hwnd, state);
+            }
             // SAFETY: `hwnd` is our app window and the timer id belongs to it.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_POLL) };
             // SAFETY: PostQuitMessage only posts WM_QUIT to this thread's message queue.
@@ -2578,17 +2967,10 @@ fn find_main_window() -> Option<HWND> {
     (!hwnd.0.is_null()).then_some(hwnd)
 }
 
-fn activate_window(hwnd: HWND) {
-    // SAFETY: `hwnd` is the app window; the calls only change its show state and z-order.
-    unsafe {
-        let show = if IsIconic(hwnd).as_bool() {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
-        let _ = ShowWindow(hwnd, show);
-        let _ = SetForegroundWindow(hwnd);
-    }
+/// Asks the app window to restore itself (also from the notification area).
+fn post_restore(hwnd: HWND) {
+    // SAFETY: `hwnd` is the app window and the message carries only plain integers.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_RESTORE, WPARAM(0), LPARAM(0)) };
 }
 
 fn post_navigate(hwnd: HWND, page: Page) {
@@ -2607,7 +2989,6 @@ fn post_navigate(hwnd: HWND, page: Page) {
 /// running. Called from the viewer on `Ctrl+Alt+S`.
 pub fn open_settings() {
     if let Some(hwnd) = find_main_window() {
-        activate_window(hwnd);
         post_navigate(hwnd, Page::Settings);
         return;
     }
@@ -2652,8 +3033,23 @@ fn load_app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
 
 /// Opens the app window on `start_page` and runs its message loop until the window closes.
 pub fn show_app(start_page: Page) -> Result<(), String> {
+    show_app_with(start_page, false)
+}
+
+/// Starts RustUnion hidden in the notification area and starts sharing the remote desktop host
+/// with the saved settings and pairing code (used by Start with Windows).
+pub fn show_app_in_tray(start_page: Page) -> Result<(), String> {
+    show_app_with(start_page, true)
+}
+
+fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
     // SAFETY: this only opts this process into per-monitor DPI awareness; failure is harmless.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Registered before the window is created so the first watcher gets the broadcast when
+    // Explorer or the taskbar starts again.
+    // SAFETY: the string is a static NUL-terminated literal.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::Relaxed);
 
     // Single instance: a second launch brings the open window forward instead of opening a
     // second one. The mutex handle is kept for the lifetime of the process.
@@ -2669,9 +3065,12 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         // The first instance may still be creating its window; wait briefly for it.
         for _ in 0..40 {
             if let Some(hwnd) = find_main_window() {
-                activate_window(hwnd);
-                if start_page == Page::Settings {
-                    post_navigate(hwnd, Page::Settings);
+                // A tray start at login must not pop up a window that is already running.
+                if !start_in_tray {
+                    post_restore(hwnd);
+                    if start_page == Page::Settings {
+                        post_navigate(hwnd, Page::Settings);
+                    }
                 }
                 return Ok(());
             }
@@ -2818,6 +3217,9 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         caret_blink_on: true,
         notice: None,
         code,
+        settings_tab: SettingsTab::RemoteDesktop,
+        restart_host: false,
+        restart_desk_host: false,
         local_ip: discovery::local_ipv4(),
         sources: Vec::new(),
         sources_error: None,
@@ -2836,6 +3238,10 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         viewer_handle: None,
         autostart_active: false,
         autostart_error: None,
+        tray_hidden: false,
+        tray_visible: false,
+        auto_start_pending: false,
+        auto_start_retry_at: None,
         port_invalid: false,
         timer_ticks: 0,
     };
@@ -2860,17 +3266,21 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         )));
     }
     refresh_autostart(&mut state);
+    migrate_legacy_autostart(&mut state);
+    if start_in_tray {
+        // Start sharing with the saved host-code.txt, so the other PC can reconnect with the
+        // same pairing code right after Windows logs in. The poll retries until the host
+        // listens so a display or capture service that is not ready at login does not leave
+        // sharing off.
+        state.auto_start_pending = true;
+        state.auto_start_retry_at = Some(Instant::now() + AUTO_START_RETRY);
+        start_sharing(&mut state);
+    }
 
     let state_ptr = Box::into_raw(Box::new(state));
     // SAFETY: `hwnd` is our app window; the box pointer stays owned by the window and is
     // reclaimed in WM_NCDESTROY.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
-    // SAFETY: `hwnd` is our live top-level window.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
-    // SAFETY: `hwnd` is our live top-level window.
-    let _ = unsafe { SetForegroundWindow(hwnd) };
-    // SAFETY: `hwnd` is our live window in this thread and receives keyboard input.
-    let _ = unsafe { SetFocus(Some(hwnd)) };
     // SAFETY: `hwnd` is our live window; the timer id is owned by it.
     let _ = unsafe { SetTimer(Some(hwnd), TIMER_POLL, 150, None) };
     // SAFETY: the state pointer is live until WM_NCDESTROY; read the DPI Windows assigned.
@@ -2905,6 +3315,21 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
     // SAFETY: the state pointer was created above and is owned by the window.
     unsafe {
         (*state_ptr).dpi = actual_dpi;
+    }
+    if start_in_tray {
+        // Stay hidden; the notification-area icon (retried by the timer if Explorer is not ready
+        // yet) is the window's entry point.
+        // SAFETY: the state pointer is live and owned by the window.
+        let state = unsafe { &mut *state_ptr };
+        add_tray_icon(hwnd, state);
+        state.tray_hidden = true;
+    } else {
+        // SAFETY: `hwnd` is our live top-level window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        // SAFETY: `hwnd` is our live top-level window.
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        // SAFETY: `hwnd` is our live window in this thread and receives keyboard input.
+        let _ = unsafe { SetFocus(Some(hwnd)) };
     }
 
     let mut message = MSG::default();
@@ -3026,15 +3451,131 @@ mod tests {
         assert!(list.iter().any(|(_, t)| *t == Target::FindDeskHost));
         assert!(!list.iter().any(|(_, t)| *t == Target::DeskShareToggle));
         state.page = Page::Settings;
+        state.settings_tab = SettingsTab::RemoteDesktop;
         let list = targets(&state);
         assert!(
             list.iter()
                 .any(|(_, t)| *t == Target::Toggle(ToggleId::AllowLan))
         );
         assert!(
+            !list
+                .iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAllowLan))
+        );
+        assert!(list.iter().any(|(_, t)| *t == Target::SettingsTab(0)));
+        state.settings_tab = SettingsTab::MouseKeyboard;
+        let list = targets(&state);
+        assert!(
             list.iter()
                 .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAllowLan))
         );
+        assert!(
+            !list
+                .iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::AllowLan))
+        );
+        assert!(!list.iter().any(|(_, t)| *t == Target::SegmentFps(0)));
+    }
+
+    #[test]
+    fn startup_summary_names_the_same_pairing_code() {
+        let state = test_state();
+        let summary = state.login_summary();
+        assert!(summary.contains("tray"), "{summary}");
+        assert!(summary.contains(&state.code), "{summary}");
+        // The summary and the toggle description must fit the Startup card at 96 and 150% DPI.
+        // SAFETY: GetDC(None) returns a screen DC that is released at the end of the test.
+        let hdc = unsafe { GetDC(None) };
+        assert!(!hdc.0.is_null());
+        for dpi in [96u32, 144] {
+            let l = Layout::new(dpi);
+            for label in ["At sign-in: ", "When turned on: "] {
+                let row = format!("{label}{summary}");
+                let width = crate::uikit::text_width(hdc, l, &row, 10, 400, w!("Consolas"));
+                assert!(
+                    width <= l.px(312),
+                    "{row:?} is {width} px but the line is {} px at {dpi} DPI",
+                    l.px(312)
+                );
+            }
+            let description = "Starts in tray with the same pairing code.";
+            let width = crate::uikit::text_width(hdc, l, description, 11, 400, w!("Segoe UI"));
+            assert!(
+                width <= l.px(268),
+                "{description:?} is {width} px but the row has {} px at {dpi} DPI",
+                l.px(268)
+            );
+        }
+        // SAFETY: `hdc` came from GetDC(None).
+        unsafe {
+            let _ = ReleaseDC(None, hdc);
+        }
+    }
+
+    #[test]
+    fn auto_start_retries_until_the_host_is_listening() {
+        assert!(!host_phase_active(&HostPhase::Stopped));
+        assert!(!host_phase_active(&HostPhase::Starting));
+        assert!(!host_phase_active(&HostPhase::Failed {
+            error: "port in use".into()
+        }));
+        assert!(host_phase_active(&HostPhase::Listening {
+            addr: "0.0.0.0:4252".into()
+        }));
+        assert!(host_phase_active(&HostPhase::ViewerConnected {
+            peer: "192.168.1.20".into()
+        }));
+        assert!(host_phase_active(&HostPhase::Streaming {
+            title: "Screen".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            encoder: "h264".into(),
+        }));
+        assert!(host_phase_active(&HostPhase::Waiting {
+            addr: "0.0.0.0:4252".into()
+        }));
+
+        let now = Instant::now();
+        let retry = Some(now + AUTO_START_RETRY);
+        // Only a pending tray start without a running host retries, and only when due.
+        assert!(!auto_start_due(false, false, retry, now + AUTO_START_RETRY));
+        assert!(!auto_start_due(true, false, None, now + AUTO_START_RETRY));
+        assert!(!auto_start_due(
+            true,
+            false,
+            retry,
+            now + Duration::from_secs(1)
+        ));
+        assert!(!auto_start_due(true, true, retry, now + AUTO_START_RETRY));
+        assert!(auto_start_due(true, false, retry, now + AUTO_START_RETRY));
+    }
+
+    #[test]
+    fn new_pairing_code_is_saved_and_shown() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join(format!(
+            "rustunion-refresh-code-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.data_dir = dir.clone();
+        state.code = "ABCD-EFGH-IJKL-MNOP".into();
+        refresh_pairing_code(&mut state);
+        assert_ne!(state.code, "ABCD-EFGH-IJKL-MNOP");
+        assert_eq!(state.code.len(), 19);
+        assert_eq!(normalize_code(&state.code).unwrap().len(), 16);
+        let saved = std::fs::read_to_string(dir.join(config::HOST_CODE_FILE)).unwrap();
+        assert_eq!(saved.trim(), state.code);
+        assert!(
+            state
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("New pairing code saved"))
+        );
+        assert!(!state.restart_host);
+        assert!(!state.restart_desk_host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3156,7 +3697,10 @@ mod tests {
             field_drag: None,
             caret_blink_on: true,
             notice: None,
-            code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
+            code: "ABCD-EFGH-IJKL-MNOP".into(),
+            settings_tab: SettingsTab::RemoteDesktop,
+            restart_host: false,
+            restart_desk_host: false,
             local_ip: None,
             scan: ScanUi::default(),
             sources: Vec::new(),
@@ -3175,6 +3719,10 @@ mod tests {
             viewer_handle: None,
             autostart_active: false,
             autostart_error: None,
+            tray_hidden: false,
+            tray_visible: false,
+            auto_start_pending: false,
+            auto_start_retry_at: None,
             port_invalid: false,
             timer_ticks: 0,
         }

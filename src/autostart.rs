@@ -1,5 +1,7 @@
-//! Start the host together with Windows, controlled from the app's Settings page (or the
-//! matching CLI subcommand for scripts).
+//! Start RustUnion together with Windows, controlled from the app's Settings page (or the
+//! matching CLI subcommand for scripts). By default the login entry starts the app in the
+//! notification area (`--tray`), where it starts sharing with the saved pairing code; legacy
+//! entries that run `host ...` directly are still recognized and refreshed.
 //!
 //! The entry lives in the per-user `Run` key
 //! (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), so no administrator rights are
@@ -7,7 +9,7 @@
 //! `Explorer\StartupApproved\Run` when the entry is turned off in Task Manager's Startup tab;
 //! [`status`] reads it and [`enable`] clears it so the in-app switch always wins.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Value name under the `Run` key. Only this value is ever touched.
 pub const RUN_VALUE_NAME: &str = "RustUnionHost";
@@ -104,15 +106,47 @@ pub fn build_command(exe: &Path, host_args: &[String]) -> String {
     line
 }
 
-/// Splits a stored command into the quoted executable path and the text after `host`.
-fn parse_host_command(command: &str) -> Option<(&str, &str)> {
+/// The command that opens RustUnion hidden in the notification area and starts sharing.
+pub fn tray_command(exe: &Path) -> String {
+    format!("\"{}\" --tray", exe.display())
+}
+
+/// Splits a stored command into the quoted executable path and the trimmed text after it.
+fn split_command(command: &str) -> Option<(&str, &str)> {
     let rest = command.strip_prefix('"')?;
     let close = rest.find('"')?;
     let exe = &rest[..close];
     if exe.is_empty() {
         return None;
     }
-    let after = rest[close + 1..].trim_start();
+    Some((exe, rest[close + 1..].trim_start()))
+}
+
+/// True when `command` is one of our legacy hidden-host login entries (`"<exe>" host ...`).
+pub fn is_host_command(command: &str) -> bool {
+    parse_host_command(command).is_some()
+}
+
+/// True when `command` is our legacy hidden-host entry for an executable with the same file
+/// name as `current_exe` (another `other.exe host ...` entry is not ours).
+pub fn is_own_host_command(command: &str, current_exe: &Path) -> bool {
+    let Some((exe, _)) = parse_host_command(command) else {
+        return false;
+    };
+    same_exe_name(exe, current_exe)
+}
+
+fn same_exe_name(old_exe: &str, current_exe: &Path) -> bool {
+    let old_name = Path::new(old_exe)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let new_name = current_exe.file_name().and_then(|name| name.to_str());
+    matches!((old_name, new_name), (Some(old), Some(new)) if old.eq_ignore_ascii_case(new))
+}
+
+/// Splits a stored legacy command into the quoted executable path and the text after `host`.
+fn parse_host_command(command: &str) -> Option<(&str, &str)> {
+    let (exe, after) = split_command(command)?;
     let after = after.strip_prefix("host")?;
     if !after.is_empty() && !after.starts_with(char::is_whitespace) {
         return None;
@@ -121,14 +155,20 @@ fn parse_host_command(command: &str) -> Option<(&str, &str)> {
 }
 
 /// Rewrites a stored command for a moved executable with the same file name, keeping its
-/// `host` options. Returns `None` for anything that is not an autostart host command of ours.
+/// `host` options or `--tray` mode. Returns `None` for anything that is not an entry of ours.
 fn refresh_command_for(existing: &str, current_exe: &Path) -> Option<String> {
-    let (old_exe, args) = parse_host_command(existing)?;
-    let old_name = Path::new(old_exe).file_name()?.to_str()?;
-    let new_name = current_exe.file_name()?.to_str()?;
-    if !old_name.eq_ignore_ascii_case(new_name) {
+    let (old_exe, after) = split_command(existing)?;
+    if !same_exe_name(old_exe, current_exe) {
         return None;
     }
+    if after == "--tray" {
+        return Some(tray_command(current_exe));
+    }
+    let after = after.strip_prefix("host")?;
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let args = after.trim_start();
     let mut command = format!("\"{}\" host", current_exe.display());
     if !args.is_empty() {
         command.push(' ');
@@ -156,8 +196,19 @@ pub fn status() -> Result<AutostartStatus, String> {
     status_at(&run_key_path(), &approved_key_path())
 }
 
-/// Registers the host for the current user's Windows login with `host_args` (plus a default
-/// `--bind 0.0.0.0` and `--hidden` when they are not given). Returns the stored command.
+/// Registers RustUnion itself for the current user's Windows login in the notification area
+/// (`"<exe>" --tray`). Returns the stored command. The saved pairing code is not changed.
+pub fn enable_tray() -> Result<String, String> {
+    let exe =
+        std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
+    let command = tray_command(&exe);
+    enable_at(&run_key_path(), &approved_key_path(), &command)?;
+    Ok(command)
+}
+
+/// Registers a legacy background host for the current user's Windows login with `host_args`
+/// (plus a default `--bind 0.0.0.0` and `--hidden` when they are not given). Returns the stored
+/// command.
 pub fn enable(host_args: &[String]) -> Result<String, String> {
     let exe =
         std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
@@ -194,103 +245,6 @@ fn reconcile_at(run_key: &str, current_exe: &Path) -> Result<bool, String> {
 /// Removes the autostart entry and Windows' saved on/off choice for it.
 pub fn disable() -> Result<(), String> {
     disable_at(&run_key_path(), &approved_key_path())
-}
-
-/// File in the data folder where the in-app switch remembers custom `host` options.
-fn stored_args_path() -> PathBuf {
-    crate::config::data_dir().join("autostart-args.txt")
-}
-
-/// Turns autostart on or off from the in-app switch. Turning it off remembers any custom
-/// `host` options stored in the login entry; turning it on brings them back (with the current
-/// executable path). Without stored options it writes the default command
-/// (`--bind 0.0.0.0 --hidden`). Returns the stored command when turned on.
-pub fn set_enabled(enabled: bool) -> Result<Option<String>, String> {
-    let exe =
-        std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
-    set_enabled_at(
-        &run_key_path(),
-        &approved_key_path(),
-        &exe,
-        &stored_args_path(),
-        enabled,
-    )
-}
-
-/// Host options that the login entry uses, or would use when switched on (including remembered
-/// custom options while the switch is off), for display in the app's Settings page.
-pub fn signin_args() -> String {
-    signin_args_at(&run_key_path(), &stored_args_path())
-}
-
-fn signin_args_at(run_key: &str, args_file: &Path) -> String {
-    if let Ok(Some(command)) = reg::read_string(run_key, RUN_VALUE_NAME)
-        && let Some((_, args)) = parse_host_command(&command)
-        && !args.is_empty()
-    {
-        return args.to_string();
-    }
-    read_stored_args(args_file).unwrap_or_else(|| prepare_host_args(&[]).join(" "))
-}
-
-fn read_stored_args(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let args = text.trim();
-    (!args.is_empty()).then(|| args.to_string())
-}
-
-fn write_stored_args(path: &Path, args: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!("could not save the host options for the autostart switch: {error}")
-        })?;
-    }
-    std::fs::write(path, args).map_err(|error| {
-        format!("could not save the host options for the autostart switch: {error}")
-    })
-}
-
-fn set_enabled_at(
-    run_key: &str,
-    approved_key: &str,
-    exe: &Path,
-    args_file: &Path,
-    enabled: bool,
-) -> Result<Option<String>, String> {
-    if !enabled {
-        let existing = reg::read_string(run_key, RUN_VALUE_NAME)?;
-        let custom = match existing.as_deref() {
-            Some(command) if refresh_command_for(command, exe).is_some() => {
-                parse_host_command(command)
-                    .map(|(_, args)| args)
-                    .filter(|args| !args.is_empty())
-            }
-            _ => None,
-        };
-        if let Some(args) = custom {
-            // Save the options before removing the entry: if saving fails the switch stays on
-            // and the user sees a real error instead of losing the options.
-            write_stored_args(args_file, args)?;
-        }
-        disable_at(run_key, approved_key)?;
-        if custom.is_none() {
-            let _ = std::fs::remove_file(args_file);
-        }
-        return Ok(None);
-    }
-    let default_args = prepare_host_args(&[]);
-    let command = match reg::read_string(run_key, RUN_VALUE_NAME)? {
-        Some(existing) => {
-            refresh_command_for(&existing, exe).unwrap_or_else(|| build_command(exe, &default_args))
-        }
-        None => match read_stored_args(args_file) {
-            Some(args) => format!("\"{}\" host {args}", exe.display()),
-            None => build_command(exe, &default_args),
-        },
-    };
-    enable_at(run_key, approved_key, &command)?;
-    let _ = std::fs::remove_file(args_file);
-    Ok(Some(command))
 }
 
 fn status_at(run_key: &str, approved_key: &str) -> Result<AutostartStatus, String> {
@@ -702,6 +656,16 @@ mod tests {
         );
         let same = r#""D:\Apps\rustunion.exe" host --bind 0.0.0.0"#;
         assert_eq!(refresh_command_for(same, exe).as_deref(), Some(same));
+        // The tray entry used by the app's Start with Windows switch is refreshed too.
+        let tray = r#""C:\Old\rustunion.exe" --tray"#;
+        assert_eq!(
+            refresh_command_for(tray, exe).as_deref(),
+            Some(r#""D:\Apps\rustunion.exe" --tray"#)
+        );
+        assert_eq!(
+            tray_command(Path::new(r"C:\Program Files\RustUnion\rustunion.exe")),
+            r#""C:\Program Files\RustUnion\rustunion.exe" --tray"#
+        );
         // Another executable name or another subcommand is left alone.
         assert_eq!(
             refresh_command_for(r#""C:\Old\other.exe" host --bind 0.0.0.0"#, exe),
@@ -712,74 +676,29 @@ mod tests {
             None
         );
         assert_eq!(refresh_command_for(r"C:\Old\rustunion.exe host", exe), None);
-    }
-
-    #[test]
-    fn in_app_switch_keeps_custom_host_options_across_off_and_on() {
-        let keys = test_keys("switch");
-        cleanup(&keys);
-        let file = std::env::temp_dir().join(format!(
-            "rustunion-autostart-switch-{}.txt",
-            std::process::id()
+        assert_eq!(
+            refresh_command_for(r#""C:\Old\rustunion.exe" --tray --extra"#, exe),
+            None
+        );
+        // Legacy host entries are recognized for the one-time switch to the tray entry, but
+        // only when the executable has the same file name as ours.
+        assert!(is_host_command(
+            r#""C:\Apps\rustunion.exe" host --bind 0.0.0.0 --hidden"#
         ));
-        let _ = std::fs::remove_file(&file);
-        let exe = Path::new(r"C:\Apps\rustunion.exe");
-        let default_cmd = r#""C:\Apps\rustunion.exe" host --bind 0.0.0.0 --hidden"#;
-
-        // No entry and no remembered options: the switch writes the defaults.
-        assert_eq!(signin_args_at(&keys.0, &file), "--bind 0.0.0.0 --hidden");
-        assert_eq!(
-            set_enabled_at(&keys.0, &keys.1, exe, &file, true)
-                .expect("on")
-                .as_deref(),
-            Some(default_cmd)
-        );
-
-        // Custom options stored by the CLI survive an off/on cycle through the switch, and
-        // the app's Settings page shows these options while the switch is on or off.
-        let custom = r#""C:\Apps\rustunion.exe" host --bind 0.0.0.0 --port 4300 --fps 60 --no-input --hidden"#;
-        let custom_args = "--bind 0.0.0.0 --port 4300 --fps 60 --no-input --hidden";
-        reg::write_string(&keys.0, RUN_VALUE_NAME, custom).expect("write custom command");
-        assert_eq!(signin_args_at(&keys.0, &file), custom_args);
-        assert_eq!(
-            set_enabled_at(&keys.0, &keys.1, exe, &file, false).expect("off"),
-            None
-        );
-        assert_eq!(
-            reg::read_string(&keys.0, RUN_VALUE_NAME).expect("read"),
-            None
-        );
-        assert_eq!(signin_args_at(&keys.0, &file), custom_args);
-        assert_eq!(
-            set_enabled_at(&keys.0, &keys.1, exe, &file, true)
-                .expect("on again")
-                .as_deref(),
-            Some(custom)
-        );
-        assert_eq!(
-            reg::read_string(&keys.0, RUN_VALUE_NAME).expect("read"),
-            Some(custom.to_string())
-        );
-        assert_eq!(signin_args_at(&keys.0, &file), custom_args);
-
-        // A foreign entry is replaced by our default entry, not copied.
-        reg::write_string(
-            &keys.0,
-            RUN_VALUE_NAME,
-            r#""C:\Tools\other.exe" host --bind 0.0.0.0"#,
-        )
-        .expect("write foreign command");
-        assert_eq!(
-            set_enabled_at(&keys.0, &keys.1, exe, &file, true)
-                .expect("replace foreign")
-                .as_deref(),
-            Some(default_cmd)
-        );
-        assert_eq!(signin_args_at(&keys.0, &file), "--bind 0.0.0.0 --hidden");
-
-        let _ = set_enabled_at(&keys.0, &keys.1, exe, &file, false);
-        cleanup(&keys);
-        let _ = std::fs::remove_file(&file);
+        assert!(is_own_host_command(
+            r#""C:\Old\rustunion.exe" host --bind 0.0.0.0 --hidden"#,
+            exe
+        ));
+        assert!(!is_own_host_command(
+            r#""C:\Tools\other.exe" host --bind 0.0.0.0 --hidden"#,
+            exe
+        ));
+        assert!(!is_own_host_command(
+            r#""C:\Apps\rustunion.exe" --tray"#,
+            exe
+        ));
+        assert!(!is_host_command(r#""C:\Apps\rustunion.exe" --tray"#));
+        assert!(!is_host_command(r#""C:\Apps\rustunion.exe" hostname"#));
     }
 
     #[test]

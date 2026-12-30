@@ -37,10 +37,10 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.4`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2026.12.5`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
-| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
+| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
 | Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
 | App window | Class `RustUnionMain`, title `RustUnion`, logical client 960×640, single instance mutex `Local\RustUnion.MainWindow` |
@@ -68,18 +68,21 @@ cargo build --release
   embed the icon resource. Regenerate the icon files with
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File assets/make_icon.ps1` after
   editing the drawing code there.
+- The installer is built from the repository root after `cargo build --release` with Inno
+  Setup 6.3 or newer: `ISCC.exe installer\rustunion.iss`. It needs
+  `target\release\rustunion.exe` and writes to `dist/` (ignored by git).
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
 | `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, window placement, `DeskEvent`, tests |
 | `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
 | `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
-| `src/pairing.rs` | 120-bit pairing code generate/normalize/display and key derivation |
+| `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display and key derivation; older 24-character codes are still accepted |
 | `src/protocol.rs` | Wire messages, chunking, reassembly, frame gate, keepalive timing |
 | `src/secure.rs` | Noise handshake and encrypted transport over TCP |
 | `src/snapshot.rs` | PNG snapshot writer |
@@ -87,15 +90,16 @@ cargo build --release
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, `--record-input` |
 | `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, optional initial `--position`/`--size`, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
-| `src/settings.rs` | `Settings` struct (`allow_lan` for the remote desktop host, `desk_allow_lan` for the mouse & keyboard host), defaults, `settings.txt` load/save, choice tables, login host args |
+| `src/settings.rs` | `Settings` struct (`allow_lan` for the remote desktop host, `desk_allow_lan` for the mouse & keyboard host), defaults, `settings.txt` load/save, choice tables |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
-| `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping |
+| `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping for 16- and 24-character codes |
 | `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
-| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), wndproc, DWM style, single instance, tests |
+| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), wndproc, notification-area icon/menu, DWM style, single instance, tests |
 | `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the six pages, icons, text fields |
-| `src/autostart.rs` | `Run` entry, `StartupApproved` low bit, `autostart-args.txt`, moved-path reconcile, registry helpers |
+| `src/autostart.rs` | `Run` entry (`--tray` app start and legacy `host ...` form), `StartupApproved` low bit, moved-path reconcile, registry helpers |
 | `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers, `app_window_icon()` for winit windows |
 | `build.rs` | Embeds the icon (`assets/rustunion.ico`, resource id 1) and version strings into `rustunion.exe` via `winresource` |
+| `installer/rustunion.iss` | Inno Setup 6.3+ script for the per-user Windows installer (`dist/rustunion-<version>-windows-x64-setup.exe`), optional desktop shortcut and Start with Windows task, uninstall cleanup |
 | `assets/rustunion.ico` | Multi-size app icon (16, 20, 24, 32, 40, 48, 64, 128 as 32-bit DIB, 256 as PNG) |
 | `assets/icon-64.png` | 64 px PNG of the icon, embedded for the viewer and demo windows |
 | `assets/make_icon.ps1` | Redraws the icon and writes both icon files (System.Drawing) |
@@ -114,9 +118,11 @@ cargo build --release
   `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` with a 32-byte key derived from the pairing code.
   H.264 access units are chunked at 60,000 bytes. Bump the protocol version when wire
   messages or serialization change.
-- **Backpressure:** the host has a bounded four-frame queue; when full, whole frames drop and
-  a fresh IDR is requested (`FrameGate`). The viewer can request a keyframe when decoding
-  fails. Never deliver a frame whose reference chain was dropped.
+- **Backpressure:** the host has a bounded two-frame queue; when full, whole frames drop and
+  a fresh IDR is requested (`FrameGate`). The encoder has no periodic keyframe interval:
+  keyframes are sent at the start, after drops and when the viewer requests one. The viewer
+  can request a keyframe when decoding fails. Never deliver a frame whose reference chain was
+  dropped.
 - **Keepalive:** both sides send `KeepAlive` every 2 seconds and time out after 8 seconds of
   silence. The windowed viewer retries forever with 0.25, 0.5, 1, 2, 4, then 5 second delays;
   headless mode is one-shot unless `--reconnect` is given.
@@ -139,7 +145,12 @@ cargo build --release
   do not regress keyboard control.
 - **App controllers:** the host runs in a thread (`run_host_controlled`) with an `Arc<AtomicBool>`
   stop flag and a shared `HostLive` snapshot updated by `HostEvent`s; the UI polls every 150 ms
-  with a timer. Starting sharing validates settings, picks the selected `SourceChoice` and
+  with a timer. **New code** calls `config::rotate_host_code` and sets `restart_host` /
+  `restart_desk_host`; when a running host or Share input thread has ended, the poll starts it
+  again with the new code (a user stop clears the flags first). The **Settings** page has
+  two tabs, **Remote desktop** and **Mouse & keyboard** (`SettingsTab`): the remote controls,
+  startup, video and viewer cards are on the first; only `desk_allow_lan` is on the second.
+  Starting sharing validates settings, picks the selected `SourceChoice` and
   binds `0.0.0.0` when Allow other PCs (`allow_lan`) is on, otherwise `127.0.0.1`. Stopping
   asks the host to stop between sessions and frames. Accepted sockets must be switched back
   to blocking mode on Windows (non-blocking is inherited from the listener). The remote
@@ -150,20 +161,52 @@ cargo build --release
   first.` or `Stop Use input first.`). The desk host binds `bind_addr(settings.desk_allow_lan)`
   (`0.0.0.0` or `127.0.0.1`); `allow_lan` only controls the remote desktop host. Existing
   settings files without `desk_allow_lan` parse it from `allow_lan` so LAN-off installs stay
-  on loopback. Autostart starts only the remote desktop host.
+  on loopback. Autostart starts only the remote desktop host, inside the app's `--tray`
+  start. **Notification area:** the minimize button hides the window to the tray instead of
+  the taskbar (`WM_SYSCOMMAND` `SC_MINIMIZE` and `WM_SIZE` `SIZE_MINIMIZED` call
+  `minimize_to_tray`); `Shell_NotifyIconW` registers `WM_APP_TRAY`/`WM_APP_RESTORE` with the
+  small app icon (`tray_icon()` caches the HICON in `TRAY_ICON_HANDLE`). Left click restores,
+  right click shows a popup menu (**Open RustUnion** = `WM_COMMAND` id 1, **Exit** = id 2,
+  which posts `WM_CLOSE`). The icon is removed on restore/close and re-added on the registered
+  `TaskbarCreated` message and by the 150 ms poll while hidden and not yet registered.
+  `show_app_in_tray` (from `--tray`) starts hidden, calls `start_sharing` with the saved
+  settings and pairing code, and adds the icon; a normal second launch posts
+  `WM_APP_RESTORE` so a hidden window comes back. A tray start sets `auto_start_pending`;
+  the 150 ms poll retries `start_sharing` every 5 s (`AUTO_START_RETRY`) while no host runs
+  until `host_phase_active` sees the host listening, and a manual start, Stop or turning
+  Start with Windows off clears the pending retry.
 - **Desk mode:** `desk::DeskMessage` on the existing Noise `SecureConnection` with the saved
-  pairing code (`host-code.txt`; the client falls back to `viewer.txt`). The sharing side
-  (`desk_win` server) runs `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks on a dedicated message-loop
+  pairing code   (`host-code.txt`; the client falls back to `viewer.txt`). Key injection on
+  both the remote desktop host (`input.rs::inject_key`) and the desk host
+  (`desk_win.rs::key_input`) uses the shared `input::key_data`/`keyboard_input` builder: it
+  sends the virtual key for the keyboard layout of the foreground window's thread
+  (`input::foreground_keyboard_layout`) without `KEYEVENTF_SCANCODE` (Windows ignores `wVk`
+  when that flag is set), keeps the scan code in `wScan`, and falls back to scan-code
+  injection only when the layout has no virtual key. That makes Danish and other layouts on
+  the receiving PC apply to the remote key.
+  The sharing side (`desk_win` server) runs `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks on a dedicated message-loop
   thread. Crossing the configured edge parks the cursor at the display center, sends
-  relative motion (`Move`), buttons, wheel and scan-code keys, and ignores injected events.
-  The client injects with `SendInput` and its mouse hook watches injected moves for the
-  barrier edge to send `Leave`; `Ctrl+Alt+Q` on the sharing PC does the same. `Enter` warps
-  the cursor `WARP_INSET` px inside the client's entry edge; `Leave` and disconnects release
-  all held keys/buttons. Keep all geometry in `desk.rs` and unit-tested; keep hooks and
-  `SendInput` in `desk_win.rs` with `// SAFETY:` comments. While active, physical deltas are
-  measured against `GetCursorPos()` (injected input for a handed-off window can move the
-  cursor) and the cursor is put back on the parking point; injected events always pass
-  through the hooks untouched.
+  pointer-motion deltas (`Move`, logical pixels), buttons, wheel and scan-code keys, and
+  ignores injected events.
+  While active, physical deltas are measured against `GetCursorPos()` (injected input for a
+  handed-off window can move the cursor) and the cursor is put back on the parking point.
+  `Move` carries logical (96-DPI) pixels: the server converts physical pixels with
+  `desk::scale_to_logical` using the DPI of the parked display (`GetDpiForMonitor`, stored in
+  `ACTIVE_DPI`) and carries fractional remainders in `MOTION_REMAINDER`. The client injects
+  with `SendInput`; `Emulator::move_pointer` applies the delta at the client's DPI with
+  `desk::logical_motion_step` and places the pointer absolutely
+  (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` via
+  `input::normalized_to_desktop`), so client pointer speed/acceleration and DPI scaling do
+  not multiply the motion. `run_client_session` calls `input::ensure_dpi_awareness()` so the
+  virtual-desktop bounds and cursor positions are physical pixels. The client's mouse hook
+  watches injected moves for the barrier edge (`crossed_edge` or `at_barrier_edge`, because
+  absolute placement keeps the cursor inside the desktop) to send `Leave`; `Ctrl+Alt+Q` on
+  the sharing PC does the same. `Enter` warps the cursor `WARP_INSET` px inside the client's
+  entry edge and resets the emulator's tracked cursor; `Leave` and disconnects release all
+  held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
+  keep hooks and `SendInput` in `desk_win.rs` with `// SAFETY:` comments. Injected events
+  always pass through the hooks untouched. Desk protocol version 3 is required (logical
+  `Move` units).
 - **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
   `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
   `DESK_DISCOVERY_PORT` (4260); a service whose TCP listener is not loopback-only answers
@@ -194,9 +237,13 @@ cargo build --release
   it through `run_desk_host_with`), never the real clipboard. A busy clipboard is retried
   (reads at the next poll, writes up to three times) and logs show only character counts,
   never the text. Images, files and text over 65 000 bytes are not synced.
-  Bump `DESK_PROTOCOL_VERSION` when the message format changes.
-- **Window handoff (desk mode):** when the physical drag that crosses the edge started in a
-  title bar (tracked `WM_LBUTTONDOWN` + `WM_NCHITTEST` `HTCAPTION`), the sharing side injects
+  Bump `DESK_PROTOCOL_VERSION` when the message format or meaning changes (version 3 changed
+  `Move` to logical pixels and absolute client placement).
+- **Window handoff (desk mode):** at a physical `WM_LBUTTONDOWN` on a title bar
+  (`WM_NCHITTEST` `HTCAPTION` or `HTSYSMENU`), `LEFT_DOWN_WINDOW` stores that window handle.
+  At the edge crossing `dragged_window()` accepts it only if the same window is still the
+  foreground window, visible, titled and not the shell or our own process; never re-test the
+  old press point, since the window has moved with the pointer. The sharing side injects
   a left-button release to end the local move loop, hides the window (`WS_EX_LAYERED` alpha
   0, topmost, removed from `WS_EX_TRANSPARENT` while remote), starts
   `host::run_host_controlled` on `window:<hwnd>` with `once: true` on a free port (loopback
@@ -207,38 +254,52 @@ cargo build --release
   is the foreground window during a drag across the barrier; the sharing side stops the
   host and restores style, position and foreground; the client then sends `Leave` and closes
   its viewer. Closing the viewer, a session end, **Stop**, or closing the app window (it
-  waits up to 3 s for the desk task) restores the window too (`HandoffGuard`). Windows
-  Graphics Capture was checked to capture alpha-0 layered windows; only one handoff at a
-  time.
+  waits up to 3 s for the desk task) restores the window too (`HandoffGuard`). A failed
+  handoff emits `DeskEvent::Error` so the app shows it instead of only logging it. The
+  client reconnect error path emits `DeskEvent::Disconnected` so **Use input** leaves the
+  connected phase while it retries. Windows Graphics Capture was checked to capture alpha-0
+  layered windows; only one handoff at a time.
 - **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
   `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
   release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
-- **Settings:** `settings.txt` is `key=value` lines in the data folder. Defaults: port 4252,
+- **Settings:** the app Settings page shows two tabs (`SettingsTab`): Remote desktop with
+  the remote desktop, startup, video and viewer cards, and Mouse & keyboard with only
+  `Allow another PC`. `settings.txt` is `key=value` lines in the data folder. Defaults: port 4252,
   fps 30, bitrate 8 Mbit/s, 1920×1080, allow LAN, desk LAN (`desk_allow_lan`), remote input
   and cursor on, software encoder/decoder and viewer full screen off,
   `last_source=monitor:0`. Port input is validated
   1024–65535; an invalid value is restored on blur with an error notice. Every change saves
   at once and rewrites the autostart command when autostart is on (`sync_login_entry`).
-- **Autostart:** `autostart::prepare_host_args` adds `--bind 0.0.0.0` and `--hidden` unless
-  present. The app passes explicit `--port`, `--fps`, `--bitrate-mbps`, `--max-size`, optional
-  `--no-cursor`/`--no-input`/`--software` and `--id <source>` so the login host follows the
-  current settings. Turning the switch off remembers custom CLI `host` options in
-  `autostart-args.txt`; the app's own entry is cleared. `enable` clears `StartupApproved` so
-  the in-app switch wins over Task Manager's Startup tab. `reconcile` rewrites a moved
-  executable path only for our own entry and never creates an entry or touches foreign values.
+- **Autostart:** the app's **Start with Windows** switch calls `autostart::enable_tray()`,
+  which writes the quoted executable plus `--tray` (no host args). At login the tray start
+  loads `settings.txt` and `host-code.txt` in `show_app_with` and starts the remote desktop
+  host, so the same pairing code and saved settings apply. `enable_tray` clears
+  `StartupApproved` so the in-app switch wins over Task Manager's Startup tab. When the app
+  starts, `migrate_legacy_autostart` replaces an older hidden-host entry of ours
+  (`is_own_host_command`: the `host` form and the same executable file name) with the tray
+  entry; an entry for another executable name is left alone. The CLI's legacy custom host
+  path still uses `autostart::prepare_host_args` (`--bind 0.0.0.0`, `--hidden` unless present)
+  and `autostart::enable(host_args)`; a legacy hidden host has no window or tray icon and is
+  not shown in the app. Custom options after `--` are one-shot: `autostart off` removes the
+  entry without saving them. `reconcile` rewrites a moved executable path for both the
+  `--tray` entry and legacy `host` entries, only for our own value, and never creates an
+  entry or touches foreign values.
 - **Icon:** `build.rs` sets `assets/rustunion.ico` as resource id 1 (`APP_ICON_RESOURCE`
   in `app_ui.rs` must match). The app window loads it at `SM_CXICON`/`SM_CXSMICON` with
   `LoadImageW`, sets the window class `hIcon`/`hIconSm` and sends `WM_SETICON`, falling back to
-  `IDI_APPLICATION` only if the resource is missing. Winit windows (viewer, demo) use
+  `IDI_APPLICATION` only if the resource is missing. The notification-area icon loads the
+  same embedded icon at `SM_CXSMICON` once and caches it. Winit windows (viewer, demo) use
   `window_attributes.with_window_icon(winutil::app_window_icon())`, which decodes
   `assets/icon-64.png`; winit sets only the small icon, and Windows falls back to the exe's
   icon resource for the big icon. Keep the sidebar "R" tile and the icon drawing alike.
 - **Single instance:** a named mutex plus `FindWindowW("RustUnionMain", "RustUnion")`; a
-  second launch activates the window and posts `WM_APP_NAVIGATE` (wparam = `Page` index) when
-  started with `settings`. `viewer` calls `app_ui::open_settings()` on `Ctrl+Alt+S`.
-- **Data files:** `host-code.txt`, `viewer.txt`, `settings.txt` and `autostart-args.txt` are
-  plain text under the data folder; keep the env overrides working for tests and portable use.
+  second normal launch posts `WM_APP_RESTORE` (and `WM_APP_NAVIGATE`, wparam = `Page` index,
+  when started with `settings`), which also removes the tray icon when the window was hidden;
+  `--tray` does not bring an existing window forward. `viewer` calls
+  `app_ui::open_settings()` on `Ctrl+Alt+S`.
+- **Data files:** `host-code.txt`, `viewer.txt` and `settings.txt` are plain text under the
+  data folder; keep the env overrides working for tests and portable use.
 
 ## Testing rules
 
@@ -279,10 +340,12 @@ cargo build --release
 1. Pick the date version `YYYY.M.P` like Home Assistant: year, month without a leading zero,
    patch starting at `0` for the first release in a month and going up by one for each later
    release in the same month (for example `2026.12.0`, then `2026.12.1`). Update
-   `Cargo.toml` to it and move `CHANGELOG.md` entries under the new version heading (Keep a
-   Changelog format, `## [YYYY.M.P] - YYYY-MM-DD`). Releases up to 0.2.1 keep their old
-   `0.x.y` headings and `v` tags. Cargo reads the year as the SemVer major, so each new
-   year is a major step for Cargo; that is expected and harmless for this app.
+   `Cargo.toml`, `installer/rustunion.iss` (`AppVersion`) and `README.md`/`docs/guide.md`
+   asset names to it, and move `CHANGELOG.md` entries under
+   the new version heading (Keep a Changelog format, `## [YYYY.M.P] - YYYY-MM-DD`). Releases
+   up to 0.2.1 keep their old `0.x.y` headings and `v` tags. Cargo reads the year as the
+   SemVer major, so each new year is a major step for Cargo; that is expected and harmless
+   for this app.
 2. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
    `cargo build --release`.
 3. Commit, tag `YYYY.M.P` (no `v` prefix), and push `main` and the tag.
@@ -298,19 +361,24 @@ cargo build --release
    mkdir -p pack/docs && cp docs/guide.md docs/desk-two-pc-test.md pack/docs/
    powershell.exe -NoProfile -Command "Compress-Archive -Path 'pack/*' -DestinationPath 'dist/rustunion-YYYY.M.P-windows-x64.zip' -Force"
    rm -rf pack
+   ISCC.exe installer\rustunion.iss
    awk '/^## \[YYYY.M.P\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md > /tmp/rustunion-release-notes.md
    gh release create YYYY.M.P dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip \
+     dist/rustunion-YYYY.M.P-windows-x64-setup.exe \
      --title "RustUnion YYYY.M.P" --notes-file /tmp/rustunion-release-notes.md
    ```
 
    Replace `YYYY.M.P` with the version (for example `2026.12.0`). The zip contains
    `rustunion.exe`, `README.md`, `LICENSE`, `CHANGELOG.md`, `docs/guide.md` and
-   `docs/desk-two-pc-test.md`. `dist/` is
-   ignored by git; if a release already exists, replace its assets with `gh release upload
-   YYYY.M.P dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip --clobber`.
-5. Check the release page: the tag matches `Cargo.toml`, the notes match the CHANGELOG
-   section, the zip contains the guide, and both assets download. Do not claim a CI or
-   release workflow exists; the repository currently has none.
+   `docs/desk-two-pc-test.md`. `ISCC.exe` is the Inno Setup compiler (6.3 or newer, for
+   example `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`). `dist/` is ignored by git; if a
+   release already exists, replace its assets with `gh release upload YYYY.M.P
+   dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip
+   dist/rustunion-YYYY.M.P-windows-x64-setup.exe --clobber`.
+5. Check the release page: the tag matches `Cargo.toml` and `installer/rustunion.iss`, the
+   notes match the CHANGELOG section, the zip contains the guide, and all three assets
+   download. Do not claim a CI or release workflow exists; the repository currently has
+   none.
 
 ## Known limits
 
@@ -335,6 +403,17 @@ cargo build --release
 - No code was taken from RustDesk (AGPL-3.0) because combining it with GPL-3.0-or-later would
   put the app under AGPL-3.0's network source offer; RustDesk also has no edge KVM or window
   handoff. Desk mode follows the GPL-compatible DeskUnion hook flow with attribution.
+- Changes in 2026.12.5 (16-character pairing codes and **New code**, Settings
+  tabs, layout-aware key input, no periodic IDR with a two-frame queue, handoff window
+  tracking, logical-pixel/absolute pointer movement, minimize to the notification area,
+  **Start with Windows** in the notification area, the reconnect `Disconnected` event and the
+  Windows installer) are unit-tested on one PC; the installer was built and silently
+  installed and uninstalled on one PC. They have not yet been verified on two real PCs. Real latency,
+  Danish input through the viewer or desk link, **New code** restarting running sharing,
+  pointer speed across different display scalings/mouse settings, and a physical window
+  drag across the edge still need the two-PC checklist. The notification-area icon/menu,
+  minimizing/restoring, the `--tray` start and a real Windows login with the tray entry were
+  not exercised on the desktop.
 - Two real PCs over a real LAN were verified on 2026-12-29 (release 2026.12.4): `AI-PC`
   (Windows 11 IoT Enterprise LTSC 26100, 150% DPI) hosting and `cronner-pc` (Windows 11 Pro
   10.0.26300, 100% DPI) viewing, remote desktop and desk link at the same time, app **Find**
@@ -344,14 +423,17 @@ cargo build --release
 - Not verified: physical desk-mode edge crossing/injection/`Ctrl+Alt+Q`, window handoff,
   clipboard transfer through the real Windows clipboard, hardware H.264 decoding in the
   viewer, real physical input injection (remote desktop or desk), real Windows login with
-  autostart, the `Ctrl+Alt+S` chord from physical keys, multi-monitor layouts, DPI scaling
+  autostart, the notification-area icon/menu and Start with Windows tray start on a physical
+  desktop, the installer's interactive wizard, optional desktop shortcut and Start with
+  Windows task, installer updates and uninstall of an autostart entry, the `Ctrl+Alt+S` chord
+  from physical keys, multi-monitor layouts, DPI scaling
   other than 100% and 150%, older Windows builds, CLI `discover`/remote desktop **Find**
   on two PCs, and two-PC runs other than the 2026-12-29 `AI-PC` host → `cronner-pc` client
   LAN run (reverse direction, Wi-Fi/VLAN, Public firewall profile). Keep this list honest.
   `docs/desk-two-pc-test.md` has the step list and the remaining physical checklist.
-- Known issue (2026-12-29 two-PC run, not fixed): when the sharing PC stops **Share input**,
-  the client's **Use input** page keeps showing `Connected to ...` and `Mouse & keyboard: In
-  use` while the desk thread retries (TCP 4260 is closed on both PCs), instead of
-  `Connection lost. Retrying...`; clicking **Stop** clears it. Remote desktop is not
-  affected. Cause: the client reconnect error path in `desk_win.rs` does not emit
-  `DeskEvent::Disconnected` when `reconnect` is true.
+- Fixed after the 2026-12-29 two-PC run (not yet re-tested on two PCs): when the sharing PC
+  stops **Share input**, the client's **Use input** page used to keep showing `Connected to
+  ...` and `Mouse & keyboard: In use` while the desk thread retried, instead of `Connection
+  lost. Retrying...`. Cause: the client reconnect error path in `desk_win.rs` did not emit
+  `DeskEvent::Disconnected` when `reconnect` is true; it now emits it. Remote desktop was not
+  affected.
