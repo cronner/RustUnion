@@ -189,9 +189,41 @@ pub fn frame_to_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), String> 
     Ok((width, height, out))
 }
 
+/// PNG bytes of the 64 x 64 app icon, embedded in the executable so the winit windows (viewer
+/// and demo) show the same icon as the main window and the `.exe` file.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
+
+/// Decodes the embedded icon PNG into tightly packed 8-bit RGBA pixels and its dimensions.
+fn decode_app_icon_png() -> Option<(Vec<u8>, u32, u32)> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buffer.truncate(info.buffer_size());
+    Some((buffer, info.width, info.height))
+}
+
+/// Builds the icon for a winit window from the embedded PNG. Returns `None` if the image
+/// cannot be decoded; the window then keeps the executable's icon resource.
+pub fn app_window_icon() -> Option<winit::window::Icon> {
+    let (rgba, width, height) = decode_app_icon_png()?;
+    winit::window::Icon::from_rgba(rgba, width, height).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_as_rgba() {
+        let (rgba, width, height) = decode_app_icon_png().expect("embedded icon decodes");
+        assert_eq!((width, height), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert!(app_window_icon().is_some());
+    }
 
     #[test]
     fn coded_size_is_even_and_clamped() {

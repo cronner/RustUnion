@@ -46,12 +46,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsIconic, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic, KillTimer,
+    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON,
     WNDCLASS_STYLES, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
@@ -1977,6 +1979,35 @@ pub fn open_settings() {
     }
 }
 
+/// Resource id of the icon group that `build.rs` embeds from `assets/rustunion.ico` with
+/// `winresource::WindowsResource::set_icon` (resource id 1).
+const APP_ICON_RESOURCE: usize = 1;
+
+/// Loads the embedded app icon at the system size for `metric` (`SM_CXICON` or
+/// `SM_CXSMICON`, which Windows scales per monitor for the title bar). Falls back to the
+/// generic application icon if the resource is missing. The returned handle is owned by the
+/// window class and stays valid for the lifetime of the process, so it is not destroyed here.
+fn load_app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: `instance` is this module, the resource id is an integer atom (MAKEINTRESOURCE,
+    // not a pointer), and LoadImageW only reads the module's resource table.
+    let loaded = unsafe {
+        let edge = GetSystemMetrics(metric).max(16);
+        LoadImageW(
+            Some(instance),
+            PCWSTR(APP_ICON_RESOURCE as *const u16),
+            IMAGE_ICON,
+            edge,
+            edge,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    match loaded {
+        Ok(handle) => HICON(handle.0),
+        // SAFETY: the generic application icon is a shared system resource.
+        Err(_) => unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+    }
+}
+
 /// Opens the app window on `start_page` and runs its message loop until the window closes.
 pub fn show_app(start_page: Page) -> Result<(), String> {
     // SAFETY: this only opts this process into per-monitor DPI awareness; failure is harmless.
@@ -2015,10 +2046,10 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
     let class = wide(WINDOW_CLASS);
     let title = wide(WINDOW_TITLE);
     let class_ptr = PCWSTR(class.as_ptr());
-    // SAFETY: the arrow cursor and application icon are shared system resources.
+    // SAFETY: the arrow cursor is a shared system resource.
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    // SAFETY: the application icon is a shared system resource.
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    let icon = load_app_icon(instance, SM_CXICON);
+    let icon_small = load_app_icon(instance, SM_CXSMICON);
     let class_info = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: WNDCLASS_STYLES(
@@ -2036,7 +2067,7 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH::default(),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: class_ptr,
-        hIconSm: icon,
+        hIconSm: icon_small,
     };
     // A second window in the same process would find the class already registered; that is fine.
     // SAFETY: `class_info` is fully initialized and its string pointers live through the call.
@@ -2095,6 +2126,22 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
     }
     .map_err(|error| format!("could not open the app window: {error}"))?;
     apply_dwm_style(hwnd);
+    // SAFETY: `hwnd` is our window and both icons come from the embedded resource, which stays
+    // loaded for the lifetime of the process. WM_SETICON only stores the handles on the window.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon_small.0 as isize)),
+        );
+    }
 
     let data_dir = config::data_dir();
     let settings = Settings::load(&data_dir);

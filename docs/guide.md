@@ -169,8 +169,10 @@ The host keeps listening for the next viewer after a session ends unless it was 
 ## The RustUnion app window
 
 Run `rustunion.exe` with no arguments (or double-click it) to open the app window. It uses
-the dark palette and amber accent of the viewer, opens without a console window, and has four
-pages in the left sidebar:
+the dark palette and amber accent of the viewer, opens without a console window, shows the
+amber "R" app icon in its title bar, and has four pages in the left sidebar. The icon is
+also embedded in the exe, where Windows uses it for the Explorer file icon and the taskbar
+button; the viewer and demo windows carry the same icon:
 
 - **Share** — the host status card (off, starting, waiting for a viewer, viewer connected,
   stopped with an error), **Start sharing** / **Stop sharing**, and the list of capture
@@ -412,14 +414,15 @@ RustUnion is licensed under GPL-3.0-or-later. All dependencies are compatible wi
 `kessel-video` (MIT OR Apache-2.0), `snow` (Apache-2.0 OR MIT), `winit` (Apache-2.0),
 `softbuffer` (MIT OR Apache-2.0), `windows` (MIT OR Apache-2.0), `png` (MIT OR Apache-2.0),
 `sha2` (MIT OR Apache-2.0), `getrandom` (MIT OR Apache-2.0), `clap` (MIT OR Apache-2.0),
-`thiserror` (MIT OR Apache-2.0), `log`/`env_logger` (MIT OR Apache-2.0).
+`thiserror` (MIT OR Apache-2.0), `log`/`env_logger` (MIT OR Apache-2.0), and the build
+dependency `winresource` (MIT), which embeds the app icon and version strings into the exe.
 
 ## Verification status
 
 Verified on the development PC (Windows 11, one 3840×2160 display, 150% scaling, one machine,
-loopback, release build 0.2.0):
+loopback, release build 0.2.1):
 
-- `cargo test` — 79 unit tests: pairing code parsing and keys, protocol encode/decode, input
+- `cargo test` — 80 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
   handshake/roundtrip/wrong-code rejection over real loopback TCP sockets, PNG snapshot
   writing, demo pattern, blit scaling/letterboxing/dimming, retry backoff and total
@@ -429,12 +432,23 @@ loopback, release build 0.2.0):
   autostart command quoting/default args and registry round-trip with the StartupApproved
   on/off value, moved-path reconcile, in-app switch keeping custom host options across off/on,
   settings file defaults/parsing/saving and login arguments, display layout fitting, text
-  field editing/selection/filters/code grouping, layout scaling, and the keyframe/backpressure
-  gate state machine.
+  field editing/selection/filters/code grouping, layout scaling, the embedded app icon PNG,
+  and the keyframe/backpressure gate state machine.
 - `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass. The
   executable's PE subsystem is Windows GUI (2); `rustunion.exe --version` prints
-  `rustunion 0.2.0` and `--help` lists the subcommands from Git Bash, and
+  `rustunion 0.2.1` and `--help` lists the subcommands from Git Bash, and
   `cmd /c "rustunion.exe --version"` also prints output.
+- **App icon**: `ExtractIconEx` returned a 48×48 large icon and a 24×24 small icon from
+  `rustunion.exe` (system icon sizes at 150% scaling), and `LoadImageW` loaded icon resource
+  1 at 16, 32, 48 and 256 (PNG) pixels. The version resource reported `ProductName`
+  `RustUnion`, `FileDescription` `RustUnion remote desktop`, `FileVersion` `0.2.1`,
+  `OriginalFilename` `rustunion.exe` and `LegalCopyright` `GPL-3.0-or-later`. A launched app
+  window returned icon handles for `WM_GETICON` big, small and small-2 and had class `hIcon`
+  and `hIconSm` (48×48 and 24×24). A viewer window and a demo window returned the embedded
+  64×64 icon for small icons; their big icon is left to the exe icon resource. The shell's
+  file icon for the exe (`SHGetFileInfo`, 32×32 large and 16×16 small) was the same amber
+  "R". Screenshots of the app, viewer and demo windows showed the amber "R" icon in the
+  title bar, and the 256 px icon loaded from the exe resource was saved and inspected.
 - **App window pages**: launched with a private `RUSTUNION_DATA_DIR` and private registry
   test keys (`RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`), driven by
   synthetic window messages at 150% scaling, and checked with client-area screenshots:
@@ -479,8 +493,10 @@ loopback, release build 0.2.0):
   fps` and the footer `Sharing · Viewer open`. The viewer window content itself was not
   inspected or saved. A second run repeated the flow and closed the app with `WM_CLOSE`: the
   viewer child process ended with the app, the host stopped and port 4252 was no longer
-  listening. Closing the viewer itself from its window or with `Ctrl+Alt+Q` was not
-exercised.
+  listening. A viewer started on its own with `view 127.0.0.1:<closed port> --code ...`
+  showed the connecting banner and its title-bar icon, and exited with code 0 after a posted
+  `WM_CLOSE` (within 8 seconds). Closing the viewer from the app flow and the `Ctrl+Alt+Q`
+  shortcut were not exercised.
 - **Navigation and window state**: a maximized window stayed maximized when the Settings
 navigation was posted to it (the window is restored only when minimized).
 
@@ -508,3 +524,6 @@ Not verified:
   display tiles), Windows high-contrast themes and the Windows text-size setting.
 - Rendered performance on other GPUs, 4K sources or 60 fps targets.
 - Capture of elevated (UAC) or DRM-protected windows.
+- The icon as actually drawn on the Windows taskbar itself (the Explorer file icon was
+  extracted through the shell's `SHGetFileInfo` and matched), and icon rendering at other
+  DPI scalings or in high-contrast themes.

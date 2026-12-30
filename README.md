@@ -6,7 +6,7 @@ own mouse and keyboard, and reconnects by itself when the host restarts or the n
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
 pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 0.2.0, tested on one Windows 11 PC over loopback. A session between two separate
+> **Status:** 0.2.1, tested on one Windows 11 PC over loopback. A session between two separate
 > PCs, real physical input injection and a real Windows login with autostart have not been
 > verified yet. See [Verification](#verification).
 
@@ -23,6 +23,9 @@ pairing, the viewer window, input injection, the app window and Windows autostar
   - **Settings** — port, Allow other PCs, Remote control, Show cursor, Software encoder,
     **Start host with Windows**, frame rate (15/24/30/60), bitrate (2–32 Mbit/s), maximum size
     (720p to 4K) and viewer options.
+- **App icon:** an amber rounded tile with a dark bold "R", the same mark as the sidebar
+  logo. It is embedded in `rustunion.exe` for the Explorer file icon and the taskbar button,
+  and set as the window icon on the app window, the viewer and the demo window.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -170,16 +173,16 @@ pixel conversion path.
 ## Verification
 
 Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
-release build 0.2.0):
+release build 0.2.1):
 
-- `cargo test` — 79 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 80 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
   mapping, pointer clamping, record mode, autostart quoting and private-key registry round
   trips, settings file parsing and login arguments, display layout fitting, text-field
-  editing and filters, and the frame gate.
+  editing and filters, the embedded app icon PNG, and the frame gate.
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
-  print output, and `rustunion 0.2.0` is printed.
+  print output, and `rustunion 0.2.1` is printed.
 - **App window** at 150% scaling with private registry test keys and a private data folder,
   driven by synthetic window messages and checked with screenshots of every page: Share
   (source list, Start sharing → listening on 192.168.1.141:5055, Stop sharing), Connect
@@ -195,6 +198,12 @@ release build 0.2.0):
   **Viewer connected**. Closing the app also ended the viewer process and stopped the host.
 - **Navigation while maximized**: posting the Settings navigation to a maximized window kept
   it maximized (it is only restored when minimized).
+- **App icon**: `ExtractIconEx` returned a 48×48 and a 24×24 icon from the exe, and
+  `LoadImageW` loaded resource 1 at 16, 32, 48 and 256 (PNG) pixels. The shell's file icon
+  for the exe (`SHGetFileInfo`, 32×32 and 16×16) was the same amber "R". Version info showed
+  `RustUnion`, `RustUnion remote desktop`, `0.2.1` and `rustunion.exe`. The app window
+  reported big, small and class icons (48×48 and 24×24); the viewer and demo windows had the
+  64×64 icon as their small icon; title-bar screenshots showed the amber "R" icon.
 - **Single instance**: a second `rustunion.exe settings` exited at once and brought the open
   window to the Settings page; closing the app exited with code 0.
 
@@ -205,7 +214,10 @@ Not verified:
 - A session between two physically separate Windows PCs over a real LAN and firewall.
 - Hardware H.264 decoding in the viewer (the development PC used software decoding).
 - Real physical mouse and keyboard injection into the host desktop, and closing the viewer
-  with the title-bar X or `Ctrl+Alt+Q` (the app's viewer was closed by ending the test).
+  from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone viewer closed cleanly
+  on `WM_CLOSE`).
+- The icon as actually drawn on the taskbar itself (the Explorer file icon was extracted
+  through the shell and matched), and icon rendering at other DPI scalings.
 - A real Windows login/logout with autostart on, and the `Ctrl+Alt+S` chord from a physical
   keyboard.
 - Multi-monitor arrangements (the development PC has one display), DPI scaling other than
@@ -236,5 +248,6 @@ RustUnion began as the standalone `deskunion-window` crate in
 [`kessel-video`](https://crates.io/crates/kessel-video) (Windows Graphics Capture and Media
 Foundation H.264), [`snow`](https://crates.io/crates/snow) (Noise), [`winit`](https://crates.io/crates/winit)
 and [`softbuffer`](https://crates.io/crates/softbuffer) (viewer window), and the
-[`windows`](https://crates.io/crates/windows) crate for Win32 APIs. All dependencies are
-compatible with GPL-3.0-or-later.
+[`windows`](https://crates.io/crates/windows) crate for Win32 APIs. The build script uses
+[`winresource`](https://crates.io/crates/winresource) (MIT) to embed the app icon and version
+strings into the exe. All dependencies are compatible with GPL-3.0-or-later.

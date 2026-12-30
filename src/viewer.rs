@@ -1295,6 +1295,7 @@ impl ApplicationHandler<()> for ViewerApp {
         }
         let attributes = Window::default_attributes()
             .with_title(&self.title)
+            .with_window_icon(crate::winutil::app_window_icon())
             .with_inner_size(PhysicalSize::new(1280u32, 720u32))
             .with_min_inner_size(PhysicalSize::new(320u32, 180u32))
             .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));

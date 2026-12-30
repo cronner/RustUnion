@@ -285,6 +285,7 @@ impl ApplicationHandler for DemoApp {
         }
         let attributes = Window::default_attributes()
             .with_title(DEMO_TITLE)
+            .with_window_icon(crate::winutil::app_window_icon())
             .with_inner_size(PhysicalSize::new(self.requested.0, self.requested.1))
             .with_min_inner_size(PhysicalSize::new(160, 90));
         let window = match event_loop.create_window(attributes) {

@@ -14,7 +14,8 @@ arguments opens a full custom-drawn dark app window with four pages — **Share*
 **Displays** and **Settings** — that starts and stops the host in a thread, picks the capture
 source, saves settings in `settings.txt` and manages the login entry. The viewer opened from
 Connect runs as a child `rustunion.exe view ...` process because winit needs a process main
-thread. There are no other crates or services.
+thread. The icon and version strings are embedded into the exe by `build.rs` with the
+`winresource` build dependency. There are no other crates or services.
 
 RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalone
 `deskunion-window` crate in [DeskUnion](https://github.com/luminusOS/deskunion).
@@ -26,7 +27,8 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`0.2.0`); tags are `vX.Y.Z` |
+| Version | `Cargo.toml` (`0.2.1`); tags are `vX.Y.Z` |
+| App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
@@ -52,6 +54,10 @@ cargo build --release
   targeted `// SAFETY:` comment; never add a module-wide `undocumented_unsafe_blocks` allow.
 - Do not add dependencies unless they are needed; update the dependency list in
   `docs/guide.md` and `CHANGELOG.md` when you do.
+- The build script needs the Windows SDK `rc.exe` (installed with the MSVC build tools) to
+  embed the icon resource. Regenerate the icon files with
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File assets/make_icon.ps1` after
+  editing the drawing code there.
 
 ## Repository layout
 
@@ -75,7 +81,11 @@ cargo build --release
 | `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/settings/autostart), wndproc, DWM style, single instance, tests |
 | `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the four pages, icons, text fields |
 | `src/autostart.rs` | `Run` entry, `StartupApproved` low bit, `autostart-args.txt`, moved-path reconcile, registry helpers |
-| `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers |
+| `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers, `app_window_icon()` for winit windows |
+| `build.rs` | Embeds the icon (`assets/rustunion.ico`, resource id 1) and version strings into `rustunion.exe` via `winresource` |
+| `assets/rustunion.ico` | Multi-size app icon (16, 20, 24, 32, 40, 48, 64, 128 as 32-bit DIB, 256 as PNG) |
+| `assets/icon-64.png` | 64 px PNG of the icon, embedded for the viewer and demo windows |
+| `assets/make_icon.ps1` | Redraws the icon and writes both icon files (System.Drawing) |
 | `docs/guide.md` | Full user guide, protocol details, options, security and verification status |
 
 ## Architecture and invariants
@@ -133,6 +143,13 @@ cargo build --release
   `autostart-args.txt`; the app's own entry is cleared. `enable` clears `StartupApproved` so
   the in-app switch wins over Task Manager's Startup tab. `reconcile` rewrites a moved
   executable path only for our own entry and never creates an entry or touches foreign values.
+- **Icon:** `build.rs` sets `assets/rustunion.ico` as resource id 1 (`APP_ICON_RESOURCE`
+  in `app_ui.rs` must match). The app window loads it at `SM_CXICON`/`SM_CXSMICON` with
+  `LoadImageW`, sets the window class `hIcon`/`hIconSm` and sends `WM_SETICON`, falling back to
+  `IDI_APPLICATION` only if the resource is missing. Winit windows (viewer, demo) use
+  `window_attributes.with_window_icon(winutil::app_window_icon())`, which decodes
+  `assets/icon-64.png`; winit sets only the small icon, and Windows falls back to the exe's
+  icon resource for the big icon. Keep the sidebar "R" tile and the icon drawing alike.
 - **Single instance:** a named mutex plus `FindWindowW("RustUnionMain", "RustUnion")`; a
   second launch activates the window and posts `WM_APP_NAVIGATE` (wparam = `Page` index) when
   started with `settings`. `viewer` calls `app_ui::open_settings()` on `Ctrl+Alt+S`.

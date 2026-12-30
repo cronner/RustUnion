@@ -7,6 +7,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
+### Added
+
+- **App icon**: an amber rounded tile with a dark bold "R", the same mark as the sidebar
+  logo. `assets/make_icon.ps1` draws it into `assets/rustunion.ico` (16, 20, 24, 32, 40,
+  48, 64 and 128 px as 32-bit DIB entries, 256 px as PNG) and `assets/icon-64.png`.
+- **Windows resources**: `build.rs` embeds the icon (resource id 1) and version strings
+  (`ProductName`, `FileDescription`, `OriginalFilename`, `LegalCopyright`) into
+  `rustunion.exe` with the `winresource` build dependency, so Windows uses it for the
+  Explorer file icon, the taskbar button and the default window icon. Building now needs the
+  Windows SDK `rc.exe`.
+- **Window icons**: the app window loads the embedded icon at the system large and small
+  sizes (`LoadImageW`, class `hIcon`/`hIconSm`, `WM_SETICON`, with the generic application
+  icon as fallback). The viewer and demo windows set the same icon from the embedded 64 px
+  PNG (`with_window_icon`).
+
+### Notes
+
+- Verified on one Windows 11 PC (150% scaling): 80 unit tests, clippy with `-D warnings` and
+  the release build; `ExtractIconEx` returned 48×48 and 24×24 icons from the exe and
+  `LoadImageW` loaded resource 1 at 16, 32, 48 and 256 px; the shell's file icon for the exe
+  (`SHGetFileInfo`, 32×32 and 16×16) was the same amber "R"; version info showed 0.2.1; the
+  app window had `WM_GETICON` and class icons (48×48 and 24×24), the viewer and demo windows
+  had the 64×64 icon as small icon, and title-bar screenshots showed the icon.
+- Not verified: the icon as drawn on the taskbar itself (the Explorer file icon was checked
+  through the shell), other DPI scalings, and high-contrast themes.
+
 ## [0.2.0] - 2026-12-29
 
 RustUnion is now a full desktop app instead of a command-line engine with a small autostart
