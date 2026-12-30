@@ -1,0 +1,1198 @@
+//! Desk mode: share one mouse and keyboard between two PCs (software KVM) and hand windows
+//! from one PC to the other over the LAN.
+//!
+//! This module holds the platform-independent parts:
+//!
+//! - the small message format sent over the encrypted desk link (TCP with the existing pairing
+//!   code and Noise handshake from [`crate::secure`]);
+//! - the screen-edge geometry used to decide when the pointer crosses from one PC to the other,
+//!   where to park it on the PC that owns the mouse, where it re-enters on the other PC and where
+//!   a window is placed when it is handed over.
+//!
+//! The Windows low-level hooks, `SendInput` emulation and the session loops live in `desk_win`.
+//!
+//! The edge-crossing geometry and the hook flow follow DeskUnion (GPL-3.0-or-later), which is a
+//! hard fork of lan-mouse: the pointer is parked in the middle of a display while the other PC
+//! receives relative motion, and the cursor is warped slightly inside the entry edge.
+
+use thiserror::Error;
+
+/// Default TCP port for desk mode. The streaming host uses 4252, so both can run side by side.
+pub const DESK_DEFAULT_PORT: u16 = 4260;
+
+/// Version of the desk message format.
+pub const DESK_PROTOCOL_VERSION: u16 = 1;
+
+/// Maximum computer name length in bytes.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// Maximum window title length in bytes.
+pub const MAX_TITLE_LEN: usize = 256;
+
+/// Maximum size of one encoded desk message in bytes.
+pub const MAX_DESK_MESSAGE: usize = 1024;
+
+/// How far inside the entry edge the cursor is warped on the PC that receives control.
+pub const WARP_INSET: i32 = 8;
+
+/// How far inside the edge the cursor is placed when control returns to the PC with the mouse.
+pub const RETURN_INSET: i32 = 2;
+
+/// Margin in pixels between a handed-off window and the screen edge.
+pub const WINDOW_MARGIN: i32 = 16;
+
+/// Errors from decoding or validating desk messages and geometry input.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DeskError {
+    /// The message bytes are not a valid desk message.
+    #[error("malformed desk message: {0}")]
+    Format(String),
+    /// The peer speaks a different desk protocol version.
+    #[error("unsupported desk protocol version {0}")]
+    Version(u16),
+}
+
+impl DeskError {
+    fn format(message: impl Into<String>) -> Self {
+        DeskError::Format(message.into())
+    }
+}
+
+/// Progress events reported by desk mode sessions (used by the CLI messages and the app UI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeskEvent {
+    /// The sharing PC is listening with this edge, address and pairing code.
+    Listening {
+        /// Local listen address as `ADDR:PORT`.
+        address: String,
+        /// Screen edge where the other PC sits.
+        edge: Edge,
+        /// Pairing code in display form.
+        code: String,
+    },
+    /// The two PCs completed the pairing handshake.
+    Connected {
+        /// Computer name of the other PC.
+        name: String,
+        /// Address of the other PC as seen on the link.
+        peer: String,
+    },
+    /// The pointer moved onto the other PC; it now receives mouse and keyboard input.
+    ControlEntered,
+    /// Control came back to the PC with the physical mouse and keyboard.
+    ControlReturned,
+    /// A dragged window was handed over to the other PC.
+    WindowSent {
+        /// Window title.
+        title: String,
+    },
+    /// The other PC opened a handed-off window in a viewer window.
+    WindowReceived {
+        /// Window title.
+        title: String,
+    },
+    /// A handed-off window came back (or its viewer closed).
+    WindowReturned {
+        /// Window title.
+        title: String,
+    },
+    /// The desk link ended; the sharing PC waits for a new connection and the client may retry.
+    Disconnected,
+    /// A recoverable or fatal problem with a short user-facing description.
+    Error(String),
+    /// The session loop ended.
+    Stopped,
+}
+
+/// A screen edge of the PC that owns the mouse and keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Edge {
+    /// Left edge.
+    Left,
+    /// Right edge.
+    Right,
+    /// Top edge.
+    Top,
+    /// Bottom edge.
+    Bottom,
+}
+
+impl Edge {
+    /// Every edge, in crossing priority order.
+    pub const ALL: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+
+    /// The edge on the opposite side.
+    pub fn opposite(self) -> Edge {
+        match self {
+            Edge::Left => Edge::Right,
+            Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
+        }
+    }
+
+    /// Lower-case name for logs, CLI values and the app UI.
+    pub fn name(self) -> &'static str {
+        match self {
+            Edge::Left => "left",
+            Edge::Right => "right",
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+        }
+    }
+
+    /// Parse the lower-case name used by [`Edge::name`].
+    pub fn from_name(name: &str) -> Option<Edge> {
+        match name {
+            "left" => Some(Edge::Left),
+            "right" => Some(Edge::Right),
+            "top" => Some(Edge::Top),
+            "bottom" => Some(Edge::Bottom),
+            _ => None,
+        }
+    }
+
+    fn to_byte(self) -> u8 {
+        match self {
+            Edge::Left => 0,
+            Edge::Right => 1,
+            Edge::Top => 2,
+            Edge::Bottom => 3,
+        }
+    }
+
+    fn from_byte(value: u8) -> Result<Edge, DeskError> {
+        match value {
+            0 => Ok(Edge::Left),
+            1 => Ok(Edge::Right),
+            2 => Ok(Edge::Top),
+            3 => Ok(Edge::Bottom),
+            other => Err(DeskError::format(format!("unknown edge {other}"))),
+        }
+    }
+}
+
+/// A mouse button forwarded over the desk link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeskButton {
+    /// Left button.
+    Left,
+    /// Right button.
+    Right,
+    /// Middle (wheel) button.
+    Middle,
+    /// Back (X1) button.
+    Back,
+    /// Forward (X2) button.
+    Forward,
+}
+
+impl DeskButton {
+    fn to_byte(self) -> u8 {
+        match self {
+            DeskButton::Left => 1,
+            DeskButton::Right => 2,
+            DeskButton::Middle => 3,
+            DeskButton::Back => 4,
+            DeskButton::Forward => 5,
+        }
+    }
+
+    fn from_byte(value: u8) -> Result<DeskButton, DeskError> {
+        match value {
+            1 => Ok(DeskButton::Left),
+            2 => Ok(DeskButton::Right),
+            3 => Ok(DeskButton::Middle),
+            4 => Ok(DeskButton::Back),
+            5 => Ok(DeskButton::Forward),
+            other => Err(DeskError::format(format!("unknown button {other}"))),
+        }
+    }
+}
+
+/// One input event forwarded from the PC with the physical mouse and keyboard to the other PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeskInput {
+    /// Relative pointer motion in pixels.
+    Move {
+        /// Horizontal distance.
+        dx: i16,
+        /// Vertical distance.
+        dy: i16,
+    },
+    /// A mouse button changed state.
+    Button {
+        /// Which button.
+        button: DeskButton,
+        /// `true` when pressed, `false` when released.
+        pressed: bool,
+    },
+    /// A wheel step. Positive vertical values scroll up, positive horizontal values scroll
+    /// right.
+    Wheel {
+        /// Horizontal wheel delta.
+        horizontal: i16,
+        /// Vertical wheel delta.
+        vertical: i16,
+    },
+    /// A keyboard key changed state.
+    Key {
+        /// Set 1 scan code; `0xE0` in the high byte marks an extended key.
+        scancode: u16,
+        /// `true` when pressed, `false` when released.
+        pressed: bool,
+    },
+}
+
+/// Message tags on the desk link.
+const TAG_HELLO: u8 = 0;
+const TAG_WELCOME: u8 = 1;
+const TAG_ENTER: u8 = 2;
+const TAG_LEAVE: u8 = 3;
+const TAG_INPUT: u8 = 4;
+const TAG_WINDOW_ENTER: u8 = 5;
+const TAG_WINDOW_RETURN: u8 = 6;
+const TAG_PING: u8 = 7;
+const TAG_PONG: u8 = 8;
+
+/// A message on the encrypted desk link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeskMessage {
+    /// Client to server: protocol version and computer name.
+    Hello {
+        /// Client protocol version.
+        version: u16,
+        /// Name shown on the sharing PC.
+        name: String,
+    },
+    /// Server to client: accepted, plus where the client sits relative to the server.
+    Welcome {
+        /// Server protocol version.
+        version: u16,
+        /// Edge of the server where the client is placed.
+        edge: Edge,
+        /// Name of the sharing PC.
+        name: String,
+    },
+    /// Server to client: the pointer moved onto the client's screen.
+    Enter {
+        /// Edge of the client where the pointer enters.
+        edge: Edge,
+    },
+    /// Stop remote control and release every held button and key.
+    Leave,
+    /// Input event from the server.
+    Input(DeskInput),
+    /// Server to client: a window was dragged over and is streamed on `port`.
+    WindowEnter {
+        /// Title of the window.
+        title: String,
+        /// Outer window width in pixels.
+        width: u32,
+        /// Outer window height in pixels.
+        height: u32,
+        /// TCP port of the temporary stream host on the server.
+        port: u16,
+    },
+    /// Client to server: put the handed-off window back, at this vertical position.
+    /// Server to client: close the handed-off viewer window (`y` is ignored).
+    WindowReturn {
+        /// Vertical position in 0..=65535 from the top of the client's display.
+        y: u16,
+    },
+    /// Keepalive.
+    Ping,
+    /// Keepalive reply.
+    Pong,
+}
+
+fn valid_text(text: &str, max: usize, what: &str) -> Result<(), DeskError> {
+    if text.len() > max {
+        return Err(DeskError::format(format!("{what} is too long")));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(DeskError::format(format!(
+            "{what} contains control characters"
+        )));
+    }
+    if text.trim().is_empty() {
+        return Err(DeskError::format(format!("{what} is empty")));
+    }
+    Ok(())
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    // Lengths were validated before encoding and fit in u16 because max is at most 256.
+    #[allow(clippy::cast_possible_truncation)]
+    out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], DeskError> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .ok_or_else(|| DeskError::format("length overflow"))?;
+        if end > self.bytes.len() {
+            return Err(DeskError::format("message is truncated"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, DeskError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, DeskError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(DeskError::format(format!("invalid flag {other}"))),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16, DeskError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn i16(&mut self) -> Result<i16, DeskError> {
+        Ok(self.u16()? as i16)
+    }
+
+    fn u32(&mut self) -> Result<u32, DeskError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn text(&mut self, max: usize, what: &str) -> Result<String, DeskError> {
+        let len = usize::from(self.u16()?);
+        if len == 0 || len > max {
+            return Err(DeskError::format(format!("invalid {what} length {len}")));
+        }
+        let bytes = self.take(len)?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| DeskError::format(format!("{what} is not valid UTF-8")))?;
+        valid_text(text, max, what)?;
+        Ok(text.to_owned())
+    }
+
+    fn finish(&self) -> Result<(), DeskError> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(DeskError::format("trailing bytes after message"))
+        }
+    }
+}
+
+impl DeskMessage {
+    /// Encode the message into bytes for the encrypted desk link.
+    pub fn encode(&self) -> Result<Vec<u8>, DeskError> {
+        let mut out = Vec::new();
+        match self {
+            DeskMessage::Hello { version, name } => {
+                valid_text(name, MAX_NAME_LEN, "name")?;
+                out.push(TAG_HELLO);
+                out.extend_from_slice(&version.to_be_bytes());
+                put_text(&mut out, name);
+            }
+            DeskMessage::Welcome {
+                version,
+                edge,
+                name,
+            } => {
+                valid_text(name, MAX_NAME_LEN, "name")?;
+                out.push(TAG_WELCOME);
+                out.extend_from_slice(&version.to_be_bytes());
+                out.push(edge.to_byte());
+                put_text(&mut out, name);
+            }
+            DeskMessage::Enter { edge } => {
+                out.push(TAG_ENTER);
+                out.push(edge.to_byte());
+            }
+            DeskMessage::Leave => out.push(TAG_LEAVE),
+            DeskMessage::Input(input) => {
+                out.push(TAG_INPUT);
+                match input {
+                    DeskInput::Move { dx, dy } => {
+                        out.push(0);
+                        out.extend_from_slice(&dx.to_be_bytes());
+                        out.extend_from_slice(&dy.to_be_bytes());
+                    }
+                    DeskInput::Button { button, pressed } => {
+                        out.push(1);
+                        out.push(button.to_byte());
+                        out.push(u8::from(*pressed));
+                    }
+                    DeskInput::Wheel {
+                        horizontal,
+                        vertical,
+                    } => {
+                        out.push(2);
+                        out.extend_from_slice(&horizontal.to_be_bytes());
+                        out.extend_from_slice(&vertical.to_be_bytes());
+                    }
+                    DeskInput::Key { scancode, pressed } => {
+                        out.push(3);
+                        out.extend_from_slice(&scancode.to_be_bytes());
+                        out.push(u8::from(*pressed));
+                    }
+                }
+            }
+            DeskMessage::WindowEnter {
+                title,
+                width,
+                height,
+                port,
+            } => {
+                valid_text(title, MAX_TITLE_LEN, "window title")?;
+                if *width == 0 || *height == 0 || *width > 16_384 || *height > 16_384 {
+                    return Err(DeskError::format("invalid window size"));
+                }
+                if *port == 0 {
+                    return Err(DeskError::format("invalid window port"));
+                }
+                out.push(TAG_WINDOW_ENTER);
+                put_text(&mut out, title);
+                out.extend_from_slice(&width.to_be_bytes());
+                out.extend_from_slice(&height.to_be_bytes());
+                out.extend_from_slice(&port.to_be_bytes());
+            }
+            DeskMessage::WindowReturn { y } => {
+                out.push(TAG_WINDOW_RETURN);
+                out.extend_from_slice(&y.to_be_bytes());
+            }
+            DeskMessage::Ping => out.push(TAG_PING),
+            DeskMessage::Pong => out.push(TAG_PONG),
+        }
+        Ok(out)
+    }
+
+    /// Decode a message received on the desk link.
+    pub fn decode(bytes: &[u8]) -> Result<DeskMessage, DeskError> {
+        if bytes.is_empty() {
+            return Err(DeskError::format("empty message"));
+        }
+        if bytes.len() > MAX_DESK_MESSAGE {
+            return Err(DeskError::format("message is too large"));
+        }
+        let mut reader = Reader::new(bytes);
+        let tag = reader.u8()?;
+        let message = match tag {
+            TAG_HELLO => {
+                let version = reader.u16()?;
+                let name = reader.text(MAX_NAME_LEN, "name")?;
+                DeskMessage::Hello { version, name }
+            }
+            TAG_WELCOME => {
+                let version = reader.u16()?;
+                let edge = Edge::from_byte(reader.u8()?)?;
+                let name = reader.text(MAX_NAME_LEN, "name")?;
+                DeskMessage::Welcome {
+                    version,
+                    edge,
+                    name,
+                }
+            }
+            TAG_ENTER => DeskMessage::Enter {
+                edge: Edge::from_byte(reader.u8()?)?,
+            },
+            TAG_LEAVE => DeskMessage::Leave,
+            TAG_INPUT => {
+                let kind = reader.u8()?;
+                let input = match kind {
+                    0 => DeskInput::Move {
+                        dx: reader.i16()?,
+                        dy: reader.i16()?,
+                    },
+                    1 => DeskInput::Button {
+                        button: DeskButton::from_byte(reader.u8()?)?,
+                        pressed: reader.bool()?,
+                    },
+                    2 => DeskInput::Wheel {
+                        horizontal: reader.i16()?,
+                        vertical: reader.i16()?,
+                    },
+                    3 => {
+                        let scancode = reader.u16()?;
+                        let high = (scancode >> 8) as u8;
+                        if high != 0 && high != 0xE0 {
+                            return Err(DeskError::format(format!(
+                                "invalid scan code {scancode:#06x}"
+                            )));
+                        }
+                        DeskInput::Key {
+                            scancode,
+                            pressed: reader.bool()?,
+                        }
+                    }
+                    other => {
+                        return Err(DeskError::format(format!("unknown input kind {other}")));
+                    }
+                };
+                DeskMessage::Input(input)
+            }
+            TAG_WINDOW_ENTER => {
+                let title = reader.text(MAX_TITLE_LEN, "window title")?;
+                let width = reader.u32()?;
+                let height = reader.u32()?;
+                let port = reader.u16()?;
+                if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                    return Err(DeskError::format("invalid window size"));
+                }
+                if port == 0 {
+                    return Err(DeskError::format("invalid window port"));
+                }
+                DeskMessage::WindowEnter {
+                    title,
+                    width,
+                    height,
+                    port,
+                }
+            }
+            TAG_WINDOW_RETURN => DeskMessage::WindowReturn { y: reader.u16()? },
+            TAG_PING => DeskMessage::Ping,
+            TAG_PONG => DeskMessage::Pong,
+            other => return Err(DeskError::format(format!("unknown message tag {other}"))),
+        };
+        reader.finish()?;
+        Ok(message)
+    }
+}
+
+/// A display or monitor rectangle in physical pixels. `right` and `bottom` are exclusive, as in
+/// the Windows virtual-screen coordinates used by [`crate::displays`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRect {
+    /// Left edge.
+    pub left: i32,
+    /// Top edge.
+    pub top: i32,
+    /// Right edge (exclusive).
+    pub right: i32,
+    /// Bottom edge (exclusive).
+    pub bottom: i32,
+}
+
+impl DisplayRect {
+    /// Build a rectangle from its origin and size.
+    pub fn new(left: i32, top: i32, width: i32, height: i32) -> Self {
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    /// Width in pixels.
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    /// Height in pixels.
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    /// Whether the point is inside the display area (right and bottom are exclusive).
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// Whether the point is inside or on the given edge of the display rectangle, in the same
+    /// sense as DeskUnion's barrier check.
+    fn in_bounds(&self, x: i32, y: i32, edge: Edge) -> bool {
+        match edge {
+            Edge::Left => self.left <= x,
+            Edge::Right => x < self.right,
+            Edge::Top => self.top <= y,
+            Edge::Bottom => y < self.bottom,
+        }
+    }
+
+    /// Clamp a point into the display area.
+    fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            x.clamp(self.left, self.right - 1),
+            y.clamp(self.top, self.bottom - 1),
+        )
+    }
+}
+
+fn display_at(displays: &[DisplayRect], point: (i32, i32)) -> Option<&DisplayRect> {
+    displays
+        .iter()
+        .find(|display| display.contains(point.0, point.1))
+}
+
+/// The display containing `point`, or the closest one when the point is just outside the
+/// desktop (for example at a barrier crossing).
+fn nearest_display(displays: &[DisplayRect], point: (i32, i32)) -> Option<&DisplayRect> {
+    display_at(displays, point).or_else(|| {
+        displays.iter().min_by_key(|display| {
+            let (x, y) = display.clamp(point.0, point.1);
+            let dx = i64::from(point.0 - x);
+            let dy = i64::from(point.1 - y);
+            dx * dx + dy * dy
+        })
+    })
+}
+
+/// The edge crossed between two cursor positions, or `None` when the cursor stays on the
+/// displays. `prev` must be on a display and `curr` outside every display at that edge, the
+/// same rule as DeskUnion's barrier.
+pub fn crossed_edge(prev: (i32, i32), curr: (i32, i32), displays: &[DisplayRect]) -> Option<Edge> {
+    if displays.is_empty() || display_at(displays, prev).is_none() {
+        return None;
+    }
+    Edge::ALL.into_iter().find(|&edge| {
+        !displays
+            .iter()
+            .any(|display| display.in_bounds(curr.0, curr.1, edge))
+    })
+}
+
+/// Center of the display that contains `from` (or of the first display). The cursor is parked
+/// here while the other PC receives relative motion.
+pub fn parking_point(displays: &[DisplayRect], from: (i32, i32)) -> Option<(i32, i32)> {
+    let display = nearest_display(displays, from)?;
+    Some((
+        display.left + display.width() / 2,
+        display.top + display.height() / 2,
+    ))
+}
+
+/// Clamp a cursor position into the display that contains it, or into the nearest display.
+pub fn clamp_to_display(displays: &[DisplayRect], point: (i32, i32)) -> (i32, i32) {
+    match nearest_display(displays, point) {
+        Some(display) => display.clamp(point.0, point.1),
+        None => point,
+    }
+}
+
+/// Where the cursor reappears on the PC with the physical mouse when control returns. `entry` is
+/// the cursor position recorded when control left, and `server_edge` is where the other PC sits.
+pub fn return_point(displays: &[DisplayRect], entry: (i32, i32), server_edge: Edge) -> (i32, i32) {
+    let Some(display) = nearest_display(displays, entry) else {
+        return entry;
+    };
+    let (x, y) = display.clamp(entry.0, entry.1);
+    match server_edge {
+        Edge::Left => (display.left + RETURN_INSET, y),
+        Edge::Right => (display.right - 1 - RETURN_INSET, y),
+        Edge::Top => (x, display.top + RETURN_INSET),
+        Edge::Bottom => (x, display.bottom - 1 - RETURN_INSET),
+    }
+}
+
+/// The display on the outer `edge` of the desktop layout, preferring the one nearest to
+/// `along` (cursor y for left/right edges, cursor x for top/bottom edges).
+fn edge_display(displays: &[DisplayRect], edge: Edge, along: i32) -> Option<&DisplayRect> {
+    if displays.is_empty() {
+        return None;
+    }
+    let extreme = displays
+        .iter()
+        .map(|display| match edge {
+            Edge::Left => display.left,
+            Edge::Right => display.right,
+            Edge::Top => display.top,
+            Edge::Bottom => display.bottom,
+        })
+        .reduce(|a, b| match edge {
+            Edge::Left | Edge::Top => a.min(b),
+            Edge::Right | Edge::Bottom => a.max(b),
+        })?;
+    let matches = |display: &DisplayRect| match edge {
+        Edge::Left => display.left == extreme,
+        Edge::Right => display.right == extreme,
+        Edge::Top => display.top == extreme,
+        Edge::Bottom => display.bottom == extreme,
+    };
+    let distance = |display: &DisplayRect| match edge {
+        Edge::Left | Edge::Right => {
+            if along < display.top {
+                display.top - along
+            } else if along >= display.bottom {
+                along - display.bottom + 1
+            } else {
+                0
+            }
+        }
+        Edge::Top | Edge::Bottom => {
+            if along < display.left {
+                display.left - along
+            } else if along >= display.right {
+                along - display.right + 1
+            } else {
+                0
+            }
+        }
+    };
+    displays
+        .iter()
+        .filter(|display| matches(display))
+        .min_by_key(|display| distance(display))
+}
+
+/// Where the cursor enters on the PC that receives control: slightly inside `edge`, on the
+/// display nearest to the client's current cursor position.
+pub fn warp_point(displays: &[DisplayRect], edge: Edge, along: i32) -> Option<(i32, i32)> {
+    let display = edge_display(displays, edge, along)?;
+    Some(match edge {
+        Edge::Left => (
+            display.left + WARP_INSET,
+            along.clamp(display.top, display.bottom - 1),
+        ),
+        Edge::Right => (
+            display.right - 1 - WARP_INSET,
+            along.clamp(display.top, display.bottom - 1),
+        ),
+        Edge::Top => (
+            along.clamp(display.left, display.right - 1),
+            display.top + WARP_INSET,
+        ),
+        Edge::Bottom => (
+            along.clamp(display.left, display.right - 1),
+            display.bottom - 1 - WARP_INSET,
+        ),
+    })
+}
+
+/// Where the viewer window for a handed-off window is placed on the client: near the edge where
+/// the client sits (`edge` is the client's own barrier edge), centered on the cursor along the
+/// other axis. Returns `(x, y, width, height)` clamped to fit on the display.
+pub fn viewer_placement(
+    displays: &[DisplayRect],
+    edge: Edge,
+    width: u32,
+    height: u32,
+    cursor: (i32, i32),
+) -> Option<(i32, i32, u32, u32)> {
+    let along = match edge {
+        Edge::Left | Edge::Right => cursor.1,
+        Edge::Top | Edge::Bottom => cursor.0,
+    };
+    let display = edge_display(displays, edge, along)?;
+    let max_width = (display.width() - 2 * WINDOW_MARGIN).max(160);
+    let max_height = (display.height() - 2 * WINDOW_MARGIN).max(120);
+    let w = i32::try_from(width).unwrap_or(max_width).min(max_width);
+    let h = i32::try_from(height).unwrap_or(max_height).min(max_height);
+    let (x, y) = match edge {
+        Edge::Left => (
+            display.left + WINDOW_MARGIN,
+            (cursor.1 - h / 2).clamp(
+                display.top + WINDOW_MARGIN,
+                display.bottom - h - WINDOW_MARGIN,
+            ),
+        ),
+        Edge::Right => (
+            display.right - w - WINDOW_MARGIN,
+            (cursor.1 - h / 2).clamp(
+                display.top + WINDOW_MARGIN,
+                display.bottom - h - WINDOW_MARGIN,
+            ),
+        ),
+        Edge::Top => (
+            (cursor.0 - w / 2).clamp(
+                display.left + WINDOW_MARGIN,
+                display.right - w - WINDOW_MARGIN,
+            ),
+            display.top + WINDOW_MARGIN,
+        ),
+        Edge::Bottom => (
+            (cursor.0 - w / 2).clamp(
+                display.left + WINDOW_MARGIN,
+                display.right - w - WINDOW_MARGIN,
+            ),
+            display.bottom - h - WINDOW_MARGIN,
+        ),
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((x, y, w as u32, h as u32))
+}
+
+/// Vertical position of `point` on its display as a fraction in `0..=65535`, used when a
+/// handed-off window is dragged back to the sharing PC.
+pub fn vertical_fraction(displays: &[DisplayRect], point: (i32, i32)) -> u16 {
+    let Some(display) = nearest_display(displays, point) else {
+        return u16::MAX / 2;
+    };
+    let range = i64::from(display.height() - 1).max(1);
+    let relative = i64::from((point.1 - display.top).clamp(0, display.height() - 1));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fraction = (relative * i64::from(u16::MAX) / range).clamp(0, i64::from(u16::MAX)) as u16;
+    fraction
+}
+
+/// Where a handed-off window is put back on the sharing PC: near `server_edge` (where the other
+/// PC sits), at the vertical fraction dragged by the user.
+pub fn returned_window_position(
+    displays: &[DisplayRect],
+    server_edge: Edge,
+    width: i32,
+    height: i32,
+    y_fraction: u16,
+) -> Option<(i32, i32)> {
+    let display = displays.first()?;
+    let along = match server_edge {
+        Edge::Left | Edge::Right => {
+            display.top
+                + i32::try_from(
+                    i64::from(display.height()) * i64::from(y_fraction) / i64::from(u16::MAX),
+                )
+                .unwrap_or(0)
+        }
+        Edge::Top | Edge::Bottom => display.left + display.width() / 2,
+    };
+    let (x, y, _, _) = viewer_placement(
+        displays,
+        server_edge,
+        u32::try_from(width.max(1)).unwrap_or(1),
+        u32::try_from(height.max(1)).unwrap_or(1),
+        (along, along),
+    )?;
+    Some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_display() -> Vec<DisplayRect> {
+        vec![DisplayRect::new(0, 0, 1920, 1080)]
+    }
+
+    fn two_displays() -> Vec<DisplayRect> {
+        vec![
+            DisplayRect::new(-1920, 0, 1920, 1080),
+            DisplayRect::new(0, 0, 1920, 1080),
+        ]
+    }
+
+    #[test]
+    fn edge_helpers() {
+        assert_eq!(Edge::Left.opposite(), Edge::Right);
+        assert_eq!(Edge::Right.opposite(), Edge::Left);
+        assert_eq!(Edge::Top.opposite(), Edge::Bottom);
+        assert_eq!(Edge::Bottom.opposite(), Edge::Top);
+        for edge in Edge::ALL {
+            assert_eq!(Edge::from_name(edge.name()), Some(edge));
+        }
+        assert_eq!(Edge::from_name("middle"), None);
+        assert_eq!(Edge::ALL.len(), 4);
+    }
+
+    #[test]
+    fn crossing_detected_on_each_edge_of_one_display() {
+        let displays = one_display();
+        assert_eq!(
+            crossed_edge((0, 500), (-1, 500), &displays),
+            Some(Edge::Left)
+        );
+        assert_eq!(
+            crossed_edge((1919, 500), (1920, 500), &displays),
+            Some(Edge::Right)
+        );
+        assert_eq!(
+            crossed_edge((500, 0), (500, -1), &displays),
+            Some(Edge::Top)
+        );
+        assert_eq!(
+            crossed_edge((500, 1079), (500, 1080), &displays),
+            Some(Edge::Bottom)
+        );
+    }
+
+    #[test]
+    fn movement_inside_display_is_not_a_crossing() {
+        let displays = one_display();
+        assert_eq!(crossed_edge((100, 100), (500, 500), &displays), None);
+        assert_eq!(crossed_edge((500, 500), (1919, 1079), &displays), None);
+        assert_eq!(crossed_edge((500, 500), (0, 0), &displays), None);
+    }
+
+    #[test]
+    fn crossing_needs_previous_point_on_a_display() {
+        let displays = one_display();
+        assert_eq!(crossed_edge((5000, 500), (2000, 500), &displays), None);
+        assert_eq!(crossed_edge((0, 0), (-1, 0), &[]), None);
+    }
+
+    #[test]
+    fn moving_between_adjacent_displays_is_not_a_crossing() {
+        let displays = two_displays();
+        // The right edge of the left display touches the left edge of the right display.
+        assert_eq!(crossed_edge((-1, 500), (0, 500), &displays), None);
+        assert_eq!(crossed_edge((0, 500), (-1, 500), &displays), None);
+        // Only the outer edges cross.
+        assert_eq!(
+            crossed_edge((1919, 500), (1920, 500), &displays),
+            Some(Edge::Right)
+        );
+        assert_eq!(
+            crossed_edge((-1920, 500), (-1921, 500), &displays),
+            Some(Edge::Left)
+        );
+    }
+
+    #[test]
+    fn parking_and_clamping() {
+        let displays = two_displays();
+        assert_eq!(parking_point(&displays, (-100, 500)), Some((-960, 540)));
+        assert_eq!(parking_point(&displays, (100, 500)), Some((960, 540)));
+        assert_eq!(parking_point(&displays, (5000, 500)), Some((960, 540)));
+        assert_eq!(parking_point(&[], (0, 0)), None);
+        assert_eq!(clamp_to_display(&displays, (1920, 1080)), (1919, 1079));
+        assert_eq!(clamp_to_display(&displays, (-1925, -50)), (-1920, 0));
+        assert_eq!(clamp_to_display(&displays, (-5, 10)), (-5, 10));
+    }
+
+    #[test]
+    fn return_point_is_inside_the_edge_where_the_cursor_left() {
+        let displays = one_display();
+        assert_eq!(return_point(&displays, (-1, 400), Edge::Left), (2, 400));
+        assert_eq!(
+            return_point(&displays, (1920, 400), Edge::Right),
+            (1917, 400)
+        );
+        assert_eq!(return_point(&displays, (700, -1), Edge::Top), (700, 2));
+        assert_eq!(
+            return_point(&displays, (700, 1080), Edge::Bottom),
+            (700, 1077)
+        );
+        assert_eq!(return_point(&[], (10, 20), Edge::Right), (10, 20));
+    }
+
+    #[test]
+    fn warp_point_uses_outer_display_on_that_edge() {
+        let displays = two_displays();
+        assert_eq!(warp_point(&displays, Edge::Left, 500), Some((-1912, 500)));
+        assert_eq!(warp_point(&displays, Edge::Right, 500), Some((1911, 500)));
+        // Outside the vertical range gets clamped onto the display.
+        assert_eq!(warp_point(&displays, Edge::Left, -50), Some((-1912, 0)));
+        assert_eq!(warp_point(&displays, Edge::Top, 300), Some((300, 8)));
+        assert_eq!(
+            warp_point(&displays, Edge::Bottom, 2000),
+            Some((1919, 1071))
+        );
+        assert_eq!(warp_point(&[], Edge::Left, 0), None);
+    }
+
+    #[test]
+    fn viewer_placement_sits_near_the_barrier_edge() {
+        let displays = one_display();
+        let placed = viewer_placement(&displays, Edge::Left, 800, 600, (100, 540)).unwrap();
+        assert_eq!(placed, (16, 240, 800, 600));
+        let placed = viewer_placement(&displays, Edge::Right, 800, 600, (100, 100)).unwrap();
+        assert_eq!(placed, (1920 - 800 - 16, 16, 800, 600));
+        let placed = viewer_placement(&displays, Edge::Top, 800, 600, (1800, 100)).unwrap();
+        assert_eq!(placed, (1920 - 800 - 16, 16, 800, 600));
+        // Oversized windows are clamped to fit with a margin.
+        let placed = viewer_placement(&displays, Edge::Left, 5000, 4000, (100, 540)).unwrap();
+        assert_eq!(placed, (16, 16, 1888, 1048));
+        assert_eq!(viewer_placement(&[], Edge::Left, 800, 600, (0, 0)), None);
+    }
+
+    #[test]
+    fn vertical_fraction_and_return_position_round_trip() {
+        let displays = one_display();
+        let middle = vertical_fraction(&displays, (500, 540));
+        assert!(middle.abs_diff(32768) < 200, "middle was {middle}");
+        assert_eq!(vertical_fraction(&displays, (500, 0)), 0);
+        assert_eq!(vertical_fraction(&displays, (500, 2000)), u16::MAX);
+
+        let (x, y) = returned_window_position(&displays, Edge::Right, 800, 600, middle).unwrap();
+        assert_eq!(x, 1920 - 800 - 16);
+        assert!((y - (1080 - 600) / 2).abs() <= 2, "y was {y}");
+        let (x, y) = returned_window_position(&displays, Edge::Left, 800, 600, 0).unwrap();
+        assert_eq!((x, y), (16, 16));
+        let (x, _) = returned_window_position(&displays, Edge::Right, 800, 600, 0).unwrap();
+        assert_eq!(x, 1920 - 800 - 16);
+        assert_eq!(
+            returned_window_position(&[], Edge::Right, 800, 600, 0),
+            None
+        );
+    }
+
+    fn roundtrip(message: DeskMessage) {
+        let bytes = message.encode().expect("encode");
+        assert!(bytes.len() <= MAX_DESK_MESSAGE);
+        let decoded = DeskMessage::decode(&bytes).expect("decode");
+        assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        roundtrip(DeskMessage::Hello {
+            version: DESK_PROTOCOL_VERSION,
+            name: "cronner-pc".into(),
+        });
+        roundtrip(DeskMessage::Welcome {
+            version: DESK_PROTOCOL_VERSION,
+            edge: Edge::Left,
+            name: "Stue-PC".into(),
+        });
+        for edge in Edge::ALL {
+            roundtrip(DeskMessage::Enter { edge });
+        }
+        roundtrip(DeskMessage::Leave);
+        for input in [
+            DeskInput::Move { dx: -3, dy: 120 },
+            DeskInput::Move {
+                dx: i16::MIN,
+                dy: i16::MAX,
+            },
+            DeskInput::Button {
+                button: DeskButton::Left,
+                pressed: true,
+            },
+            DeskInput::Button {
+                button: DeskButton::Forward,
+                pressed: false,
+            },
+            DeskInput::Wheel {
+                horizontal: -1,
+                vertical: 120,
+            },
+            DeskInput::Key {
+                scancode: 0x001E,
+                pressed: true,
+            },
+            DeskInput::Key {
+                scancode: 0xE01D,
+                pressed: false,
+            },
+        ] {
+            roundtrip(DeskMessage::Input(input));
+        }
+        roundtrip(DeskMessage::WindowEnter {
+            title: "Notepad - notes.txt".into(),
+            width: 1024,
+            height: 768,
+            port: 51000,
+        });
+        roundtrip(DeskMessage::WindowReturn { y: 40000 });
+        roundtrip(DeskMessage::Ping);
+        roundtrip(DeskMessage::Pong);
+    }
+
+    #[test]
+    fn text_limits_are_enforced() {
+        let long_name = "a".repeat(MAX_NAME_LEN + 1);
+        assert!(
+            DeskMessage::Hello {
+                version: 1,
+                name: long_name,
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            DeskMessage::Hello {
+                version: 1,
+                name: String::new(),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            DeskMessage::Hello {
+                version: 1,
+                name: "bad\nname".into(),
+            }
+            .encode()
+            .is_err()
+        );
+        let long_title = "t".repeat(MAX_TITLE_LEN + 1);
+        assert!(
+            DeskMessage::WindowEnter {
+                title: long_title,
+                width: 100,
+                height: 100,
+                port: 5000,
+            }
+            .encode()
+            .is_err()
+        );
+        let danish = "Køkken-PC (æøå)";
+        roundtrip(DeskMessage::Hello {
+            version: 1,
+            name: danish.into(),
+        });
+    }
+
+    #[test]
+    fn invalid_window_fields_are_rejected() {
+        for (width, height, port) in [
+            (0, 100, 5000),
+            (100, 0, 5000),
+            (100, 100, 0),
+            (20_000, 100, 5000),
+        ] {
+            assert!(
+                DeskMessage::WindowEnter {
+                    title: "Window".into(),
+                    width,
+                    height,
+                    port,
+                }
+                .encode()
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn broken_messages_fail_to_decode() {
+        assert!(DeskMessage::decode(&[]).is_err());
+        assert!(DeskMessage::decode(&[99]).is_err());
+        let oversized = vec![0u8; MAX_DESK_MESSAGE + 1];
+        assert!(DeskMessage::decode(&oversized).is_err());
+
+        let valid = DeskMessage::Enter { edge: Edge::Right }.encode().unwrap();
+        assert!(DeskMessage::decode(&valid[..1]).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(DeskMessage::decode(&trailing).is_err());
+
+        // Unknown edge byte.
+        assert!(DeskMessage::decode(&[TAG_ENTER, 9]).is_err());
+        // Unknown input kind and button.
+        assert!(DeskMessage::decode(&[TAG_INPUT, 9]).is_err());
+        assert!(DeskMessage::decode(&[TAG_INPUT, 1, 9, 1]).is_err());
+        // Invalid flag byte.
+        assert!(DeskMessage::decode(&[TAG_INPUT, 1, 1, 2]).is_err());
+        // Scan code with a high byte other than 0x00 or 0xE0.
+        assert!(DeskMessage::decode(&[TAG_INPUT, 3, 0x12, 0x34, 1]).is_err());
+        // Hello with a name length over the limit, and with invalid UTF-8.
+        let mut hello = vec![TAG_HELLO, 0, 1];
+        hello.extend_from_slice(&u16::try_from(MAX_NAME_LEN + 1).unwrap().to_be_bytes());
+        hello.extend(std::iter::repeat_n(b'a', MAX_NAME_LEN + 1));
+        assert!(DeskMessage::decode(&hello).is_err());
+        assert!(DeskMessage::decode(&[TAG_HELLO, 0, 1, 0, 2, 0xFF, 0xFE]).is_err());
+        // Window with zero port.
+        let mut window = vec![TAG_WINDOW_ENTER];
+        window.extend_from_slice(&2u16.to_be_bytes());
+        window.extend_from_slice(b"ok");
+        window.extend_from_slice(&100u32.to_be_bytes());
+        window.extend_from_slice(&100u32.to_be_bytes());
+        window.extend_from_slice(&0u16.to_be_bytes());
+        assert!(DeskMessage::decode(&window).is_err());
+    }
+}

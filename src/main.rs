@@ -28,6 +28,8 @@ enum Command {
     Host(HostArgs),
     /// Connect to a host, view it and control it with local mouse and keyboard; retries on its own
     View(ViewArgs),
+    /// Share one mouse and keyboard with another PC (software KVM) and drag windows between PCs
+    Desk(DeskArgs),
     /// Open an animated test window for loopback tests
     Demo(DemoArgs),
     /// Open the app window on the Settings page
@@ -114,6 +116,79 @@ struct ViewArgs {
     /// Open the viewer window in full-screen mode
     #[arg(long)]
     fullscreen: bool,
+    /// Open the viewer window at X,Y in physical pixels (for example 100,80)
+    #[arg(long, value_name = "X,Y", value_parser = parse_position, conflicts_with = "fullscreen")]
+    position: Option<(i32, i32)>,
+    /// Open the viewer window with this inner size in physical pixels as WIDTHxHEIGHT
+    #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_size)]
+    size: Option<(u32, u32)>,
+}
+
+#[derive(Args)]
+struct DeskArgs {
+    #[command(subcommand)]
+    action: DeskAction,
+}
+
+#[derive(Subcommand)]
+enum DeskAction {
+    /// Share this PC's mouse and keyboard; the other PC sits at the chosen screen edge
+    Share(DeskShareArgs),
+    /// Use another PC's mouse and keyboard and get windows dragged over from it
+    Connect(DeskConnectArgs),
+}
+
+#[derive(Args)]
+struct DeskShareArgs {
+    /// Address to listen on; use 0.0.0.0 to accept another PC
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: IpAddr,
+    /// TCP port for the desk link
+    #[arg(long, default_value_t = 4260, value_parser = value_parser!(u16).range(1..))]
+    port: u16,
+    /// Screen edge of this PC where the other PC sits
+    #[arg(long, value_enum, default_value_t = EdgeArg::Right)]
+    edge: EdgeArg,
+    /// Pairing code for this run (default: saved host-code.txt, created on first start)
+    #[arg(long)]
+    code: Option<String>,
+    /// Computer name shown on the other PC
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(Args)]
+struct DeskConnectArgs {
+    /// Address of the sharing PC as HOST:PORT (for example 192.168.1.20:4260); default port 4260
+    address: String,
+    /// Pairing code of the sharing PC (default: saved viewer code, then saved host code)
+    #[arg(long)]
+    code: Option<String>,
+    /// Exit instead of retrying when the connection fails or ends
+    #[arg(long)]
+    no_reconnect: bool,
+    /// Computer name shown on the sharing PC
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum EdgeArg {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl From<EdgeArg> for rustunion::desk::Edge {
+    fn from(edge: EdgeArg) -> Self {
+        match edge {
+            EdgeArg::Left => rustunion::desk::Edge::Left,
+            EdgeArg::Right => rustunion::desk::Edge::Right,
+            EdgeArg::Top => rustunion::desk::Edge::Top,
+            EdgeArg::Bottom => rustunion::desk::Edge::Bottom,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -159,6 +234,21 @@ fn parse_size(input: &str) -> Result<(u32, u32), String> {
         return Err("width and height must be between 16 and 8192".into());
     }
     Ok((width, height))
+}
+
+fn parse_position(input: &str) -> Result<(i32, i32), String> {
+    let Some((x, y)) = input.split_once(',') else {
+        return Err("expected X,Y, for example 100,80".into());
+    };
+    let x: i32 = x
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid x position {x:?}"))?;
+    let y: i32 = y
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid y position {y:?}"))?;
+    Ok((x, y))
 }
 
 fn main() -> std::process::ExitCode {
@@ -281,9 +371,32 @@ fn run(cli: Cli) -> Result<(), String> {
                 },
                 reconnect,
                 fullscreen: args.fullscreen,
+                position: args.position,
+                size: args.size,
             };
             viewer::run_viewer(options)
         }
+        Some(Command::Desk(args)) => match args.action {
+            DeskAction::Share(share) => rustunion::desk_win::run_desk_host(
+                rustunion::desk_win::DeskHostOptions {
+                    bind: share.bind,
+                    port: share.port,
+                    edge: share.edge.into(),
+                    code: share.code,
+                    name: share.name,
+                },
+                Box::new(|_| {}),
+            ),
+            DeskAction::Connect(connect) => rustunion::desk_win::run_desk_client(
+                rustunion::desk_win::DeskClientOptions {
+                    address: connect.address,
+                    code: connect.code,
+                    reconnect: !connect.no_reconnect,
+                    name: connect.name,
+                },
+                Box::new(|_| {}),
+            ),
+        },
         Some(Command::Demo(args)) => demo::run_demo(demo::DemoOptions {
             width: args.size.0,
             height: args.size.1,

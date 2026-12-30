@@ -1,0 +1,2358 @@
+//! Windows side of desk mode: low-level mouse and keyboard hooks, `SendInput` emulation, the
+//! encrypted desk session and window handoff.
+//!
+//! Flow (see [`crate::desk`] for the message format and geometry):
+//!
+//! - The **sharing PC** (`listen`) owns the physical mouse and keyboard. Its low-level hooks
+//!   watch for the pointer crossing the configured screen edge. When it does, the cursor is
+//!   parked in the middle of the display, further relative motion, buttons and key presses are
+//!   sent over the encrypted desk link, and the other PC injects them with `SendInput`. Control
+//!   returns when the other PC's pointer touches its barrier edge again (or when the user
+//!   presses `Ctrl+Alt+Q` on the sharing PC).
+//! - When the drag that crosses the edge started on a window title bar, the window is handed
+//!   over: the local drag is ended, the window is made invisible (`WS_EX_LAYERED`, alpha 0) and
+//!   still captured by a temporary streaming host on a free port, and the other PC opens a
+//!   normal RustUnion viewer window near its edge. Remote input lands in the invisible window
+//!   because it stays topmost and focused. Dragging that viewer window to the edge (or closing
+//!   it) brings the original window back on the sharing PC.
+//!
+//! The hook flow and edge handling are adapted from DeskUnion (GPL-3.0-or-later), a hard fork
+//! of lan-mouse. No code is taken from RustDesk.
+
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    VK_CONTROL, VK_LBUTTON, VK_MENU,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, CallNextHookEx, DispatchMessageW, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION, HTSYSMENU,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
+    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXPADDEDBORDER,
+    SM_CYCAPTION, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
+};
+
+use crate::config;
+use crate::desk::{
+    DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput, DeskMessage,
+    DisplayRect, Edge, MAX_NAME_LEN, MAX_TITLE_LEN, clamp_to_display, crossed_edge, parking_point,
+    return_point, returned_window_position, vertical_fraction, viewer_placement, warp_point,
+};
+use crate::displays;
+use crate::host::{self, HostOptions, SourceChoice};
+use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
+use crate::protocol::Liveness;
+use crate::secure::SecureConnection;
+
+/// Callback that receives desk session events.
+pub type DeskCallback = Box<dyn Fn(DeskEvent) + Send>;
+
+/// Options for the sharing side of desk mode (`rustunion desk share`).
+#[derive(Clone, Debug)]
+pub struct DeskHostOptions {
+    /// Address to listen on. Use `0.0.0.0` to accept another PC.
+    pub bind: IpAddr,
+    /// TCP port for the desk link (default 4260).
+    pub port: u16,
+    /// Screen edge of this PC where the other PC sits.
+    pub edge: Edge,
+    /// Pairing code; `None` uses the saved host code from the data directory.
+    pub code: Option<String>,
+    /// Computer name shown on the other PC; `None` uses the Windows computer name.
+    pub name: Option<String>,
+}
+
+impl Default for DeskHostOptions {
+    fn default() -> Self {
+        Self {
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: DESK_DEFAULT_PORT,
+            edge: Edge::Right,
+            code: None,
+            name: None,
+        }
+    }
+}
+
+/// Options for the connecting side of desk mode (`rustunion desk connect`).
+#[derive(Clone, Debug)]
+pub struct DeskClientOptions {
+    /// Address of the sharing PC as `HOST` or `HOST:PORT` (default port 4260).
+    pub address: String,
+    /// Pairing code of the sharing PC; `None` uses the saved viewer code, then the local host
+    /// code.
+    pub code: Option<String>,
+    /// Retry when the sharing PC is unreachable or disconnects.
+    pub reconnect: bool,
+    /// Computer name shown on the sharing PC; `None` uses the Windows computer name.
+    pub name: Option<String>,
+}
+
+/// Why one client connection attempt ended.
+enum ClientOnce {
+    /// The stop flag was set.
+    Stopped,
+    /// The session ran and then ended (disconnect); reconnect may try again.
+    Ended,
+}
+
+/// Control owner of the sharing PC's session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Local,
+    Client,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hook thread
+// ---------------------------------------------------------------------------------------------
+
+/// Which side of the desk link a hook thread serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookRole {
+    Server,
+    Client,
+}
+
+/// Events sent from the low-level hook thread to the session loop.
+enum HookEvent {
+    /// Server: the pointer crossed the barrier; `edge` is where it enters on the client.
+    Entered {
+        edge: Edge,
+        window: Option<WindowCandidate>,
+    },
+    /// Server: the release chord (`Ctrl+Alt+Q`) was pressed while remote control was active.
+    Release,
+    /// Client: the pointer touched the barrier edge while remote control was active.
+    Return { foreground: isize, left_down: bool },
+    /// Server: input to forward to the client.
+    Input(DeskInput),
+}
+
+/// A window that was being dragged when the pointer crossed the barrier.
+#[derive(Clone, Copy)]
+struct WindowCandidate {
+    hwnd: isize,
+}
+
+fn hook_err() -> windows::core::Error {
+    windows::core::Error::from_win32()
+}
+
+thread_local! {
+    static ROLE: std::cell::Cell<HookRole> = const { std::cell::Cell::new(HookRole::Client) };
+    static BARRIER_EDGE: std::cell::Cell<Edge> = const { std::cell::Cell::new(Edge::Right) };
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EMULATION_ACTIVE: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    static TX: std::cell::RefCell<Option<SyncSender<HookEvent>>> = const { std::cell::RefCell::new(None) };
+    static ORIGIN: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    static ENTRY: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    static PREV: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    static DISPLAYS: std::cell::RefCell<Option<(Vec<DisplayRect>, Instant)>> = const { std::cell::RefCell::new(None) };
+    static LEFT_DOWN_AT: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_displays() -> Vec<DisplayRect> {
+    displays::list_displays()
+        .into_iter()
+        .map(|display| DisplayRect::new(display.x, display.y, display.width, display.height))
+        .collect()
+}
+
+/// Cached display rectangles for use inside hook callbacks (refreshed every two seconds).
+fn with_displays<T>(f: impl FnOnce(&[DisplayRect]) -> T) -> T {
+    DISPLAYS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stale = match &*slot {
+            Some((_, at)) => at.elapsed() > Duration::from_secs(2),
+            None => true,
+        };
+        if stale {
+            *slot = Some((current_displays(), Instant::now()));
+        }
+        match &*slot {
+            Some((rects, _)) => f(rects),
+            None => f(&[]),
+        }
+    })
+}
+
+fn send_hook_event(event: HookEvent) {
+    TX.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.try_send(event);
+        }
+    });
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: GetAsyncKeyState takes a virtual-key code and has no pointer preconditions.
+    (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+fn cursor_position() -> (i32, i32) {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid POINT that receives the cursor position.
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    (point.x, point.y)
+}
+
+/// The window being dragged with a physical left-button press, if any.
+fn dragged_window() -> Option<WindowCandidate> {
+    let down = LEFT_DOWN_AT.with(std::cell::Cell::get)?;
+    // SAFETY: GetForegroundWindow has no preconditions and may return null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` is a handle returned by the system; the call fails harmlessly if it is stale.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+    let class = class_name(hwnd);
+    if matches!(
+        class.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+    ) {
+        return None;
+    }
+    if process_id(hwnd) == std::process::id() {
+        return None;
+    }
+    if window_title(hwnd).trim().is_empty() {
+        return None;
+    }
+    if !caption_hit(hwnd, down) {
+        return None;
+    }
+    Some(WindowCandidate {
+        hwnd: hwnd.0 as isize,
+    })
+}
+
+/// Move the cursor back from the barrier edge and leave remote control on the hook thread.
+fn release_active() {
+    if !ACTIVE.with(|cell| cell.replace(false)) {
+        return;
+    }
+    LEFT_DOWN_AT.with(|cell| cell.set(None));
+    let edge = BARRIER_EDGE.with(std::cell::Cell::get);
+    let entry = ENTRY.with(std::cell::Cell::get);
+    let point = with_displays(|displays| return_point(displays, entry, edge));
+    PREV.with(|cell| cell.set(Some(point)));
+    // SAFETY: SetCursorPos takes screen coordinates and has no pointer preconditions.
+    unsafe {
+        let _ = SetCursorPos(point.0, point.1);
+    }
+}
+
+fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, i32)) -> bool {
+    let active = ACTIVE.with(std::cell::Cell::get);
+    if message == WM_MOUSEMOVE {
+        if injected {
+            // Injected events (our own left-up that ends a local drag, or input for a handed-off
+            // window) must pass through untouched.
+            return false;
+        }
+        if active {
+            // Injected input for a handed-off window can move this PC's cursor away from the
+            // parking point. Measure the physical motion against the real cursor position and
+            // put the cursor back on the parking point so the next event is relative to it.
+            let current = cursor_position();
+            let parking = ORIGIN.with(std::cell::Cell::get);
+            let dx = (pos.0 - current.0).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            let dy = (pos.1 - current.1).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            if current != parking {
+                // SAFETY: the parking point lies on a display.
+                unsafe {
+                    let _ = SetCursorPos(parking.0, parking.1);
+                }
+            }
+            if dx != 0 || dy != 0 {
+                send_hook_event(HookEvent::Input(DeskInput::Move {
+                    dx: dx as i16,
+                    dy: dy as i16,
+                }));
+            }
+            return true;
+        }
+        let prev = PREV.with(std::cell::Cell::get).unwrap_or(pos);
+        let edge = BARRIER_EDGE.with(std::cell::Cell::get);
+        let crossed = with_displays(|displays| {
+            crossed_edge(prev, pos, displays)
+                .filter(|&crossed| crossed == edge)
+                .map(|_| {
+                    let entry = clamp_to_display(displays, pos);
+                    let parking = parking_point(displays, prev).unwrap_or(entry);
+                    (entry, parking)
+                })
+        });
+        if let Some((entry, parking)) = crossed {
+            let candidate = if key_down(VK_LBUTTON.0) {
+                dragged_window()
+            } else {
+                None
+            };
+            ACTIVE.with(|cell| cell.set(true));
+            ORIGIN.with(|cell| cell.set(parking));
+            ENTRY.with(|cell| cell.set(entry));
+            PREV.with(|cell| cell.set(Some(pos)));
+            LEFT_DOWN_AT.with(|cell| cell.set(None));
+            // SAFETY: parking is a screen coordinate inside a display.
+            unsafe {
+                let _ = SetCursorPos(parking.0, parking.1);
+            }
+            send_hook_event(HookEvent::Entered {
+                edge: edge.opposite(),
+                window: candidate,
+            });
+            return true;
+        }
+        PREV.with(|cell| cell.set(Some(pos)));
+        return false;
+    }
+    if injected {
+        return false;
+    }
+    if !active {
+        if message == WM_LBUTTONDOWN {
+            LEFT_DOWN_AT.with(|cell| cell.set(Some(pos)));
+        } else if message == WM_LBUTTONUP {
+            LEFT_DOWN_AT.with(|cell| cell.set(None));
+        }
+        return false;
+    }
+    if message == WM_LBUTTONUP {
+        LEFT_DOWN_AT.with(|cell| cell.set(None));
+    }
+    let pressed = matches!(
+        message,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    );
+    let button = match message {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => Some(DeskButton::Left),
+        WM_RBUTTONDOWN | WM_RBUTTONUP => Some(DeskButton::Right),
+        WM_MBUTTONDOWN | WM_MBUTTONUP => Some(DeskButton::Middle),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let which = ((info.mouseData >> 16) & 0xFFFF) as u16;
+            Some(if which == 2 {
+                DeskButton::Forward
+            } else {
+                DeskButton::Back
+            })
+        }
+        _ => None,
+    };
+    if let Some(button) = button {
+        send_hook_event(HookEvent::Input(DeskInput::Button { button, pressed }));
+        return true;
+    }
+    match message {
+        WM_MOUSEWHEEL => {
+            let delta = ((info.mouseData >> 16) & 0xFFFF) as u16 as i16;
+            send_hook_event(HookEvent::Input(DeskInput::Wheel {
+                horizontal: 0,
+                vertical: delta,
+            }));
+            true
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((info.mouseData >> 16) & 0xFFFF) as u16 as i16;
+            send_hook_event(HookEvent::Input(DeskInput::Wheel {
+                horizontal: delta,
+                vertical: 0,
+            }));
+            true
+        }
+        _ => true,
+    }
+}
+
+fn client_mouse(message: u32, pos: (i32, i32)) -> bool {
+    if message != WM_MOUSEMOVE {
+        return false;
+    }
+    let prev = PREV.with(std::cell::Cell::get).unwrap_or(pos);
+    let barrier = BARRIER_EDGE.with(std::cell::Cell::get);
+    let crossed = with_displays(|displays| crossed_edge(prev, pos, displays) == Some(barrier));
+    if crossed {
+        let was_active = EMULATION_ACTIVE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+        });
+        if was_active {
+            let left_down = key_down(VK_LBUTTON.0);
+            // SAFETY: GetForegroundWindow has no preconditions and may return null.
+            let foreground = unsafe { GetForegroundWindow() };
+            PREV.with(|cell| cell.set(None));
+            send_hook_event(HookEvent::Return {
+                foreground: foreground.0 as isize,
+                left_down,
+            });
+            return true;
+        }
+    }
+    PREV.with(|cell| cell.set(Some(pos)));
+    false
+}
+
+fn server_keyboard(info: &KBDLLHOOKSTRUCT, message: u32) -> bool {
+    let pressed = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let released = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+    if !pressed && !released {
+        return false;
+    }
+    let low = (info.scanCode & 0xFF) as u16;
+    let scancode = if info.flags.contains(LLKHF_EXTENDED) {
+        low | 0xE000
+    } else {
+        low
+    };
+    // Q's scan code is 0x10 on every layout; Ctrl+Alt+Q ends remote control.
+    if pressed && low == 0x10 && key_down(VK_CONTROL.0) && key_down(VK_MENU.0) {
+        release_active();
+        send_hook_event(HookEvent::Release);
+        return true;
+    }
+    send_hook_event(HookEvent::Input(DeskInput::Key { scancode, pressed }));
+    true
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 {
+        // SAFETY: forwarding the hook call unchanged, as required by the hook contract.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    // SAFETY: Windows passes a valid MSLLHOOKSTRUCT pointer as lparam to low-level mouse hooks.
+    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
+    let pos = (info.pt.x, info.pt.y);
+    let message = wparam.0 as u32;
+    let swallow = match ROLE.with(std::cell::Cell::get) {
+        HookRole::Server => server_mouse(message, info, injected, pos),
+        HookRole::Client => client_mouse(message, pos),
+    };
+    if swallow {
+        LRESULT(1)
+    } else {
+        // SAFETY: chaining to the next hook with the original arguments.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+}
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 || ROLE.with(std::cell::Cell::get) != HookRole::Server {
+        // SAFETY: forwarding the hook call unchanged.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    if !ACTIVE.with(std::cell::Cell::get) {
+        // SAFETY: forwarding the hook call unchanged.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    // SAFETY: Windows passes a valid KBDLLHOOKSTRUCT pointer as lparam to low-level keyboard
+    // hooks.
+    let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if info.flags.contains(LLKHF_INJECTED) || info.flags.contains(LLKHF_LOWER_IL_INJECTED) {
+        // SAFETY: forwarding the hook call unchanged.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let message = wparam.0 as u32;
+    if server_keyboard(info, message) {
+        LRESULT(1)
+    } else {
+        // SAFETY: chaining to the next hook with the original arguments.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+}
+
+struct HookConfig {
+    role: HookRole,
+    edge: Edge,
+    emulation_active: Option<Arc<AtomicBool>>,
+}
+
+const HOOK_MSG_RELEASE: usize = 1;
+const HOOK_MSG_EXIT: usize = 2;
+const HOOK_MSG_RESYNC: usize = 3;
+
+fn pack_point(point: (i32, i32)) -> isize {
+    (((point.0 as u32) as u64) | (((point.1 as u32) as u64) << 32)) as isize
+}
+
+fn unpack_point(value: isize) -> (i32, i32) {
+    let packed = value as u64;
+    (
+        (packed & 0xFFFF_FFFF) as u32 as i32,
+        (packed >> 32) as u32 as i32,
+    )
+}
+
+/// Low-level hook thread plus the event channel it feeds.
+struct HookThread {
+    thread: Option<JoinHandle<()>>,
+    thread_id: u32,
+    events: Receiver<HookEvent>,
+}
+
+impl HookThread {
+    fn start(config: HookConfig) -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<HookEvent>(4096);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let thread = thread::Builder::new()
+            .name("rustunion-desk-hooks".into())
+            .spawn(move || hook_thread_main(config, tx, ready_tx))
+            .map_err(|e| format!("could not start the input hook thread: {e}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread: Some(thread),
+                thread_id,
+                events: rx,
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => Err("the input hook thread stopped before it was ready".into()),
+        }
+    }
+
+    fn post(&self, command: usize, lparam: isize) {
+        // SAFETY: posts a thread message to the hook thread's message queue.
+        let _ =
+            unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(command), LPARAM(lparam)) };
+    }
+
+    /// Ask the hook thread to end remote control and restore the cursor.
+    fn release(&self) {
+        self.post(HOOK_MSG_RELEASE, 0);
+    }
+
+    /// Ask the hook thread to forget the previous cursor position at `point`.
+    fn resync(&self, point: (i32, i32)) {
+        self.post(HOOK_MSG_RESYNC, pack_point(point));
+    }
+
+    fn stop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.post(HOOK_MSG_EXIT, 0);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn hook_thread_main(
+    config: HookConfig,
+    tx: SyncSender<HookEvent>,
+    ready: SyncSender<Result<u32, String>>,
+) {
+    // SAFETY: makes this thread per-monitor DPI aware so mouse coordinates and SendInput use
+    // physical pixels on every monitor.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    ROLE.with(|cell| cell.set(config.role));
+    BARRIER_EDGE.with(|cell| cell.set(config.edge));
+    EMULATION_ACTIVE.with(|cell| *cell.borrow_mut() = config.emulation_active);
+    TX.with(|cell| *cell.borrow_mut() = Some(tx));
+    // Create this thread's message queue before installing hooks.
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is a valid MSG; PM_NOREMOVE only creates the queue.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    // SAFETY: the hook procedures have the required signature and stay valid while installed.
+    let mouse_hook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) }
+    {
+        Ok(hook) => hook,
+        Err(_) => {
+            TX.with(|cell| *cell.borrow_mut() = None);
+            let _ = ready.send(Err(format!(
+                "could not install the mouse hook: {}",
+                hook_err()
+            )));
+            return;
+        }
+    };
+    // SAFETY: same as the mouse hook.
+    let keyboard_hook =
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) } {
+            Ok(hook) => hook,
+            Err(_) => {
+                // SAFETY: `mouse_hook` was installed by this thread and is no longer needed.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(mouse_hook);
+                }
+                TX.with(|cell| *cell.borrow_mut() = None);
+                let _ = ready.send(Err(format!(
+                    "could not install the keyboard hook: {}",
+                    hook_err()
+                )));
+                return;
+            }
+        };
+    if ready.send(Ok(thread_id)).is_err() {
+        // SAFETY: both hooks were installed by this thread.
+        unsafe {
+            let _ = UnhookWindowsHookEx(keyboard_hook);
+            let _ = UnhookWindowsHookEx(mouse_hook);
+        }
+        TX.with(|cell| *cell.borrow_mut() = None);
+        return;
+    }
+    loop {
+        // SAFETY: `msg` is a valid MSG and this thread has a message queue.
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if result.0 <= 0 {
+            break;
+        }
+        if msg.hwnd.0.is_null() && msg.message == WM_APP {
+            match msg.wParam.0 {
+                HOOK_MSG_RELEASE => release_active(),
+                HOOK_MSG_EXIT => break,
+                HOOK_MSG_RESYNC => {
+                    PREV.with(|cell| cell.set(Some(unpack_point(msg.lParam.0))));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // SAFETY: dispatching a message retrieved by GetMessageW for this thread.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // SAFETY: both hooks were installed by this thread and are removed before it exits.
+    unsafe {
+        let _ = UnhookWindowsHookEx(keyboard_hook);
+        let _ = UnhookWindowsHookEx(mouse_hook);
+    }
+    ACTIVE.with(|cell| cell.set(false));
+    TX.with(|cell| *cell.borrow_mut() = None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SendInput emulation (client side)
+// ---------------------------------------------------------------------------------------------
+
+struct Emulator {
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<DeskButton>,
+}
+
+impl Emulator {
+    fn new() -> Self {
+        Self {
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+        }
+    }
+
+    fn apply(&mut self, input: DeskInput) -> Result<(), String> {
+        match input {
+            DeskInput::Move { dx, dy } => {
+                mouse_input(i32::from(dx), i32::from(dy), MOUSEEVENTF_MOVE, 0)
+            }
+            DeskInput::Button { button, pressed } => {
+                if pressed {
+                    self.buttons.insert(button);
+                } else {
+                    self.buttons.remove(&button);
+                }
+                let (flags, data) = button_flags(button, pressed);
+                mouse_input(0, 0, flags, data)
+            }
+            DeskInput::Wheel {
+                horizontal,
+                vertical,
+            } => {
+                if vertical != 0 {
+                    mouse_input(0, 0, MOUSEEVENTF_WHEEL, i32::from(vertical) as u32)?;
+                }
+                if horizontal != 0 {
+                    mouse_input(0, 0, MOUSEEVENTF_HWHEEL, i32::from(horizontal) as u32)?;
+                }
+                Ok(())
+            }
+            DeskInput::Key { scancode, pressed } => {
+                if pressed {
+                    self.keys.insert(scancode);
+                } else {
+                    self.keys.remove(&scancode);
+                }
+                let mut flags = KEYEVENTF_SCANCODE;
+                if scancode & 0xFF00 == 0xE000 {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if !pressed {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                key_input(scancode & 0x00FF, flags)
+            }
+        }
+    }
+
+    /// Release every key and button still held on the remote PC.
+    fn release_all(&mut self) {
+        let keys: Vec<u16> = self.keys.iter().copied().collect();
+        self.keys.clear();
+        for scancode in keys {
+            let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+            if scancode & 0xFF00 == 0xE000 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let _ = key_input(scancode & 0x00FF, flags);
+        }
+        let buttons: Vec<DeskButton> = self.buttons.iter().copied().collect();
+        self.buttons.clear();
+        for button in buttons {
+            let (flags, data) = button_flags(button, false);
+            let _ = mouse_input(0, 0, flags, data);
+        }
+    }
+}
+
+impl Drop for Emulator {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+fn button_flags(button: DeskButton, pressed: bool) -> (MOUSE_EVENT_FLAGS, u32) {
+    match (button, pressed) {
+        (DeskButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (DeskButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (DeskButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (DeskButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (DeskButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (DeskButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (DeskButton::Back, true) => (MOUSEEVENTF_XDOWN, 1),
+        (DeskButton::Back, false) => (MOUSEEVENTF_XUP, 1),
+        (DeskButton::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
+        (DeskButton::Forward, false) => (MOUSEEVENTF_XUP, 2),
+    }
+}
+
+fn send_input(input: &INPUT) -> Result<(), String> {
+    let size = i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(40);
+    // SAFETY: `input` is a fully initialised INPUT structure valid for the duration of the call.
+    let sent = unsafe { SendInput(std::slice::from_ref(input), size) };
+    if sent == 1 {
+        Ok(())
+    } else {
+        Err("Windows blocked input injection (the desktop may be locked or a higher-privilege window has focus)".into())
+    }
+}
+
+fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> Result<(), String> {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    send_input(&input)
+}
+
+fn key_input(scancode: u16, flags: KEYBD_EVENT_FLAGS) -> Result<(), String> {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: scancode,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    send_input(&input)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window helpers and window handoff
+// ---------------------------------------------------------------------------------------------
+
+fn hwnd_from(isize_value: isize) -> HWND {
+    HWND(isize_value as *mut core::ffi::c_void)
+}
+
+fn window_title(hwnd: HWND) -> String {
+    // SAFETY: GetWindowTextLengthW accepts any window handle and fails with 0 when stale.
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    if length <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; usize::try_from(length).unwrap_or(0).min(1024) + 1];
+    // SAFETY: `buffer` is valid for writes of its own length.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    let count = usize::try_from(copied).unwrap_or(0).min(buffer.len());
+    String::from_utf16_lossy(&buffer[..count])
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    // SAFETY: `buffer` is valid for writes of its own length.
+    let copied = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    let count = usize::try_from(copied).unwrap_or(0).min(buffer.len());
+    String::from_utf16_lossy(&buffer[..count])
+}
+
+fn process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer; the call only reads the window handle.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn caption_hit(hwnd: HWND, point: (i32, i32)) -> bool {
+    let lparam =
+        LPARAM(((((point.1 as u32) & 0xFFFF) << 16) | ((point.0 as u32) & 0xFFFF)) as isize);
+    let mut result = 0usize;
+    // SAFETY: sends WM_NCHITTEST to a valid top-level window with packed screen coordinates; the
+    // timeout keeps a hung window from blocking the hook.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut result),
+        )
+    };
+    if ok.0 != 0 {
+        let hit = result as u32;
+        if hit == HTCAPTION || hit == HTSYSMENU {
+            return true;
+        }
+        if hit != 0 {
+            return false;
+        }
+    }
+    // Fallback: the top strip of the window rectangle.
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out pointer.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    // SAFETY: GetSystemMetrics only reads system constants.
+    let caption = unsafe {
+        GetSystemMetrics(SM_CYCAPTION)
+            + GetSystemMetrics(SM_CYSIZEFRAME)
+            + GetSystemMetrics(SM_CXPADDEDBORDER)
+    };
+    point.0 >= rect.left
+        && point.0 < rect.right
+        && point.1 >= rect.top
+        && point.1 < rect.top + caption
+}
+
+fn safe_text(raw: &str, max: usize, fallback: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > max {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
+fn computer_name() -> String {
+    let raw = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+    safe_text(&raw, MAX_NAME_LEN, "Windows PC")
+}
+
+/// Make the invisible handed-off window receive remote input (`remote == true`) or let local
+/// clicks pass through it (`remote == false`).
+fn set_handoff_remote(handoff: &mut Handoff, remote: bool) {
+    let hwnd = hwnd_from(handoff.hwnd);
+    // SAFETY: checks that the tracked window handle is still a window.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    // SAFETY: reading the extended window style of a valid window.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let transparent = WS_EX_TRANSPARENT.0 as isize;
+    let new_style = if remote {
+        ex_style & !transparent
+    } else {
+        ex_style | transparent
+    };
+    if new_style != ex_style {
+        // SAFETY: updating the extended style of a valid window.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+        }
+    }
+    // SAFETY: keeping the window invisible, topmost and on-screen so capture and input mapping
+    // keep working.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+    }
+    if remote {
+        force_foreground(hwnd);
+    }
+}
+
+/// Bring `hwnd` to the foreground from a background process, the usual Win32 way.
+fn force_foreground(hwnd: HWND) {
+    // SAFETY: all calls only use valid window handles and thread ids; failures are ignored.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == hwnd {
+            return;
+        }
+        let current = GetCurrentThreadId();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let mut attached_foreground = false;
+        let mut attached_target = false;
+        if foreground_thread != 0 && foreground_thread != current {
+            attached_foreground = AttachThreadInput(current, foreground_thread, true).as_bool();
+        }
+        if target_thread != 0 && target_thread != current && target_thread != foreground_thread {
+            attached_target = AttachThreadInput(current, target_thread, true).as_bool();
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached_target {
+            let _ = AttachThreadInput(current, target_thread, false);
+        }
+        if attached_foreground {
+            let _ = AttachThreadInput(current, foreground_thread, false);
+        }
+    }
+}
+
+/// A window handed off to the other PC: tracked while its temporary stream host runs.
+struct Handoff {
+    hwnd: isize,
+    title: String,
+    width: u32,
+    height: u32,
+    original_ex: isize,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+    port: u16,
+}
+
+impl Handoff {
+    fn host_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+    }
+
+    /// Stop the temporary stream host and put the window back on screen at `place`
+    /// (`server_edge`, vertical fraction), or in the middle of the edge when `None`.
+    fn stop_and_restore(&mut self, place: Option<(Edge, u16)>) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let hwnd = hwnd_from(self.hwnd);
+        let Some((edge, fraction)) = place else {
+            return;
+        };
+        // SAFETY: the handle was a valid window when the handoff started; every call fails
+        // harmlessly if the user closed it meanwhile.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return;
+            }
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, self.original_ex);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let displays_now = current_displays();
+            let width = i32::try_from(self.width).unwrap_or(1024);
+            let height = i32::try_from(self.height).unwrap_or(768);
+            if let Some((x, y)) =
+                returned_window_position(&displays_now, edge, width, height, fraction)
+            {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        .map_err(|e| format!("could not reserve a port for the window stream: {e}"))?;
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|e| format!("could not read the reserved port: {e}"))
+}
+
+/// Hide `candidate` and start a temporary one-shot stream host for it. `stream_bind` is the
+/// listen address for that stream (`127.0.0.1` when the desk link is loopback only).
+fn start_handoff(
+    candidate: WindowCandidate,
+    code: &str,
+    stream_bind: IpAddr,
+) -> Result<Handoff, String> {
+    let hwnd = hwnd_from(candidate.hwnd);
+    // SAFETY: verifies that the dragged window still exists before changing its style.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("the dragged window was closed".into());
+    }
+    let title = safe_text(&window_title(hwnd), MAX_TITLE_LEN, "Window");
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out pointer for a valid window handle.
+    unsafe { GetWindowRect(hwnd, &mut rect) }
+        .map_err(|e| format!("could not measure the dragged window: {e}"))?;
+    // End the local title-bar drag so the window's move loop stops following the cursor and
+    // releases its mouse capture. The event is injected and passes through this PC's hooks.
+    if let Err(e) = mouse_input(0, 0, MOUSEEVENTF_LEFTUP, 0) {
+        eprintln!("Could not end the local window drag: {e}");
+    }
+    let width = u32::try_from((rect.right - rect.left).max(64)).unwrap_or(1024);
+    let height = u32::try_from((rect.bottom - rect.top).max(64)).unwrap_or(768);
+    // SAFETY: reading the extended window style of a valid window.
+    let original_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let layered_ex = original_ex | WS_EX_LAYERED.0 as isize;
+    // SAFETY: the handle is valid; setting WS_EX_LAYERED and alpha 0 keeps the window on-screen
+    // and capturable while invisible, and HWND_TOPMOST keeps it above other windows for input.
+    unsafe {
+        if layered_ex != original_ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, layered_ex);
+        }
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)
+            .map_err(|e| format!("could not hide the dragged window: {e}"))?;
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .map_err(|e| format!("could not raise the dragged window: {e}"))?;
+    }
+    let port = free_port().inspect_err(|_| restore_window_style(hwnd, original_ex))?;
+    let mut options = HostOptions {
+        bind: stream_bind,
+        port,
+        fps: 30,
+        bitrate_bps: 6_000_000,
+        max_width: 1920,
+        max_height: 1200,
+        cursor: true,
+        input: true,
+        once: true,
+        code: Some(code.to_owned()),
+        ..HostOptions::default()
+    };
+    options.record_input = None;
+    let source = SourceChoice {
+        id: format!("window:{}", candidate.hwnd),
+        title: title.clone(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let (event_tx, event_rx) = mpsc::sync_channel::<host::HostEvent>(8);
+    let thread = thread::Builder::new()
+        .name("rustunion-desk-window".into())
+        .spawn(move || {
+            let callback = Box::new(move |event: host::HostEvent| {
+                let _ = event_tx.try_send(event);
+            });
+            let result = host::run_host_controlled(options, source, thread_stop, callback);
+            if let Err(e) = &result {
+                eprintln!("Handed-off window stream ended: {e}");
+            }
+            result
+        });
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(e) => {
+            restore_window_style(hwnd, original_ex);
+            return Err(format!("could not start the window stream: {e}"));
+        }
+    };
+    // Wait until the temporary stream is listening before telling the other PC to connect;
+    // the viewer is started with --no-reconnect and would otherwise give up too early.
+    let started = Instant::now();
+    let mut ready = false;
+    let mut timed_out = false;
+    loop {
+        match event_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(host::HostEvent::Listening { .. }) => {
+                ready = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if thread.is_finished() {
+                    break;
+                }
+                if started.elapsed() > Duration::from_secs(5) {
+                    timed_out = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !ready {
+        stop.store(true, Ordering::Release);
+        let joined = thread.join();
+        restore_window_style(hwnd, original_ex);
+        return Err(match joined {
+            Ok(Err(e)) => format!("the window stream could not start: {e}"),
+            _ if timed_out => "the window stream did not start in time".into(),
+            _ => "the window stream stopped before it was ready".into(),
+        });
+    }
+    Ok(Handoff {
+        hwnd: candidate.hwnd,
+        title,
+        width,
+        height,
+        original_ex,
+        stop,
+        thread: Some(thread),
+        port,
+    })
+}
+
+fn restore_window_style(hwnd: HWND, original_ex: isize) {
+    // SAFETY: best-effort restore of a valid window's original extended style and alpha.
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original_ex);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
+/// Restores a handed-off window if the session ends while a handoff is still active.
+struct HandoffGuard {
+    handoff: Option<Handoff>,
+    edge: Edge,
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        if let Some(mut handoff) = self.handoff.take() {
+            handoff.stop_and_restore(Some((self.edge, u16::MAX / 2)));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Link helpers
+// ---------------------------------------------------------------------------------------------
+
+fn send_desk(conn: &mut SecureConnection, message: &DeskMessage) -> Result<(), String> {
+    let bytes = message.encode().map_err(|e| e.to_string())?;
+    conn.send(&bytes)
+        .map_err(|e| format!("desk link send failed: {e}"))
+}
+
+fn flush_move(conn: &mut SecureConnection, pending: &mut (i32, i32)) -> Result<(), String> {
+    let (dx, dy) = *pending;
+    if dx == 0 && dy == 0 {
+        return Ok(());
+    }
+    *pending = (0, 0);
+    let dx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let dy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    send_desk(conn, &DeskMessage::Input(DeskInput::Move { dx, dy }))
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Split a desk address (`HOST` or `HOST:PORT`) into host and port.
+pub fn parse_desk_address(address: &str) -> Result<(String, u16), String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Err("enter the address of the PC that shares its mouse and keyboard".into());
+    }
+    if let Ok(socket) = trimmed.parse::<SocketAddr>() {
+        return Ok((socket.ip().to_string(), socket.port()));
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && !host.contains(']')
+    {
+        let port: u16 = port
+            .parse()
+            .map_err(|_| format!("invalid port in address \"{trimmed}\""))?;
+        if port == 0 {
+            return Err("the port in the address must not be 0".into());
+        }
+        return Ok((host.to_owned(), port));
+    }
+    Ok((trimmed.to_owned(), DESK_DEFAULT_PORT))
+}
+
+fn to_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let text = format_host_port(host, port);
+    text.parse::<SocketAddr>()
+        .or_else(|_| {
+            text.to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .ok_or(())
+        })
+        .map_err(|()| format!("could not resolve {text}"))
+}
+
+/// Resolve the sharing PC's pairing code and pre-shared key.
+fn resolve_host_code(requested: &Option<String>) -> Result<(String, [u8; 32]), String> {
+    match requested {
+        Some(raw) => {
+            let canonical =
+                normalize_code(raw).map_err(|e| format!("invalid pairing code: {e}"))?;
+            Ok((display_code(&canonical), psk_from_normalized(&canonical)))
+        }
+        None => {
+            let dir = config::data_dir();
+            let (saved, _) = config::load_or_create_host_code(&dir)
+                .map_err(|e| format!("could not load or create the saved pairing code: {e}"))?;
+            let psk = psk_from_code(&saved).map_err(|e| {
+                format!("could not derive the key from the saved pairing code: {e}")
+            })?;
+            Ok((saved, psk))
+        }
+    }
+}
+
+/// Resolve the client pairing code: explicit value, then the saved viewer code, then the saved
+/// host code.
+fn resolve_client_code(requested: &Option<String>) -> Result<(String, [u8; 32]), String> {
+    if requested.is_some() {
+        return resolve_host_code(requested);
+    }
+    let dir = config::data_dir();
+    if let Ok(Some(profile)) = config::load_viewer_profile(&dir)
+        && let Ok(canonical) = normalize_code(&profile.code)
+    {
+        return Ok((display_code(&canonical), psk_from_normalized(&canonical)));
+    }
+    resolve_host_code(&None)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sharing side
+// ---------------------------------------------------------------------------------------------
+
+/// Result of waiting for the client's greeting.
+enum HelloOutcome {
+    Hello { name: String, version: u16 },
+    Stopped,
+    Error(String),
+}
+
+fn wait_for_hello(conn: &mut SecureConnection, stop: &AtomicBool) -> HelloOutcome {
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return HelloOutcome::Stopped;
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            return HelloOutcome::Error("no greeting arrived".into());
+        }
+        match conn.poll_recv() {
+            Ok(Some(bytes)) => match DeskMessage::decode(&bytes) {
+                Ok(DeskMessage::Hello { version, name }) => {
+                    return HelloOutcome::Hello { name, version };
+                }
+                Ok(_) => return HelloOutcome::Error("expected a desk greeting".into()),
+                Err(e) => return HelloOutcome::Error(e.to_string()),
+            },
+            Ok(None) => {}
+            Err(e) => return HelloOutcome::Error(format!("connection failed: {e}")),
+        }
+    }
+}
+
+/// Run desk mode as the PC that shares its physical mouse and keyboard.
+pub fn run_desk_host(options: DeskHostOptions, on_event: DeskCallback) -> Result<(), String> {
+    run_desk_host_controlled(options, Arc::new(AtomicBool::new(false)), on_event)
+}
+
+/// Like [`run_desk_host`], but stops soon after `stop` is set. Used by the app window.
+pub fn run_desk_host_controlled(
+    options: DeskHostOptions,
+    stop: Arc<AtomicBool>,
+    on_event: DeskCallback,
+) -> Result<(), String> {
+    let (code, psk) = resolve_host_code(&options.code)?;
+    let server_name = options
+        .name
+        .as_deref()
+        .map(|name| safe_text(name, MAX_NAME_LEN, "Windows PC"))
+        .unwrap_or_else(computer_name);
+    let bind = SocketAddr::new(options.bind, options.port);
+    let listener =
+        TcpListener::bind(bind).map_err(|e| format!("could not listen on {bind}: {e}"))?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| format!("could not read the listener address: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("could not set listener mode: {e}"))?;
+    on_event(DeskEvent::Listening {
+        address: local.to_string(),
+        edge: options.edge,
+        code: code.clone(),
+    });
+    println!("Desk mode: sharing this PC's mouse and keyboard.");
+    println!(
+        "Listening on {local}; the other PC sits at the {} edge.",
+        options.edge.name()
+    );
+    println!("Pairing code: {code}");
+    if options.bind.is_loopback() {
+        println!("Loopback only. Use --bind 0.0.0.0 to accept a PC from the network.");
+    }
+    let mut last_error: Option<String> = None;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            on_event(DeskEvent::Stopped);
+            return Ok(());
+        }
+        let (stream, peer) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let message = format!("desk listener failed: {e}");
+                eprintln!("{message}");
+                on_event(DeskEvent::Error(message.clone()));
+                return Err(message);
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let mut conn = match SecureConnection::accept(stream, &psk) {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("A PC at {peer} failed the pairing handshake: {e}");
+                let message = "A PC failed the pairing handshake (wrong pairing code?)".to_owned();
+                if last_error.as_deref() != Some(message.as_str()) {
+                    on_event(DeskEvent::Error(message.clone()));
+                    last_error = Some(message);
+                }
+                continue;
+            }
+        };
+        last_error = None;
+        match wait_for_hello(&mut conn, &stop) {
+            HelloOutcome::Stopped => {
+                on_event(DeskEvent::Stopped);
+                return Ok(());
+            }
+            HelloOutcome::Error(e) => {
+                eprintln!("A PC at {peer} sent an invalid greeting: {e}");
+                on_event(DeskEvent::Error(format!(
+                    "A PC at {peer} sent an invalid greeting"
+                )));
+                continue;
+            }
+            HelloOutcome::Hello { name, version } => {
+                if version != DESK_PROTOCOL_VERSION {
+                    let message = format!(
+                        "A PC at {peer} uses desk protocol {version}; this RustUnion uses {DESK_PROTOCOL_VERSION}"
+                    );
+                    eprintln!("{message}");
+                    on_event(DeskEvent::Error(message));
+                    continue;
+                }
+                let welcome = DeskMessage::Welcome {
+                    version: DESK_PROTOCOL_VERSION,
+                    edge: options.edge,
+                    name: server_name.clone(),
+                };
+                if let Err(e) = send_desk(&mut conn, &welcome) {
+                    eprintln!("Could not greet {peer}: {e}");
+                    on_event(DeskEvent::Error(e));
+                    continue;
+                }
+                println!("Desk client \"{name}\" connected from {peer}");
+                on_event(DeskEvent::Connected {
+                    name,
+                    peer: peer.to_string(),
+                });
+                let stream_bind = if options.bind.is_loopback() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                };
+                let result = run_host_session(
+                    &mut conn,
+                    options.edge,
+                    &code,
+                    stream_bind,
+                    &stop,
+                    &on_event,
+                );
+                on_event(DeskEvent::Disconnected);
+                if stop.load(Ordering::Acquire) {
+                    on_event(DeskEvent::Stopped);
+                    return Ok(());
+                }
+                match result {
+                    Ok(()) => println!("Desk client from {peer} left."),
+                    Err(e) => {
+                        eprintln!("Desk session with {peer} ended: {e}");
+                        on_event(DeskEvent::Error(format!("Desk session ended: {e}")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_host_session(
+    conn: &mut SecureConnection,
+    edge: Edge,
+    code: &str,
+    stream_bind: IpAddr,
+    stop: &AtomicBool,
+    emit: &dyn Fn(DeskEvent),
+) -> Result<(), String> {
+    let hook = HookThread::start(HookConfig {
+        role: HookRole::Server,
+        edge,
+        emulation_active: None,
+    })?;
+    let mut guard = HandoffGuard {
+        handoff: None,
+        edge,
+    };
+    let mut control = Control::Local;
+    let mut pending = (0i32, 0i32);
+    let mut last_flush = Instant::now();
+    let mut liveness = Liveness::new(Instant::now());
+    let result = loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        // Messages from the client.
+        let mut failed = None;
+        loop {
+            match conn.poll_recv() {
+                Ok(Some(bytes)) => {
+                    let message = match DeskMessage::decode(&bytes) {
+                        Ok(message) => message,
+                        Err(e) => {
+                            failed = Some(format!("malformed message from the other PC: {e}"));
+                            break;
+                        }
+                    };
+                    liveness.mark_received(Instant::now());
+                    match message {
+                        DeskMessage::Leave => {
+                            if control == Control::Client {
+                                hook.release();
+                                control = Control::Local;
+                                if let Some(handoff) = guard.handoff.as_mut() {
+                                    set_handoff_remote(handoff, false);
+                                }
+                                emit(DeskEvent::ControlReturned);
+                            }
+                        }
+                        DeskMessage::WindowReturn { y } => {
+                            if let Some(mut handoff) = guard.handoff.take() {
+                                let title = handoff.title.clone();
+                                handoff.stop_and_restore(Some((edge, y)));
+                                emit(DeskEvent::WindowReturned { title });
+                            }
+                        }
+                        DeskMessage::Ping => {
+                            if let Err(e) = send_desk(conn, &DeskMessage::Pong) {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                        DeskMessage::Pong => {}
+                        _ => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    failed = Some(format!("desk link lost: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            break Err(e);
+        }
+        // Input and barrier events from the local hooks.
+        let mut send_failed = None;
+        while let Ok(event) = hook.events.try_recv() {
+            match event {
+                HookEvent::Entered {
+                    edge: entry_edge,
+                    window,
+                } => {
+                    if control == Control::Client {
+                        continue;
+                    }
+                    if let Some(candidate) = window
+                        && guard.handoff.is_none()
+                    {
+                        match start_handoff(candidate, code, stream_bind) {
+                            Ok(mut handoff) => {
+                                let message = DeskMessage::WindowEnter {
+                                    title: safe_text(&handoff.title, MAX_TITLE_LEN, "Window"),
+                                    width: handoff.width,
+                                    height: handoff.height,
+                                    port: handoff.port,
+                                };
+                                set_handoff_remote(&mut handoff, true);
+                                if let Err(e) = send_desk(conn, &message) {
+                                    send_failed = Some(e);
+                                    break;
+                                }
+                                println!("Handing off window \"{}\"", handoff.title);
+                                emit(DeskEvent::WindowSent {
+                                    title: handoff.title.clone(),
+                                });
+                                guard.handoff = Some(handoff);
+                            }
+                            Err(e) => eprintln!("Could not hand off the dragged window: {e}"),
+                        }
+                    } else if let Some(handoff) = guard.handoff.as_mut() {
+                        set_handoff_remote(handoff, true);
+                    }
+                    if let Err(e) = send_desk(conn, &DeskMessage::Enter { edge: entry_edge }) {
+                        send_failed = Some(e);
+                        break;
+                    }
+                    control = Control::Client;
+                    emit(DeskEvent::ControlEntered);
+                }
+                HookEvent::Release => {
+                    if control == Control::Client {
+                        if let Some(mut handoff) = guard.handoff.take() {
+                            let title = handoff.title.clone();
+                            handoff.stop_and_restore(Some((edge, u16::MAX / 2)));
+                            let _ = send_desk(conn, &DeskMessage::WindowReturn { y: u16::MAX / 2 });
+                            emit(DeskEvent::WindowReturned { title });
+                        }
+                        if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
+                            send_failed = Some(e);
+                            break;
+                        }
+                        control = Control::Local;
+                        emit(DeskEvent::ControlReturned);
+                    }
+                }
+                HookEvent::Input(input) => {
+                    if control != Control::Client {
+                        continue;
+                    }
+                    match input {
+                        DeskInput::Move { dx, dy } => {
+                            pending.0 = (pending.0 + i32::from(dx))
+                                .clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                            pending.1 = (pending.1 + i32::from(dy))
+                                .clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                        }
+                        other => {
+                            if let Err(e) = flush_move(conn, &mut pending) {
+                                send_failed = Some(e);
+                                break;
+                            }
+                            last_flush = Instant::now();
+                            if let Err(e) = send_desk(conn, &DeskMessage::Input(other)) {
+                                send_failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                HookEvent::Return { .. } => {}
+            }
+        }
+        if let Some(e) = send_failed {
+            break Err(e);
+        }
+        // Coalesce pointer motion so the link carries at most ~125 move messages per second.
+        if (pending.0 != 0 || pending.1 != 0)
+            && (last_flush.elapsed() >= Duration::from_millis(8)
+                || pending.0.abs() >= 512
+                || pending.1.abs() >= 512)
+        {
+            if let Err(e) = flush_move(conn, &mut pending) {
+                break Err(e);
+            }
+            last_flush = Instant::now();
+        }
+        // The temporary window stream ended (viewer closed or stream failed): restore the window.
+        if guard.handoff.as_ref().is_some_and(Handoff::host_finished)
+            && let Some(mut handoff) = guard.handoff.take()
+        {
+            let title = handoff.title.clone();
+            handoff.stop_and_restore(Some((edge, u16::MAX / 2)));
+            emit(DeskEvent::WindowReturned { title });
+        }
+        let now = Instant::now();
+        if liveness.keepalive_due(now) {
+            if let Err(e) = send_desk(conn, &DeskMessage::Ping) {
+                break Err(e);
+            }
+            liveness.mark_sent(now);
+        }
+        if liveness.peer_dead(now) {
+            break Err("the other PC stopped responding".into());
+        }
+    };
+    if result.is_ok() || control == Control::Client {
+        let _ = flush_move(conn, &mut pending);
+        if control == Control::Client {
+            let _ = send_desk(conn, &DeskMessage::Leave);
+        }
+    }
+    drop(guard);
+    drop(hook);
+    result
+}
+
+/// Run desk mode as the PC that uses the other PC's mouse and keyboard.
+pub fn run_desk_client(options: DeskClientOptions, on_event: DeskCallback) -> Result<(), String> {
+    run_desk_client_controlled(options, Arc::new(AtomicBool::new(false)), on_event)
+}
+
+/// Like [`run_desk_client`], but stops soon after `stop` is set. Used by the app window.
+pub fn run_desk_client_controlled(
+    options: DeskClientOptions,
+    stop: Arc<AtomicBool>,
+    on_event: DeskCallback,
+) -> Result<(), String> {
+    let (code, psk) = resolve_client_code(&options.code)?;
+    let (host, port) = parse_desk_address(&options.address)?;
+    let client_name = options
+        .name
+        .as_deref()
+        .map(|name| safe_text(name, MAX_NAME_LEN, "Windows PC"))
+        .unwrap_or_else(computer_name);
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            on_event(DeskEvent::Stopped);
+            return Ok(());
+        }
+        let address_text = format_host_port(&host, port);
+        match run_client_once(&host, port, &code, &psk, &client_name, &stop, &on_event) {
+            Ok(ClientOnce::Stopped) => {
+                on_event(DeskEvent::Stopped);
+                return Ok(());
+            }
+            Ok(ClientOnce::Ended) => {
+                on_event(DeskEvent::Disconnected);
+                if !options.reconnect {
+                    on_event(DeskEvent::Stopped);
+                    return Ok(());
+                }
+                println!("Desk connection to {address_text} ended; retrying...");
+            }
+            Err(e) => {
+                eprintln!("Desk connection to {address_text} failed: {e}");
+                if !options.reconnect {
+                    on_event(DeskEvent::Error(e.clone()));
+                    return Err(e);
+                }
+            }
+        }
+        let deadline = Instant::now() + backoff;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                on_event(DeskEvent::Stopped);
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(50)));
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_client_once(
+    host: &str,
+    port: u16,
+    code: &str,
+    psk: &[u8; 32],
+    client_name: &str,
+    stop: &Arc<AtomicBool>,
+    emit: &DeskCallback,
+) -> Result<ClientOnce, String> {
+    let socket = to_socket_addr(host, port)?;
+    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(4))
+        .map_err(|e| format!("could not connect to {}: {e}", format_host_port(host, port)))?;
+    let _ = stream.set_nodelay(true);
+    let mut conn = SecureConnection::connect(stream, psk)
+        .map_err(|e| format!("pairing handshake failed (wrong pairing code?): {e}"))?;
+    send_desk(
+        &mut conn,
+        &DeskMessage::Hello {
+            version: DESK_PROTOCOL_VERSION,
+            name: client_name.to_owned(),
+        },
+    )?;
+    let started = Instant::now();
+    let (server_name, server_edge) = loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(ClientOnce::Stopped);
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            return Err("the sharing PC did not answer".into());
+        }
+        match conn.poll_recv() {
+            Ok(Some(bytes)) => match DeskMessage::decode(&bytes).map_err(|e| e.to_string())? {
+                DeskMessage::Welcome {
+                    version,
+                    edge,
+                    name,
+                } => {
+                    if version != DESK_PROTOCOL_VERSION {
+                        return Err(format!(
+                            "the sharing PC uses desk protocol {version}; this RustUnion uses {DESK_PROTOCOL_VERSION}"
+                        ));
+                    }
+                    break (name, edge);
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected greeting from the sharing PC: {other:?}"
+                    ));
+                }
+            },
+            Ok(None) => {}
+            Err(e) => return Err(format!("desk link lost during greeting: {e}")),
+        }
+    };
+    let address_text = format_host_port(host, port);
+    println!(
+        "Connected to \"{server_name}\" ({address_text}); it sits at this PC's {} edge.",
+        server_edge.opposite().name()
+    );
+    emit(DeskEvent::Connected {
+        name: server_name,
+        peer: address_text,
+    });
+    let barrier = server_edge.opposite();
+    let result = run_client_session(&mut conn, host, barrier, code, stop, emit.as_ref());
+    result.map(|()| ClientOnce::Ended)
+}
+
+struct InputGuard {
+    emulator: Emulator,
+    emulation_active: Arc<AtomicBool>,
+}
+
+impl Drop for InputGuard {
+    fn drop(&mut self) {
+        self.emulation_active.store(false, Ordering::Release);
+        self.emulator.release_all();
+    }
+}
+
+struct ViewerChild {
+    child: Child,
+    title: String,
+    pid: u32,
+    exited: bool,
+}
+
+impl ViewerChild {
+    fn has_exited(&mut self) -> bool {
+        if self.exited {
+            return true;
+        }
+        // A viewer that has not exited yet returns Ok(None).
+        match self.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                self.exited = true;
+                true
+            }
+            Ok(None) => false,
+        }
+    }
+
+    fn stop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+    }
+}
+
+impl Drop for ViewerChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_viewer(
+    host: &str,
+    port: u16,
+    code: &str,
+    placement: Option<(i32, i32, u32, u32)>,
+    title: &str,
+) -> Result<ViewerChild, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not find the RustUnion program: {e}"))?;
+    let mut command = ProcessCommand::new(exe);
+    command
+        .arg("view")
+        .arg(format_host_port(host, port))
+        .arg("--code")
+        .arg(code)
+        .arg("--no-reconnect");
+    if let Some((x, y, width, height)) = placement {
+        command.arg("--position").arg(format!("{x},{y}"));
+        command.arg("--size").arg(format!("{width}x{height}"));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = command
+        .spawn()
+        .map_err(|e| format!("could not start the viewer: {e}"))?;
+    let pid = child.id();
+    Ok(ViewerChild {
+        child,
+        title: safe_text(title, MAX_TITLE_LEN, "Window"),
+        pid,
+        exited: false,
+    })
+}
+
+fn run_client_session(
+    conn: &mut SecureConnection,
+    host: &str,
+    barrier: Edge,
+    code: &str,
+    stop: &AtomicBool,
+    emit: &dyn Fn(DeskEvent),
+) -> Result<(), String> {
+    let emulation_active = Arc::new(AtomicBool::new(false));
+    let hook = HookThread::start(HookConfig {
+        role: HookRole::Client,
+        edge: barrier,
+        emulation_active: Some(Arc::clone(&emulation_active)),
+    })?;
+    let mut input = InputGuard {
+        emulator: Emulator::new(),
+        emulation_active,
+    };
+    let mut viewer: Option<ViewerChild> = None;
+    let mut liveness = Liveness::new(Instant::now());
+    let result = 'session: loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        let mut failed = None;
+        loop {
+            match conn.poll_recv() {
+                Ok(Some(bytes)) => {
+                    let message = match DeskMessage::decode(&bytes) {
+                        Ok(message) => message,
+                        Err(e) => {
+                            failed = Some(format!("malformed message from the sharing PC: {e}"));
+                            break;
+                        }
+                    };
+                    liveness.mark_received(Instant::now());
+                    match message {
+                        DeskMessage::Enter { edge } => {
+                            let cursor = cursor_position();
+                            let along = match edge {
+                                Edge::Left | Edge::Right => cursor.1,
+                                Edge::Top | Edge::Bottom => cursor.0,
+                            };
+                            let displays_now = current_displays();
+                            if let Some(point) = warp_point(&displays_now, edge, along) {
+                                // SAFETY: the point lies on a display in virtual-screen coordinates.
+                                unsafe {
+                                    let _ = SetCursorPos(point.0, point.1);
+                                }
+                                hook.resync(point);
+                            }
+                            input.emulation_active.store(true, Ordering::Release);
+                            emit(DeskEvent::ControlEntered);
+                        }
+                        DeskMessage::Leave => {
+                            let was_active = input.emulation_active.swap(false, Ordering::Release);
+                            input.emulator.release_all();
+                            if was_active {
+                                emit(DeskEvent::ControlReturned);
+                            }
+                        }
+                        DeskMessage::WindowEnter {
+                            title,
+                            width,
+                            height,
+                            port: stream_port,
+                        } => {
+                            if let Some(mut old) = viewer.take() {
+                                old.stop();
+                            }
+                            let displays_now = current_displays();
+                            let cursor = cursor_position();
+                            let placement =
+                                viewer_placement(&displays_now, barrier, width, height, cursor);
+                            match spawn_viewer(host, stream_port, code, placement, &title) {
+                                Ok(child) => {
+                                    println!("Handed-off window \"{title}\" opened");
+                                    emit(DeskEvent::WindowReceived {
+                                        title: child.title.clone(),
+                                    });
+                                    viewer = Some(child);
+                                }
+                                Err(e) => {
+                                    eprintln!("Could not open the handed-off window: {e}");
+                                    emit(DeskEvent::Error(format!(
+                                        "Could not open the handed-off window: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                        DeskMessage::WindowReturn { .. } => {
+                            if let Some(mut child) = viewer.take() {
+                                let title = child.title.clone();
+                                child.stop();
+                                emit(DeskEvent::WindowReturned { title });
+                            }
+                        }
+                        DeskMessage::Input(event) => {
+                            if input.emulation_active.load(Ordering::Acquire)
+                                && let Err(e) = input.emulator.apply(event)
+                            {
+                                input.emulation_active.store(false, Ordering::Release);
+                                input.emulator.release_all();
+                                eprintln!("Remote input could not be injected: {e}");
+                                if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
+                                    failed = Some(e);
+                                    break;
+                                }
+                                emit(DeskEvent::ControlReturned);
+                            }
+                        }
+                        DeskMessage::Ping => {
+                            if let Err(e) = send_desk(conn, &DeskMessage::Pong) {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                        DeskMessage::Pong => {}
+                        _ => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    failed = Some(format!("desk link lost: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            break Err(e);
+        }
+        while let Ok(event) = hook.events.try_recv() {
+            if let HookEvent::Return {
+                foreground,
+                left_down,
+            } = event
+            {
+                // The hook already cleared the emulation flag.
+                let mut returned = None;
+                if let Some(child) = viewer.as_mut() {
+                    let foreground_pid = if foreground != 0 {
+                        let hwnd = hwnd_from(foreground);
+                        // SAFETY: only inspects the foreground window handle reported by the hook.
+                        unsafe {
+                            if IsWindow(Some(hwnd)).as_bool() {
+                                process_id(hwnd)
+                            } else {
+                                0
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    if left_down && foreground_pid == child.pid {
+                        returned = Some((
+                            child.title.clone(),
+                            vertical_fraction(&current_displays(), cursor_position()),
+                        ));
+                    }
+                }
+                if let Some((title, y)) = returned {
+                    if let Err(e) = send_desk(conn, &DeskMessage::WindowReturn { y }) {
+                        break 'session Err(e);
+                    }
+                    if let Some(mut child) = viewer.take() {
+                        child.stop();
+                    }
+                    emit(DeskEvent::WindowReturned { title });
+                }
+                input.emulator.release_all();
+                if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
+                    break 'session Err(e);
+                }
+                emit(DeskEvent::ControlReturned);
+            }
+        }
+        if let Some(child) = viewer.as_mut()
+            && child.has_exited()
+        {
+            viewer = None;
+        }
+        let now = Instant::now();
+        if liveness.keepalive_due(now) {
+            if let Err(e) = send_desk(conn, &DeskMessage::Ping) {
+                break Err(e);
+            }
+            liveness.mark_sent(now);
+            if liveness.peer_dead(now) {
+                break Err("the sharing PC stopped responding".into());
+            }
+        } else if liveness.peer_dead(now) {
+            break Err("the sharing PC stopped responding".into());
+        }
+    };
+    drop(viewer);
+    drop(input);
+    drop(hook);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desk::RETURN_INSET;
+
+    #[test]
+    fn desk_address_parsing() {
+        assert_eq!(
+            parse_desk_address("192.168.1.20").unwrap(),
+            ("192.168.1.20".to_owned(), DESK_DEFAULT_PORT)
+        );
+        assert_eq!(
+            parse_desk_address(" 192.168.1.20:5000 ").unwrap(),
+            ("192.168.1.20".to_owned(), 5000)
+        );
+        assert_eq!(
+            parse_desk_address("desk.local:4261").unwrap(),
+            ("desk.local".to_owned(), 4261)
+        );
+        assert_eq!(
+            parse_desk_address("[fe80::1]:4260").unwrap(),
+            ("fe80::1".to_owned(), 4260)
+        );
+        assert_eq!(
+            parse_desk_address("fe80::1").unwrap(),
+            ("fe80::1".to_owned(), DESK_DEFAULT_PORT)
+        );
+        assert!(parse_desk_address("").is_err());
+        assert!(parse_desk_address("host:0").is_err());
+        assert!(parse_desk_address("host:notaport").is_err());
+        assert_eq!(format_host_port("fe80::1", 4260), "[fe80::1]:4260");
+        assert_eq!(format_host_port("pc", 4260), "pc:4260");
+    }
+
+    #[test]
+    fn point_packing_round_trips() {
+        for point in [(0, 0), (1919, 1079), (-1920, -300), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack_point(pack_point(point)), point);
+        }
+    }
+
+    #[test]
+    fn titles_are_sanitized_for_the_protocol() {
+        assert_eq!(safe_text("  Notes\n", MAX_TITLE_LEN, "Window"), "Notes");
+        assert_eq!(safe_text("", MAX_TITLE_LEN, "Window"), "Window");
+        assert_eq!(safe_text("\u{7}", MAX_TITLE_LEN, "Window"), "Window");
+        let long = "æ".repeat(MAX_TITLE_LEN);
+        let cleaned = safe_text(&long, MAX_TITLE_LEN, "Window");
+        assert!(cleaned.len() <= MAX_TITLE_LEN);
+        assert!(cleaned.chars().all(|c| c == 'æ'));
+    }
+
+    #[test]
+    fn return_inset_is_used_by_release() {
+        let displays = [DisplayRect::new(0, 0, 1920, 1080)];
+        let entry = clamp_to_display(&displays, (1920, 540));
+        assert_eq!(
+            return_point(&displays, entry, Edge::Right),
+            (1920 - 1 - RETURN_INSET, 540)
+        );
+    }
+
+    struct StopOnDrop(Arc<AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Real encrypted desk link over loopback: greeting, keepalive, clean stop. No physical
+    /// mouse or keyboard input is generated or required.
+    #[test]
+    fn loopback_link_greets_and_stops() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        let port = free_port().expect("free port");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host_events = Arc::clone(&events);
+        let host_stop = Arc::clone(&stop);
+        let host_thread = thread::spawn(move || {
+            run_desk_host_controlled(
+                DeskHostOptions {
+                    bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    edge: Edge::Right,
+                    code: Some(CODE.into()),
+                    name: Some("Test PC".into()),
+                },
+                host_stop,
+                Box::new(move |event| {
+                    host_events.lock().unwrap().push(event);
+                }),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Listening { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not start listening");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let psk = psk_from_code(CODE).expect("psk");
+        let stream = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .expect("connect");
+        let mut conn = SecureConnection::connect(stream, &psk).expect("handshake");
+        send_desk(
+            &mut conn,
+            &DeskMessage::Hello {
+                version: DESK_PROTOCOL_VERSION,
+                name: "Test Client".into(),
+            },
+        )
+        .expect("send hello");
+        let mut received = Vec::new();
+        let welcome = loop {
+            match conn.poll_recv().expect("poll") {
+                Some(bytes) => {
+                    received.push(DeskMessage::decode(&bytes).expect("decode"));
+                    break received.pop().unwrap();
+                }
+                None => assert!(Instant::now() < deadline, "no welcome arrived"),
+            }
+        };
+        assert_eq!(
+            welcome,
+            DeskMessage::Welcome {
+                version: DESK_PROTOCOL_VERSION,
+                edge: Edge::Right,
+                name: "Test PC".into(),
+            }
+        );
+        // Leave is accepted and a keepalive is answered.
+        send_desk(&mut conn, &DeskMessage::Leave).expect("leave");
+        send_desk(&mut conn, &DeskMessage::Ping).expect("ping");
+        let reply = loop {
+            match conn.poll_recv().expect("poll") {
+                Some(bytes) => break DeskMessage::decode(&bytes).expect("decode"),
+                None => assert!(Instant::now() < deadline, "no pong arrived"),
+            }
+        };
+        assert_eq!(reply, DeskMessage::Pong);
+        stop.store(true, Ordering::Release);
+        drop(conn);
+        let result = host_thread.join().expect("host thread");
+        assert!(result.is_ok(), "host failed: {result:?}");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DeskEvent::Connected { name, .. } if name == "Test Client"
+        )));
+        assert!(events.contains(&DeskEvent::Stopped));
+        // Control never entered the client, so no control events may appear.
+        assert!(!events.contains(&DeskEvent::ControlEntered));
+    }
+
+    /// A wrong pairing code must never get past the encrypted handshake.
+    #[test]
+    fn loopback_wrong_code_is_rejected() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        const WRONG: &str = "BBBB-BBBB-BBBB-BBBB-BBBB-BBBB";
+        let port = free_port().expect("free port");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host_events = Arc::clone(&events);
+        let host_stop = Arc::clone(&stop);
+        let host_thread = thread::spawn(move || {
+            run_desk_host_controlled(
+                DeskHostOptions {
+                    bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    edge: Edge::Left,
+                    code: Some(CODE.into()),
+                    name: None,
+                },
+                host_stop,
+                Box::new(move |event| {
+                    host_events.lock().unwrap().push(event);
+                }),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Listening { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not start listening");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let wrong_psk = psk_from_code(WRONG).expect("psk");
+        let stream = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .expect("connect");
+        assert!(SecureConnection::connect(stream, &wrong_psk).is_err());
+        stop.store(true, Ordering::Release);
+        let result = host_thread.join().expect("host thread");
+        assert!(result.is_ok(), "host failed: {result:?}");
+        let events = events.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Connected { .. }))
+        );
+    }
+}

@@ -68,6 +68,10 @@ pub struct ViewerOptions {
     pub reconnect: bool,
     /// Open the viewer window in full-screen mode.
     pub fullscreen: bool,
+    /// Initial outer window position in physical pixels (`--position X,Y`).
+    pub position: Option<(i32, i32)>,
+    /// Initial inner window size in physical pixels (`--size WIDTHxHEIGHT`).
+    pub size: Option<(u32, u32)>,
 }
 
 /// Why the receive loop ended.
@@ -1114,6 +1118,8 @@ struct ViewerApp {
     input: Arc<InputQueue>,
     stop: Arc<AtomicBool>,
     fullscreen: bool,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
     window: Option<Rc<Window>>,
     _context: Option<Context<Rc<Window>>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
@@ -1139,12 +1145,16 @@ impl ViewerApp {
         input: Arc<InputQueue>,
         stop: Arc<AtomicBool>,
         fullscreen: bool,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
     ) -> Self {
         ViewerApp {
             shared,
             input,
             stop,
             fullscreen,
+            position,
+            size,
             window: None,
             _context: None,
             surface: None,
@@ -1231,6 +1241,7 @@ impl ViewerApp {
             window.set_title(&self.title);
             if !self.resized_to_stream
                 && !self.fullscreen
+                && self.size.is_none()
                 && let ViewerStatus::Connected(info) = &status
             {
                 let (width, height) =
@@ -1293,12 +1304,18 @@ impl ApplicationHandler<()> for ViewerApp {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(&self.title)
             .with_window_icon(crate::winutil::app_window_icon())
             .with_inner_size(PhysicalSize::new(1280u32, 720u32))
             .with_min_inner_size(PhysicalSize::new(320u32, 180u32))
             .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+        if let Some((x, y)) = self.position {
+            attributes = attributes.with_position(PhysicalPosition::new(x, y));
+        }
+        if let Some((width, height)) = self.size {
+            attributes = attributes.with_inner_size(PhysicalSize::new(width, height));
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
             Err(error) => {
@@ -1592,6 +1609,8 @@ fn run_gui(options: ViewerOptions, psk: [u8; 32]) -> Result<(), String> {
         Arc::clone(&input),
         Arc::clone(&stop),
         options.fullscreen,
+        options.position,
+        options.size,
     );
     let run_result = event_loop
         .run_app(&mut app)

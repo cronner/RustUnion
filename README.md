@@ -6,9 +6,9 @@ own mouse and keyboard, and reconnects by itself when the host restarts or the n
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
 pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 2026.12.0, tested on one Windows 11 PC over loopback. A session between two separate
-> PCs, real physical input injection and a real Windows login with autostart have not been
-> verified yet. See [Verification](#verification).
+> **Status:** 2026.12.1, tested on one Windows 11 PC over loopback. A session between two separate
+> PCs, real physical input injection, real edge crossing between two PCs and a real Windows
+> login with autostart have not been verified yet. See [Verification](#verification).
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -17,12 +17,14 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 
 ## Features
 
-- **App window with four pages** (dark theme, amber accent, custom-drawn, no console window):
+- **App window with five pages** (dark theme, amber accent, custom-drawn, no console window):
   - **Share** — start and stop sharing, pick a display or window from the live source list,
     see the pairing code and LAN address with copy buttons, and watch the host status
     (waiting, viewer connected, streaming).
   - **Connect** — enter the host address and pairing code and open the viewer; full-screen
     toggle and built-in tips.
+  - **Desk** — share this PC's mouse and keyboard at a chosen screen edge (**Share**), or
+    connect to a PC that shares (**Connect**); shows the desk status and pairing code.
   - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
     to choose what to share and start or stop sharing from there.
   - **Settings** — port, Allow other PCs, Remote control, Show cursor, Software encoder,
@@ -31,6 +33,15 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 - **App icon:** an amber rounded tile with a dark bold "R", the same mark as the sidebar
   logo. It is embedded in `rustunion.exe` for the Explorer file icon and the taskbar button,
   and set as the window icon on the app window, the viewer and the demo window.
+- **Desk mode (software KVM):** the PC with the physical mouse and keyboard listens on TCP
+  port 4260 (encrypted with the same Noise handshake and pairing code). Move the pointer out
+  of the chosen screen edge and the other PC takes over mouse and keyboard with
+  `SendInput`; move its pointer back to its edge (or press `Ctrl+Alt+Q` on the sharing PC) to
+  get control back. No video window is involved while you just share input.
+- **Drag windows between PCs (Desk mode):** start dragging a window by its title bar and
+  cross the edge; the window disappears on the sharing PC, appears in a viewer window near
+  the other PC's edge and accepts the shared mouse and keyboard. Drag that viewer window to
+  the screen edge (or close it) to send the window back to the sharing PC.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -47,7 +58,8 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 - **Autostart with Windows:** the switch on the Settings page (or `autostart on|off`) starts
   the host at login, hidden in the background, with the port, video and input options from
   the saved app settings.
-- **CLI for scripts:** `list`, `host`, `view`, `demo`, `settings` and `autostart status|on|off`.
+- **CLI for scripts:** `list`, `host`, `view`, `desk share|connect`, `demo`, `settings` and
+  `autostart status|on|off`.
   The binary is a GUI program, so double-clicking it never opens a console; command-line runs
   from `cmd.exe`, PowerShell, Git Bash or scripts still print their output. In an interactive
   `cmd.exe` window the prompt returns at once while the output still prints; PowerShell, Git
@@ -115,6 +127,24 @@ the RustUnion app window up on Settings; `Esc` is sent to the remote PC as a nor
 `--fullscreen` opens the viewer borderless full screen and `--no-reconnect` exits on
 disconnect instead of retrying.
 
+### Share one mouse and keyboard and move windows (Desk mode)
+
+1. On the PC with the physical mouse and keyboard, open **Desk**, choose the screen edge
+   where the other PC sits and click **Share** (or run `rustunion.exe desk share --edge right`).
+   It prints the listening address and the pairing code from `host-code.txt`.
+2. On the other PC, open **Desk**, enter the address of the sharing PC and the same pairing
+   code and click **Connect** (or run `rustunion.exe desk connect 192.168.1.20:4260 --code
+   CODE`).
+3. Move the pointer to the chosen edge on the sharing PC: the other PC now gets mouse and
+   keyboard. Move its pointer back to its edge to return, or press `Ctrl+Alt+Q` on the
+   sharing PC.
+4. Drag a window by its title bar over the edge: it opens in a viewer window on the other PC.
+   Drag that viewer window to the edge or close it to send the window back.
+
+Both PCs need TCP port 4260 open on private networks. Without `--code` the client uses its
+saved `viewer.txt` code, then its own `host-code.txt`. Without `--bind 0.0.0.0` (command line)
+or **Allow other PCs** (app Settings) desk mode only listens on loopback.
+
 ### Start the host with Windows
 
 Open the app (`rustunion.exe`, `rustunion.exe settings`, or `Ctrl+Alt+S` in the viewer) and
@@ -142,14 +172,17 @@ are needed. To stop a hidden host, turn the switch off and end `rustunion.exe` i
 | `rustunion list` | List displays and visible windows with source ids |
 | `rustunion host [OPTIONS]` | Share a display (default) or window and accept remote input |
 | `rustunion view [HOST:PORT] [OPTIONS]` | Connect, view and control a host; retries automatically |
+| `rustunion desk share [OPTIONS]` | Share this PC's mouse and keyboard; the other PC sits at `--edge left\|right\|top\|bottom` |
+| `rustunion desk connect <HOST[:PORT]> [OPTIONS]` | Use another PC's mouse and keyboard and get handed-off windows |
 | `rustunion demo [--size WxH] [--fps N]` | Open an animated test window for loopback checks |
 | `rustunion autostart [status\|on\|off] [-- HOST OPTIONS]` | Show or change the login entry |
 
 Common host options: `--bind 0.0.0.0`, `--port 4252`, `--fps 30`, `--bitrate-mbps 8`,
 `--max-size 1920x1080`, `--no-cursor`, `--no-input`, `--software`, `--once`, `--hidden`,
 `--code CODE`. Common viewer options: `--code CODE`, `--headless`, `--exit-after-frames N`,
-`--snapshot FILE.png`, `--reconnect`/`--no-reconnect`, `--fullscreen`, `--software`,
-`--timeout SECONDS`.
+`--snapshot FILE.png`, `--reconnect`/`--no-reconnect`, `--fullscreen`, `--position X,Y`,
+`--size WxH`, `--software`, `--timeout SECONDS`. Desk options: `desk share --bind 0.0.0.0
+--port 4260 --edge right --code CODE`; `desk connect HOST:PORT --code CODE [--no-reconnect]`.
 
 See [docs/guide.md](docs/guide.md) for every option, how the protocol works, saved files,
 security limits and verification details.
@@ -178,13 +211,16 @@ pixel conversion path.
 ## Verification
 
 Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
-release build 2026.12.0):
+release build 2026.12.1 for the release, debug build 2026.12.1 for the desk checks):
 
-- `cargo test` — 80 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 101 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
   mapping, pointer clamping, record mode, autostart quoting and private-key registry round
   trips, settings file parsing and login arguments, display layout fitting, text-field
-  editing and filters, the embedded app icon PNG, and the frame gate.
+  editing and filters, the embedded app icon PNG, the frame gate, plus desk mode: message
+  encode/decode and limits, edge-crossing geometry, cursor parking/return/warp points, window
+  placement and return position, address parsing, title sanitizing, and two real encrypted
+  desk links over loopback (greeting, keepalive, clean stop; wrong pairing code rejected).
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
   print output, and `rustunion 2026.12.0` is printed.
@@ -196,6 +232,15 @@ release build 2026.12.0):
   5055 saved, invalid port 999 rejected with `Port must be 1024 to 65535. Kept 5055.`,
   Start host with Windows writing only the private `Run` value, following settings changes,
   and clearing it when turned off).
+- **Desk page in the app**: launched at 150% scaling with private data/registry settings,
+  opened on **Desk** with the new sidebar icon and five pages. Clicking **Share** started
+  the desk listener (`0.0.0.0:4260 LISTENING`, app process id), changed the button to **Stop**,
+  showed `Listening on 0.0.0.0:4260; waiting for the other PC.` and `Desk mode is on` in the
+  sidebar; clicking **Stop** closed the listener and returned to `Not sharing.` Screenshots of
+  the idle and listening states were inspected.
+- **Viewer placement for handed-off windows**: `view ... --position 120,140 --size 700x420`
+  opened a streaming viewer whose outer window rect was `120,140` with a `700x420` client
+  area (hardware H.264 encoder, `RustUnion Demo`, 30 fps).
 - **Loopback stream from the app**: with the app hosting the primary display, the headless
   viewer decoded 3 frames (0 decode errors) with the hardware H.264 encoder; from Connect,
   the viewer opened as its own process titled
@@ -222,6 +267,15 @@ Not verified:
 - Real physical mouse and keyboard injection into the host desktop, and closing the viewer
   from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone viewer closed cleanly
   on `WM_CLOSE`).
+- Desk mode on two separate PCs with real physical mouse and keyboard: edge crossing,
+  `SendInput` injection on the other PC, `Ctrl+Alt+Q`, and teleporting the cursor back. The
+  hooks and injection are Windows APIs, the protocol and geometry are unit-tested over
+  loopback, and the app listener and viewer placement were exercised, but no physical mouse
+  or keyboard was moved.
+- Dragging a real window across the edge (window handoff). The pieces were checked
+  separately: Windows Graphics Capture streams an alpha-0 layered window, the temporary
+  stream host works, and the viewer opens at the requested position and size; the physical
+  drag across the edge was not performed.
 - The icon as actually drawn on the taskbar itself (the Explorer file icon was extracted
   through the shell and matched), and icon rendering at other DPI scalings.
 - A real Windows login/logout with autostart on, and the `Ctrl+Alt+S` chord from a physical
@@ -238,9 +292,18 @@ Not verified:
   `host-code.txt` and `viewer.txt` to reset them.
 - The host serves one viewer at a time and has no connection-attempt rate limit. Keep port
   4252 on a trusted LAN and do not expose it to the internet. There is no NAT traversal.
-- Video and input only: no audio, clipboard, file transfer or cross-PC window move.
-- Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI). Run the
-  host elevated if you need to control them. `Ctrl+Alt+Del` cannot be sent.
+- Remote desktop mode is video and input only: no audio, clipboard or file transfer. Moving
+  a window between PCs exists only in **Desk mode**, and it is a live stream of the original
+  window, not a transfer of the program: the window stays hidden on the sharing PC until it
+  comes back, and only one window can be handed off at a time.
+- Elevated windows ignore synthetic input from a non-elevated RustUnion (Windows UIPI), in
+  remote desktop mode and in desk mode. Run RustUnion elevated if you need to control them.
+  `Ctrl+Alt+Del` cannot be sent, and the Windows secure desktop (UAC prompts, lock screen)
+  cannot be controlled remotely.
+- Desk mode uses global low-level mouse and keyboard hooks and synthetic input (`SendInput`).
+  Some games and anti-cheat software block synthetic input; full-screen exclusive games may
+  not react. Multi-PC desk mode is meant for a trusted LAN; anyone with the pairing code can
+  take over the keyboard, mouse and the connection while it runs.
 - Window capture includes the window frame and title bar; a client-area crop is future work.
 - A static window produces only an initial frame until its content changes.
 
@@ -250,7 +313,14 @@ RustUnion is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 
 RustUnion began as the standalone `deskunion-window` crate in
 [DeskUnion](https://github.com/luminusOS/deskunion), which is a hard fork of
-[lan-mouse](https://github.com/feschber/lan-mouse) by Ferdinand Schober. It uses
+[lan-mouse](https://github.com/feschber/lan-mouse) by Ferdinand Schober. The desk mode
+low-level hook flow, barrier crossing, cursor parking and entry warp follow DeskUnion
+(GPL-3.0-or-later); see `src/desk.rs` and `src/desk_win.rs`. No code was taken from
+[RustDesk](https://github.com/rustdesk/rustdesk): RustDesk is AGPL-3.0, and taking its code
+into this GPL-3.0-or-later app would put the combined work under AGPL-3.0's network source
+offer; RustDesk is a remote-desktop product and does not implement seamless mouse/keyboard
+sharing or dragging windows between computers anyway. The MIT-licensed upstream ideas
+(scan-code input injection, a global-hook event loop) were written here instead. It uses
 [`kessel-video`](https://crates.io/crates/kessel-video) (Windows Graphics Capture and Media
 Foundation H.264), [`snow`](https://crates.io/crates/snow) (Noise), [`winit`](https://crates.io/crates/winit)
 and [`softbuffer`](https://crates.io/crates/softbuffer) (viewer window), and the

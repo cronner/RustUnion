@@ -9,13 +9,17 @@ contains both sides: `host` captures a window or display with Windows Graphics C
 H.264-encodes it through Media Foundation (`kessel-video`), serves an encrypted TCP stream
 (default port 4252) and injects remote mouse/keyboard input with `SendInput`; `view` decodes
 and shows the stream in a `winit` + `softbuffer` window (or headless) and forwards local input.
-It reconnects by itself after a host restart or network drop. Running `rustunion.exe` with no
-arguments opens a full custom-drawn dark app window with four pages — **Share**, **Connect**,
-**Displays** and **Settings** — that starts and stops the host in a thread, picks the capture
-source, saves settings in `settings.txt` and manages the login entry. The viewer opened from
-Connect runs as a child `rustunion.exe view ...` process because winit needs a process main
-thread. The icon and version strings are embedded into the exe by `build.rs` with the
-`winresource` build dependency. There are no other crates or services.
+It reconnects by itself after a host restart or network drop. **Desk mode** (`desk share` /
+`desk connect`) adds a software KVM: the sharing PC's low-level mouse/keyboard hooks send
+input over a second encrypted desk link (default port 4260) when the pointer crosses a
+chosen screen edge, and a window dragged over the edge is streamed back to the other PC in a
+viewer window. Running `rustunion.exe` with no arguments opens a full custom-drawn dark app
+window with five pages — **Share**, **Connect**, **Desk**, **Displays** and **Settings** —
+that starts and stops the host or desk mode in a thread, picks the capture source, saves
+settings in `settings.txt` and manages the login entry. The viewer opened from Connect runs
+as a child `rustunion.exe view ...` process because winit needs a process main thread. The
+icon and version strings are embedded into the exe by `build.rs` with the `winresource` build
+dependency. There are no other crates or services.
 
 RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalone
 `deskunion-window` crate in [DeskUnion](https://github.com/luminusOS/deskunion).
@@ -27,9 +31,9 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.0`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2026.12.1`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
-| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` |
+| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
 | Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
@@ -63,9 +67,11 @@ cargo build --release
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
+| `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, window placement, `DeskEvent`, tests |
+| `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
 | `src/pairing.rs` | 120-bit pairing code generate/normalize/display and key derivation |
 | `src/protocol.rs` | Wire messages, chunking, reassembly, frame gate, keepalive timing |
 | `src/secure.rs` | Noise handshake and encrypted transport over TCP |
@@ -73,13 +79,13 @@ cargo build --release
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, `--record-input` |
-| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
+| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, optional initial `--position`/`--size`, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
 | `src/settings.rs` | `Settings` struct, defaults, `settings.txt` load/save, choice tables, login host args |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
 | `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping |
 | `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
 | `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/settings/autostart), wndproc, DWM style, single instance, tests |
-| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the four pages, icons, text fields |
+| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the five pages, icons, text fields |
 | `src/autostart.rs` | `Run` entry, `StartupApproved` low bit, `autostart-args.txt`, moved-path reconcile, registry helpers |
 | `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers, `app_window_icon()` for winit windows |
 | `build.rs` | Embeds the icon (`assets/rustunion.ico`, resource id 1) and version strings into `rustunion.exe` via `winresource` |
@@ -115,7 +121,7 @@ cargo build --release
   initial DPI comes from a screen DC (`GetDeviceCaps(LOGPIXELSX)`) because `GetDpiForSystem`
   returns 96 for per-monitor aware processes; `WM_DPICHANGED` updates `state.dpi` and resizes.
   The binary stays GUI-subsystem; `WM_ERASEBKGND` returns 1 and `WM_PAINT` paints through a
-  memory bitmap. Pages: Share, Connect, Displays, Settings. Mouse: hover, click, drag-select,
+  memory bitmap. Pages: Share, Connect, Desk, Displays, Settings. Mouse: hover, click, drag-select,
   wheel scroll of the source list; keyboard: Tab/Shift+Tab focus order, Space/Enter activate,
   Esc leaves fields, Ctrl+A/C/V/X and `WM_PASTE` in fields, auto-repeat ignored. Focus rings
   are drawn only after keyboard navigation (`show_focus_ring`); mouse clicks keep the UI quiet.
@@ -127,6 +133,28 @@ cargo build --release
   binds `0.0.0.0` when Allow other PCs is on, otherwise `127.0.0.1`. Stopping asks the host to
   stop between sessions and frames. Accepted sockets must be switched back to blocking mode
   on Windows (non-blocking is inherited from the listener).
+- **Desk mode:** `desk::DeskMessage` on the existing Noise `SecureConnection` with the saved
+  pairing code (`host-code.txt`; the client falls back to `viewer.txt`). The sharing side
+  (`desk_win` server) runs `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks on a dedicated message-loop
+  thread. Crossing the configured edge parks the cursor at the display center, sends
+  relative motion (`Move`), buttons, wheel and scan-code keys, and ignores injected events.
+  The client injects with `SendInput` and its mouse hook watches injected moves for the
+  barrier edge to send `Leave`; `Ctrl+Alt+Q` on the sharing PC does the same. `Enter` warps
+  the cursor `WARP_INSET` px inside the client's entry edge; `Leave` and disconnects release
+  all held keys/buttons. Keep all geometry in `desk.rs` and unit-tested; keep hooks and
+  `SendInput` in `desk_win.rs` with `// SAFETY:` comments.
+- **Window handoff (desk mode):** when the physical drag that crosses the edge started in a
+  title bar (tracked `WM_LBUTTONDOWN` + `WM_NCHITTEST` `HTCAPTION`), the sharing side injects
+  no mouse-up of its own: it hides the window (`WS_EX_LAYERED` alpha 0, topmost, removed
+  from `WS_EX_TRANSPARENT` while remote), starts `host::run_host_controlled` on
+  `window:<hwnd>` with `once: true` on a free port, sends `WindowEnter`, and the client
+  spawns `rustunion.exe view HOST:PORT --code CODE --no-reconnect --position X,Y --size WxH`
+  near its barrier edge. Remote input reaches the hidden window because it is topmost and
+  focused. The client's hook sends `WindowReturn` when the viewer is the foreground window
+  during a drag across the barrier; the sharing side stops the host and restores style,
+  position and foreground; the client then sends `Leave` and closes its viewer. Closing the
+  viewer or a session end restores the window too (`HandoffGuard`). Windows Graphics
+  Capture was checked to capture alpha-0 layered windows; only one handoff at a time.
 - **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
   `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
@@ -228,11 +256,21 @@ cargo build --release
 
 ## Known limits
 
-- One viewer at a time; no audio, clipboard, file transfer or cross-PC window move.
-- No connection rate limit; keep port 4252 on a trusted LAN and do not expose it to the internet.
+- One viewer at a time; no audio, clipboard or file transfer. Window move between PCs exists
+  only in desk mode: it streams the original window in a viewer window (the source window
+  stays hidden on the sharing PC) and handles one window at a time.
+- No connection rate limit; keep ports 4252 and 4260 on a trusted LAN and do not expose them
+  to the internet.
 - Pairing code and viewer profile are stored in plain text; there is no certificate pairing.
-- Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI).
+- Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI), in remote
+  desktop and desk mode. The secure desktop (UAC, lock screen) cannot be controlled.
+- Desk mode relies on global hooks and `SendInput`: some games/anti-cheat block synthetic
+  input, and full-screen exclusive games may not react.
+- No code was taken from RustDesk (AGPL-3.0) because combining it with GPL-3.0-or-later would
+  put the app under AGPL-3.0's network source offer; RustDesk also has no edge KVM or window
+  handoff. Desk mode follows the GPL-compatible DeskUnion hook flow with attribution.
 - Not verified: two separate PCs over a real LAN, hardware H.264 decoding in the viewer, real
-  physical input injection, a real Windows login with autostart, the `Ctrl+Alt+S` chord from
-  physical keys, multi-monitor layouts, DPI scaling other than 150%, and older Windows builds.
-  Keep this list honest.
+  physical input injection, real desk-mode edge crossing/injection/`Ctrl+Alt+Q` and dragging
+  a real window across the edge, a real Windows login with autostart, the `Ctrl+Alt+S` chord
+  from physical keys, multi-monitor layouts, DPI scaling other than 150%, and older Windows
+  builds. Keep this list honest.

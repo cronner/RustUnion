@@ -1,4 +1,5 @@
-//! Single-line text editing model for the app window's fields (address, pairing code, port).
+//! Single-line text editing model for the app window's fields (address, pairing code, port and
+//! desk mode fields).
 //!
 //! The model is independent of GDI so it can be unit tested: it stores characters, a caret,
 //! an optional selection anchor and per-field input filters. Mouse and keyboard handling in
@@ -13,11 +14,21 @@ pub enum FieldId {
     Code,
     /// TCP port on the Settings page.
     Port,
+    /// Address of the sharing PC on the Desk page (`192.168.1.20` or `HOST:4260`).
+    DeskAddress,
+    /// Pairing code on the Desk page.
+    DeskCode,
 }
 
 impl FieldId {
     /// All fields, indexed by [`FieldId::index`].
-    pub const ALL: [FieldId; 3] = [FieldId::Address, FieldId::Code, FieldId::Port];
+    pub const ALL: [FieldId; 5] = [
+        FieldId::Address,
+        FieldId::Code,
+        FieldId::Port,
+        FieldId::DeskAddress,
+        FieldId::DeskCode,
+    ];
 
     /// Zero-based index for array storage.
     pub fn index(self) -> usize {
@@ -25,6 +36,8 @@ impl FieldId {
             FieldId::Address => 0,
             FieldId::Code => 1,
             FieldId::Port => 2,
+            FieldId::DeskAddress => 3,
+            FieldId::DeskCode => 4,
         }
     }
 }
@@ -227,7 +240,7 @@ impl TextField {
     /// field's filter. A complete pasted pairing code is shown in its grouped form.
     pub fn insert_text(&mut self, field: FieldId, raw: &str) {
         match field {
-            FieldId::Address => {
+            FieldId::Address | FieldId::DeskAddress => {
                 self.delete_selection();
                 for ch in raw.chars().filter(|ch| ch.is_ascii_graphic()) {
                     if self.chars.len() < 64 {
@@ -247,7 +260,7 @@ impl TextField {
                 }
                 self.anchor = None;
             }
-            FieldId::Code => {
+            FieldId::Code | FieldId::DeskCode => {
                 let letters: Vec<char> = raw
                     .chars()
                     .filter(|ch| ch.is_ascii_alphanumeric())

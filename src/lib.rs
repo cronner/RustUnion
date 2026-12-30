@@ -14,6 +14,7 @@
 //! code. Nothing here depends on another DeskUnion component.
 
 pub mod config;
+pub mod desk;
 pub mod pairing;
 pub mod protocol;
 pub mod secure;
@@ -29,6 +30,8 @@ mod app_view;
 pub mod autostart;
 #[cfg(windows)]
 pub mod demo;
+#[cfg(windows)]
+pub mod desk_win;
 #[cfg(windows)]
 pub mod displays;
 #[cfg(windows)]

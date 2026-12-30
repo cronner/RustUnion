@@ -1,11 +1,12 @@
 //! The RustUnion desktop app window (Windows only).
 //!
-//! One native GDI window (`RustUnionMain`, title `RustUnion`) with four pages in a sidebar:
+//! One native GDI window (`RustUnionMain`, title `RustUnion`) with five pages in a sidebar:
 //! **Share** (start and stop the host, choose a display or window, show the pairing code and
-//! address), **Connect** (viewer address and code), **Displays** (the Windows screen layout)
+//! address), **Connect** (viewer address and code), **Desk** (share one mouse and keyboard
+//! with another PC and drag windows between PCs), **Displays** (the Windows screen layout)
 //! and **Settings** (port, video, viewer and Windows autostart). The window paints itself with
-//! the same dark palette as the viewer, has no console, and keeps working when the viewer or
-//! host runs on background threads.
+//! the same dark palette as the viewer, has no console, and keeps working when the viewer,
+//! host or desk mode runs on background threads.
 //!
 //! `rustunion` with no arguments opens this window on Share; `rustunion settings` opens it on
 //! Settings; `Ctrl+Alt+S` in the viewer brings the window up on Settings.
@@ -60,6 +61,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::autostart;
 use crate::config;
+use crate::desk::{DESK_DEFAULT_PORT, DeskEvent, Edge};
+use crate::desk_win::{DeskClientOptions, DeskHostOptions};
 use crate::displays::{DisplayInfo, list_displays};
 use crate::host::{self, HostEvent, HostOptions, SourceChoice, SourceKind, SourceRow};
 use crate::pairing::{display_code, normalize_code};
@@ -120,21 +123,30 @@ pub enum Page {
     Share = 0,
     /// Viewer connection.
     Connect = 1,
+    /// Desk mode: shared mouse and keyboard, and windows dragged between PCs.
+    Desk = 2,
     /// Windows screen layout and display selection.
-    Displays = 2,
+    Displays = 3,
     /// Sharing, video, viewer and startup options.
-    Settings = 3,
+    Settings = 4,
 }
 
 impl Page {
     /// All pages in sidebar order.
-    pub const ALL: [Page; 4] = [Page::Share, Page::Connect, Page::Displays, Page::Settings];
+    pub const ALL: [Page; 5] = [
+        Page::Share,
+        Page::Connect,
+        Page::Desk,
+        Page::Displays,
+        Page::Settings,
+    ];
 
     /// Sidebar label.
     pub fn title(self) -> &'static str {
         match self {
             Page::Share => "Share",
             Page::Connect => "Connect",
+            Page::Desk => "Desk",
             Page::Displays => "Displays",
             Page::Settings => "Settings",
         }
@@ -145,6 +157,9 @@ impl Page {
         match self {
             Page::Share => "Let another PC see and control this PC.",
             Page::Connect => "View and control another PC in its own window.",
+            Page::Desk => {
+                "Share one mouse and keyboard with another PC and drag windows between them."
+            }
             Page::Displays => "This is how Windows arranges your screens. Pick the one to share.",
             Page::Settings => "Sharing, video, viewer and startup options.",
         }
@@ -155,8 +170,9 @@ impl Page {
         match index {
             0 => Some(Page::Share),
             1 => Some(Page::Connect),
-            2 => Some(Page::Displays),
-            3 => Some(Page::Settings),
+            2 => Some(Page::Desk),
+            3 => Some(Page::Displays),
+            4 => Some(Page::Settings),
             _ => None,
         }
     }
@@ -191,6 +207,9 @@ pub(crate) enum Target {
     SegmentMaxSize(usize),
     DisplayTile(usize),
     DisplayShareButton,
+    DeskShareToggle,
+    DeskConnectToggle,
+    SegmentDeskEdge(usize),
 }
 
 /// Keyboard focus: a page control, a text field, or nothing.
@@ -326,6 +345,147 @@ pub(crate) struct HostUi {
     pub seen_version: u64,
 }
 
+/// Which side of desk mode a running task is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeskRole {
+    /// This PC shares its mouse and keyboard.
+    Host,
+    /// This PC uses the other PC's mouse and keyboard.
+    Client,
+}
+
+/// What a desk mode task is doing right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeskPhase {
+    Stopped,
+    Starting,
+    Listening { address: String },
+    Connected { name: String, peer: String },
+    RemoteControl,
+    LocalControl,
+    Disconnected,
+    Failed { error: String },
+}
+
+/// Shared desk mode state updated by desk events and read by the UI.
+#[derive(Clone, Debug)]
+pub(crate) struct DeskLive {
+    pub role: DeskRole,
+    pub phase: DeskPhase,
+    pub addr: Option<String>,
+    pub edge: Edge,
+    pub last_error: Option<String>,
+    pub notice: Option<Notice>,
+    pub version: u64,
+}
+
+impl DeskLive {
+    fn new(role: DeskRole) -> Self {
+        DeskLive {
+            role,
+            phase: DeskPhase::Stopped,
+            addr: None,
+            edge: Edge::Right,
+            last_error: None,
+            notice: None,
+            version: 0,
+        }
+    }
+
+    fn apply(&mut self, event: DeskEvent) {
+        match event {
+            DeskEvent::Listening { address, edge, .. } => {
+                self.addr = Some(address.clone());
+                self.edge = edge;
+                self.phase = DeskPhase::Listening { address };
+                self.last_error = None;
+            }
+            DeskEvent::Connected { name, peer } => {
+                self.last_error = None;
+                self.phase = DeskPhase::Connected { name, peer };
+            }
+            DeskEvent::ControlEntered => self.phase = DeskPhase::RemoteControl,
+            DeskEvent::ControlReturned => self.phase = DeskPhase::LocalControl,
+            DeskEvent::WindowSent { title } => {
+                self.notice = Some(Notice::info(format!(
+                    "Handing off \"{title}\" to the other PC..."
+                )));
+            }
+            DeskEvent::WindowReceived { title } => {
+                self.notice = Some(Notice::info(format!(
+                    "Window \"{title}\" received. Drag it to your screen edge to send it back."
+                )));
+            }
+            DeskEvent::WindowReturned { title } => {
+                self.notice = Some(Notice::info(format!("Window \"{title}\" returned.")));
+            }
+            DeskEvent::Disconnected => self.phase = DeskPhase::Disconnected,
+            DeskEvent::Error(error) => {
+                self.last_error = Some(error.clone());
+                self.notice = Some(Notice::error(error));
+            }
+            DeskEvent::Stopped => self.phase = DeskPhase::Stopped,
+        }
+    }
+
+    /// One-line status for the Desk page.
+    pub(crate) fn status_line(&self) -> String {
+        match (&self.role, &self.phase) {
+            (DeskRole::Host, DeskPhase::Stopped) => "Not sharing.".into(),
+            (DeskRole::Client, DeskPhase::Stopped) => "Not connected.".into(),
+            (_, DeskPhase::Starting) => match self.role {
+                DeskRole::Host => "Starting...".into(),
+                DeskRole::Client => "Connecting...".into(),
+            },
+            (_, DeskPhase::Listening { address }) => {
+                format!("Listening on {address}; waiting for the other PC.")
+            }
+            (DeskRole::Host, DeskPhase::Connected { name, .. }) => {
+                format!("\"{name}\" is connected.")
+            }
+            (DeskRole::Client, DeskPhase::Connected { name, .. }) => {
+                format!("Connected to \"{name}\".")
+            }
+            (DeskRole::Host, DeskPhase::RemoteControl) => {
+                "The other PC has your mouse and keyboard.".into()
+            }
+            (DeskRole::Client, DeskPhase::RemoteControl) => {
+                "Your mouse and keyboard control the other PC.".into()
+            }
+            (DeskRole::Host, DeskPhase::LocalControl) => "Control is back on this PC.".into(),
+            (DeskRole::Client, DeskPhase::LocalControl) => {
+                "Control is back on the other PC.".into()
+            }
+            (DeskRole::Host, DeskPhase::Disconnected) => {
+                "The other PC disconnected. Waiting for it again.".into()
+            }
+            (DeskRole::Client, DeskPhase::Disconnected) => "Connection lost. Retrying...".into(),
+            (_, DeskPhase::Failed { error }) => format!("Stopped: {error}"),
+        }
+    }
+}
+
+/// Background desk mode task and its shared status.
+pub(crate) struct DeskUi {
+    pub edge: Edge,
+    pub handle: Option<JoinHandle<Result<(), String>>>,
+    pub stop: Option<Arc<AtomicBool>>,
+    pub live: Arc<Mutex<DeskLive>>,
+    pub seen_version: u64,
+}
+
+impl DeskUi {
+    pub(crate) fn new() -> Self {
+        DeskUi {
+            edge: Edge::Right,
+            handle: None,
+            stop: None,
+            live: Arc::new(Mutex::new(DeskLive::new(DeskRole::Host))),
+            seen_version: 0,
+        }
+    }
+}
+
 /// Everything the app window knows and draws.
 pub(crate) struct AppState {
     pub page: Page,
@@ -340,7 +500,7 @@ pub(crate) struct AppState {
     pub hot: Option<Target>,
     pub pressed: Option<Target>,
     pub focus: Focus,
-    pub fields: [TextField; 3],
+    pub fields: [TextField; 5],
     pub field_drag: Option<FieldId>,
     pub caret_blink_on: bool,
     pub notice: Option<Notice>,
@@ -353,6 +513,7 @@ pub(crate) struct AppState {
     pub displays: Vec<DisplayInfo>,
     pub displays_error: Option<String>,
     pub host: HostUi,
+    pub desk: DeskUi,
     /// The viewer runs in its own process (`rustunion view ...`); the viewer window library needs
     /// the main thread of a process.
     pub viewer_handle: Option<Child>,
@@ -377,6 +538,18 @@ impl AppState {
 
     pub(crate) fn viewer_running(&self) -> bool {
         self.viewer_handle.is_some()
+    }
+
+    pub(crate) fn desk_running(&self) -> bool {
+        self.desk.handle.is_some()
+    }
+
+    pub(crate) fn desk_snapshot(&self) -> DeskLive {
+        self.desk
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn selected_display_index(&self) -> Option<usize> {
@@ -795,6 +968,170 @@ fn stop_sharing(state: &mut AppState) {
     }
 }
 
+fn start_desk_host(state: &mut AppState) {
+    if state.desk.handle.is_some() {
+        return;
+    }
+    let edge = state.desk.edge;
+    let options = DeskHostOptions {
+        bind: if state.settings.allow_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        },
+        port: DESK_DEFAULT_PORT,
+        edge,
+        code: None,
+        name: None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let live = Arc::new(Mutex::new(DeskLive::new(DeskRole::Host)));
+    {
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        guard.edge = edge;
+        guard.phase = DeskPhase::Starting;
+        guard.version = 1;
+    }
+    let live_thread = Arc::clone(&live);
+    let spawned = thread::Builder::new()
+        .name("rustunion-desk".into())
+        .spawn(move || {
+            let live_cb = Arc::clone(&live_thread);
+            let callback = Box::new(move |event: DeskEvent| {
+                let mut guard = live_cb.lock().unwrap_or_else(|e| e.into_inner());
+                guard.apply(event);
+                guard.version = guard.version.wrapping_add(1);
+            });
+            let result = crate::desk_win::run_desk_host_controlled(options, stop_thread, callback);
+            if let Err(error) = &result {
+                let mut guard = live_thread.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_error = Some(error.clone());
+                guard.phase = DeskPhase::Failed {
+                    error: error.clone(),
+                };
+                guard.version = guard.version.wrapping_add(1);
+            }
+            result
+        });
+    match spawned {
+        Ok(handle) => {
+            state.desk.handle = Some(handle);
+            state.desk.stop = Some(stop);
+            state.desk.live = live;
+            state.desk.seen_version = 1;
+            state.notice = Some(Notice::info(
+                "Desk mode: sharing this PC's mouse and keyboard.",
+            ));
+        }
+        Err(error) => {
+            state.notice = Some(Notice::error(format!("Could not start desk mode: {error}")));
+        }
+    }
+}
+
+fn start_desk_client(state: &mut AppState) {
+    if state.desk.handle.is_some() {
+        return;
+    }
+    let raw_address = state.field(FieldId::DeskAddress).text().trim().to_string();
+    if raw_address.is_empty() {
+        state.notice = Some(Notice::error(
+            "Enter the address of the PC that shares its mouse and keyboard.",
+        ));
+        state.focus = Focus::Field(FieldId::DeskAddress);
+        return;
+    }
+    if raw_address.chars().any(char::is_whitespace) {
+        state.notice = Some(Notice::error("The address must not contain spaces."));
+        state.focus = Focus::Field(FieldId::DeskAddress);
+        return;
+    }
+    let raw_code = state.field(FieldId::DeskCode).text();
+    let code = if raw_code.trim().is_empty() {
+        None
+    } else {
+        match normalize_code(&raw_code) {
+            Ok(canonical) => Some(display_code(&canonical)),
+            Err(error) => {
+                state.notice = Some(Notice::error(format!("Invalid pairing code: {error}")));
+                state.focus = Focus::Field(FieldId::DeskCode);
+                return;
+            }
+        }
+    };
+    let options = DeskClientOptions {
+        address: raw_address,
+        code,
+        reconnect: true,
+        name: None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let live = Arc::new(Mutex::new(DeskLive::new(DeskRole::Client)));
+    {
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        guard.edge = state.desk.edge;
+        guard.phase = DeskPhase::Starting;
+        guard.version = 1;
+    }
+    let live_thread = Arc::clone(&live);
+    let spawned = thread::Builder::new()
+        .name("rustunion-desk".into())
+        .spawn(move || {
+            let live_cb = Arc::clone(&live_thread);
+            let callback = Box::new(move |event: DeskEvent| {
+                let mut guard = live_cb.lock().unwrap_or_else(|e| e.into_inner());
+                guard.apply(event);
+                guard.version = guard.version.wrapping_add(1);
+            });
+            let result =
+                crate::desk_win::run_desk_client_controlled(options, stop_thread, callback);
+            if let Err(error) = &result {
+                let mut guard = live_thread.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_error = Some(error.clone());
+                guard.phase = DeskPhase::Failed {
+                    error: error.clone(),
+                };
+                guard.version = guard.version.wrapping_add(1);
+            }
+            result
+        });
+    match spawned {
+        Ok(handle) => {
+            state.desk.handle = Some(handle);
+            state.desk.stop = Some(stop);
+            state.desk.live = live;
+            state.desk.seen_version = 1;
+            state.notice = Some(Notice::info("Desk mode: connecting..."));
+        }
+        Err(error) => {
+            state.notice = Some(Notice::error(format!("Could not start desk mode: {error}")));
+        }
+    }
+}
+
+fn stop_desk(state: &mut AppState) {
+    if let Some(stop) = &state.desk.stop {
+        stop.store(true, Ordering::Release);
+        state.notice = Some(Notice::info("Stopping desk mode..."));
+    }
+}
+
+fn toggle_desk(state: &mut AppState, role: DeskRole) {
+    if state.desk_running() {
+        if state.desk_snapshot().role == role {
+            stop_desk(state);
+        } else {
+            state.notice = Some(Notice::info("Stop the running desk mode first."));
+        }
+    } else if role == DeskRole::Host {
+        start_desk_host(state);
+    } else {
+        start_desk_client(state);
+    }
+}
+
 fn copy_to_clipboard(hwnd: HWND, state: &mut AppState, text: &str, what: &str) {
     if crate::uikit::clipboard_set_text(hwnd, text) {
         state.notice = Some(Notice::info(format!("{what} copied.")));
@@ -920,6 +1257,20 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
             copy_to_clipboard(hwnd, state, &address, "Address");
         }
         Target::Connect => connect_viewer(state),
+        Target::DeskShareToggle => toggle_desk(state, DeskRole::Host),
+        Target::DeskConnectToggle => toggle_desk(state, DeskRole::Client),
+        Target::SegmentDeskEdge(index) => {
+            if let Some(&edge) = Edge::ALL.get(index)
+                && state.desk.edge != edge
+            {
+                if state.desk_running() {
+                    state.notice = Some(Notice::info("Stop desk mode before changing the edge."));
+                } else {
+                    state.desk.edge = edge;
+                    state.notice = None;
+                }
+            }
+        }
         Target::Field(_) => {}
         Target::Toggle(toggle) => toggle_setting(state, toggle),
         Target::SegmentFps(index) => {
@@ -1027,6 +1378,15 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             order.push(Focus::Field(FieldId::Code));
             order.push(Focus::Target(Target::Toggle(ToggleId::ViewerFullscreen)));
             order.push(Focus::Target(Target::Connect));
+        }
+        Page::Desk => {
+            for index in 0..Edge::ALL.len() {
+                order.push(Focus::Target(Target::SegmentDeskEdge(index)));
+            }
+            order.push(Focus::Target(Target::DeskShareToggle));
+            order.push(Focus::Field(FieldId::DeskAddress));
+            order.push(Focus::Field(FieldId::DeskCode));
+            order.push(Focus::Target(Target::DeskConnectToggle));
         }
         Page::Displays => {
             for index in 0..state.displays.len() {
@@ -1264,6 +1624,8 @@ fn handle_field_key(hwnd: HWND, state: &mut AppState, vk: u16, lparam: LPARAM) -
                     invalidate(hwnd);
                 } else if state.page == Page::Connect {
                     activate(state, hwnd, Target::Connect);
+                } else if state.page == Page::Desk {
+                    activate(state, hwnd, Target::DeskConnectToggle);
                 }
             }
             return true;
@@ -1387,6 +1749,42 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
         let live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
         if live.version != state.host.seen_version {
             state.host.seen_version = live.version;
+            dirty = true;
+        }
+    }
+    if state
+        .desk
+        .handle
+        .as_ref()
+        .is_some_and(|handle| handle.is_finished())
+        && let Some(handle) = state.desk.handle.take()
+    {
+        state.desk.stop = None;
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                {
+                    let mut live = state.desk.live.lock().unwrap_or_else(|e| e.into_inner());
+                    live.phase = DeskPhase::Failed {
+                        error: error.clone(),
+                    };
+                    live.version = live.version.wrapping_add(1);
+                }
+                state.notice = Some(Notice::error(format!("Desk mode stopped: {error}")));
+            }
+            Err(_) => {
+                state.notice = Some(Notice::error("The desk mode task stopped unexpectedly."));
+            }
+        }
+        dirty = true;
+    }
+    {
+        let mut live = state.desk.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.version != state.desk.seen_version {
+            state.desk.seen_version = live.version;
+            if let Some(notice) = live.notice.take() {
+                state.notice = Some(notice);
+            }
             dirty = true;
         }
     }
@@ -1888,6 +2286,21 @@ unsafe extern "system" fn app_wndproc(
                 if let Some(stop) = &state.host.stop {
                     stop.store(true, Ordering::Release);
                 }
+                if let Some(stop) = &state.desk.stop {
+                    stop.store(true, Ordering::Release);
+                }
+                // Give desk mode a moment to finish: it releases held keys and restores a
+                // window that is currently handed off to the other PC before the app exits.
+                if let Some(handle) = state.desk.handle.take() {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                    state.desk.stop = None;
+                }
                 // The viewer is a child process; close it together with the app so no viewer
                 // window is left behind for a closed app.
                 if let Some(mut child) = state.viewer_handle.take() {
@@ -1917,6 +2330,9 @@ unsafe extern "system" fn app_wndproc(
                 unsafe {
                     let state = Box::from_raw(boxed);
                     if let Some(stop) = &state.host.stop {
+                        stop.store(true, Ordering::Release);
+                    }
+                    if let Some(stop) = &state.desk.stop {
                         stop.store(true, Ordering::Release);
                     }
                     drop(state);
@@ -2169,6 +2585,8 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
             TextField::default(),
             TextField::default(),
             TextField::default(),
+            TextField::default(),
+            TextField::default(),
         ],
         field_drag: None,
         caret_blink_on: true,
@@ -2187,6 +2605,7 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
             live: Arc::new(Mutex::new(HostLive::new())),
             seen_version: 0,
         },
+        desk: DeskUi::new(),
         viewer_handle: None,
         autostart_active: false,
         autostart_error: None,
@@ -2201,6 +2620,7 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         Ok(Some(profile)) => {
             state.field_mut(FieldId::Address).set_text(&profile.address);
             state.field_mut(FieldId::Code).set_text(&profile.code);
+            state.field_mut(FieldId::DeskCode).set_text(&profile.code);
         }
         Ok(None) => {}
         Err(error) => {
@@ -2282,7 +2702,52 @@ mod tests {
         for page in Page::ALL {
             assert_eq!(Page::from_index(page as usize), Some(page));
         }
-        assert_eq!(Page::from_index(4), None);
+        assert_eq!(Page::from_index(5), None);
+    }
+
+    #[test]
+    fn desk_live_tracks_phases() {
+        let mut live = DeskLive::new(DeskRole::Host);
+        assert_eq!(live.phase, DeskPhase::Stopped);
+        assert_eq!(live.status_line(), "Not sharing.");
+        live.apply(DeskEvent::Listening {
+            address: "0.0.0.0:4260".into(),
+            edge: Edge::Right,
+            code: "CODE".into(),
+        });
+        assert_eq!(
+            live.phase,
+            DeskPhase::Listening {
+                address: "0.0.0.0:4260".into()
+            }
+        );
+        live.apply(DeskEvent::Connected {
+            name: "Stue-PC".into(),
+            peer: "192.168.1.9:51000".into(),
+        });
+        assert_eq!(live.status_line(), "\"Stue-PC\" is connected.");
+        live.apply(DeskEvent::ControlEntered);
+        assert_eq!(live.phase, DeskPhase::RemoteControl);
+        live.apply(DeskEvent::WindowSent {
+            title: "Notepad".into(),
+        });
+        assert!(live.notice.is_some());
+        live.apply(DeskEvent::WindowReturned {
+            title: "Notepad".into(),
+        });
+        live.apply(DeskEvent::ControlReturned);
+        assert_eq!(live.phase, DeskPhase::LocalControl);
+        live.apply(DeskEvent::Disconnected);
+        assert_eq!(live.phase, DeskPhase::Disconnected);
+        live.apply(DeskEvent::Stopped);
+        assert_eq!(live.phase, DeskPhase::Stopped);
+        let mut client = DeskLive::new(DeskRole::Client);
+        assert_eq!(client.status_line(), "Not connected.");
+        client.apply(DeskEvent::ControlEntered);
+        assert_eq!(
+            client.status_line(),
+            "Your mouse and keyboard control the other PC."
+        );
     }
 
     #[test]
@@ -2353,6 +2818,8 @@ mod tests {
                 TextField::default(),
                 TextField::default(),
                 TextField::default(),
+                TextField::default(),
+                TextField::default(),
             ],
             field_drag: None,
             caret_blink_on: true,
@@ -2371,6 +2838,7 @@ mod tests {
                 live: Arc::new(Mutex::new(HostLive::new())),
                 seen_version: 0,
             },
+            desk: DeskUi::new(),
             viewer_handle: None,
             autostart_active: false,
             autostart_error: None,

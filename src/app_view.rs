@@ -8,7 +8,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{HDC, IntersectClipRect, RestoreDC, SaveDC};
 use windows::core::{PCWSTR, w};
 
-use crate::app_ui::{AppState, Focus, HostPhase, Page, Target, ToggleId, VISIBLE_SOURCE_ROWS};
+use crate::app_ui::{
+    AppState, DeskRole, Focus, HostPhase, Page, Target, ToggleId, VISIBLE_SOURCE_ROWS,
+};
+use crate::desk::Edge;
 use crate::displays::fit_layout;
 use crate::host::SourceKind;
 use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES};
@@ -109,6 +112,41 @@ fn max_size_segment_rect(l: Layout, index: usize) -> RECT {
     l.rect((604 + index as i32 * 79, 280, 73, 30))
 }
 
+const DESK_EDGE_CHOICES: [(&str, Edge); 4] = [
+    ("Left", Edge::Left),
+    ("Right", Edge::Right),
+    ("Top", Edge::Top),
+    ("Bottom", Edge::Bottom),
+];
+
+fn desk_share_card(l: Layout) -> RECT {
+    l.rect((228, 96, 704, 196))
+}
+
+fn desk_connect_card(l: Layout) -> RECT {
+    l.rect((228, 306, 704, 214))
+}
+
+fn desk_edge_rect(l: Layout, index: usize) -> RECT {
+    l.rect((246 + index as i32 * 76, 194, 70, 30))
+}
+
+fn desk_share_button_rect(l: Layout) -> RECT {
+    l.rect((778, 186, 136, 36))
+}
+
+fn desk_address_field_rect(l: Layout) -> RECT {
+    l.rect((246, 398, 240, 36))
+}
+
+fn desk_code_field_rect(l: Layout) -> RECT {
+    l.rect((498, 398, 270, 36))
+}
+
+fn desk_connect_button_rect(l: Layout) -> RECT {
+    l.rect((782, 398, 132, 36))
+}
+
 fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
     if state.displays.is_empty() {
         return Vec::new();
@@ -159,6 +197,18 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                 Target::Toggle(ToggleId::ViewerFullscreen),
             ));
             out.push((connect_button_rect(l), Target::Connect));
+        }
+        Page::Desk => {
+            for index in 0..DESK_EDGE_CHOICES.len() {
+                out.push((desk_edge_rect(l, index), Target::SegmentDeskEdge(index)));
+            }
+            out.push((desk_share_button_rect(l), Target::DeskShareToggle));
+            out.push((
+                desk_address_field_rect(l),
+                Target::Field(FieldId::DeskAddress),
+            ));
+            out.push((desk_code_field_rect(l), Target::Field(FieldId::DeskCode)));
+            out.push((desk_connect_button_rect(l), Target::DeskConnectToggle));
         }
         Page::Displays => {
             for (index, rect) in display_tiles(state, l).into_iter().enumerate() {
@@ -212,7 +262,11 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
 // ───────────────────────────── text fields ─────────────────────────────
 
 fn field_face(id: FieldId) -> PCWSTR {
-    if id == FieldId::Code { CONSOLAS } else { SEGOE }
+    if matches!(id, FieldId::Code | FieldId::DeskCode) {
+        CONSOLAS
+    } else {
+        SEGOE
+    }
 }
 
 /// Width of field text in physical pixels at the field font.
@@ -435,6 +489,27 @@ fn icon_layout(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Found
     );
 }
 
+fn icon_desk(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 0, 2, 9, 8),
+        size / 9,
+        color,
+        width,
+    );
+    stroke_round(
+        hdc,
+        icon_rect(x, y, size, 8, 7, 9, 8),
+        size / 9,
+        color,
+        width,
+    );
+    let (x0, y0) = (icon_x(x, size, 2), icon_x(y, size, 15));
+    let (x1, y1) = (icon_x(x, size, 15), icon_x(y, size, 15));
+    draw_line(hdc, x0, y0, x1, y1, color, width);
+}
+
 fn icon_sliders(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
     let width = icon_stroke(size);
     for line_y in [4, 9, 14] {
@@ -503,6 +578,7 @@ fn page_icon(
     match page {
         Page::Share => icon_monitor(hdc, x, y, size, color),
         Page::Connect => icon_arrow(hdc, x, y, size, color),
+        Page::Desk => icon_desk(hdc, x, y, size, color),
         Page::Displays => icon_layout(hdc, x, y, size, color),
         Page::Settings => icon_sliders(hdc, x, y, size, color),
     }
@@ -916,7 +992,8 @@ fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
     );
     let sharing = state.host_running();
     let viewer = state.viewer_running();
-    let dot_color = if sharing { SUCCESS } else { MUTED_DOT };
+    let desk = state.desk_running();
+    let dot_color = if sharing || desk { SUCCESS } else { MUTED_DOT };
     let dot = l.rect((24, 0, 8, 8));
     let dot_rect = RECT {
         left: dot.left,
@@ -925,11 +1002,15 @@ fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
         bottom: separator_y + l.px(27),
     };
     fill_ellipse(hdc, dot_rect, dot_color);
-    let status = match (sharing, viewer) {
-        (true, true) => "Sharing · Viewer open",
-        (true, false) => "Sharing is on",
-        (false, true) => "Viewer is open",
-        (false, false) => "Not sharing",
+    let status = if desk {
+        "Desk mode is on"
+    } else {
+        match (sharing, viewer) {
+            (true, true) => "Sharing · Viewer open",
+            (true, false) => "Sharing is on",
+            (false, true) => "Viewer is open",
+            (false, false) => "Not sharing",
+        }
     };
     draw_text(
         hdc,
@@ -1681,6 +1762,259 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
     }
 }
 
+// ───────────────────────────── Desk page ─────────────────────────────
+
+fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
+    let live = state.desk_snapshot();
+    let running = state.desk_running();
+    let host_active = running && live.role == DeskRole::Host;
+    let client_active = running && live.role == DeskRole::Client;
+
+    // Sharing card.
+    let card = desk_share_card(l);
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Share this PC's mouse and keyboard",
+        14,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((246, 110, 480, 20)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "When the pointer leaves this PC at the chosen edge, the other PC takes over the mouse and keyboard. Drag a window over the edge to send it to the other PC.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 132, 510, 36)),
+        DT_WRAP,
+    );
+    draw_text(
+        hdc,
+        l,
+        "The other PC sits at",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 172, 300, 16)),
+        DT_SINGLE,
+    );
+    for (index, (label, edge)) in DESK_EDGE_CHOICES.iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            desk_edge_rect(l, index),
+            label,
+            state.desk.edge == *edge,
+            Target::SegmentDeskEdge(index),
+        );
+    }
+    let share_button = desk_share_button_rect(l);
+    let share_target = Target::DeskShareToggle;
+    let share_hover = state.hot == Some(share_target) && (!running || host_active);
+    let share_pressed = share_hover && state.pressed == Some(share_target);
+    if host_active {
+        paint_button(
+            hdc,
+            l,
+            share_button,
+            "Stop",
+            ButtonKind::Danger,
+            share_hover,
+            share_pressed,
+        );
+    } else if running {
+        paint_button(
+            hdc,
+            l,
+            share_button,
+            "Share",
+            ButtonKind::Secondary,
+            false,
+            false,
+        );
+    } else {
+        paint_button(
+            hdc,
+            l,
+            share_button,
+            "Share",
+            ButtonKind::Primary,
+            share_hover,
+            share_pressed,
+        );
+    }
+    paint_focus_ring(hdc, l, state, share_target, share_button, l.px(8));
+    let host_status = if live.role == DeskRole::Host {
+        live.status_line()
+    } else {
+        "Not sharing.".into()
+    };
+    draw_text(
+        hdc,
+        l,
+        &host_status,
+        12,
+        500,
+        SEGOE,
+        if host_active { ACCENT } else { TEXT_SECONDARY },
+        l.rect((246, 236, 620, 18)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        &format!("Pairing code: {}", state.code),
+        12,
+        400,
+        CONSOLAS,
+        TEXT_MUTED,
+        l.rect((246, 258, 620, 18)),
+        DT_SINGLE,
+    );
+
+    // Connect card.
+    let card = desk_connect_card(l);
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Use another PC's mouse and keyboard",
+        14,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((246, 320, 480, 20)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Connect to the PC that shares. Drag a handed-off window to your screen edge to send it back.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 342, 660, 20)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Address",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((246, 378, 200, 16)),
+        DT_SINGLE,
+    );
+    paint_field(
+        hdc,
+        state,
+        l,
+        FieldId::DeskAddress,
+        desk_address_field_rect(l),
+        "192.168.1.20",
+        false,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Pairing code",
+        12,
+        600,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((498, 378, 200, 16)),
+        DT_SINGLE,
+    );
+    paint_field(
+        hdc,
+        state,
+        l,
+        FieldId::DeskCode,
+        desk_code_field_rect(l),
+        "Saved code",
+        false,
+    );
+    let connect_button = desk_connect_button_rect(l);
+    let connect_target = Target::DeskConnectToggle;
+    let connect_hover = state.hot == Some(connect_target) && (!running || client_active);
+    let connect_pressed = connect_hover && state.pressed == Some(connect_target);
+    if client_active {
+        paint_button(
+            hdc,
+            l,
+            connect_button,
+            "Stop",
+            ButtonKind::Danger,
+            connect_hover,
+            connect_pressed,
+        );
+    } else if running {
+        paint_button(
+            hdc,
+            l,
+            connect_button,
+            "Connect",
+            ButtonKind::Secondary,
+            false,
+            false,
+        );
+    } else {
+        paint_button(
+            hdc,
+            l,
+            connect_button,
+            "Connect",
+            ButtonKind::Primary,
+            connect_hover,
+            connect_pressed,
+        );
+    }
+    paint_focus_ring(hdc, l, state, connect_target, connect_button, l.px(8));
+    let client_status = if live.role == DeskRole::Client {
+        live.status_line()
+    } else {
+        "Not connected.".into()
+    };
+    draw_text(
+        hdc,
+        l,
+        &client_status,
+        12,
+        500,
+        SEGOE,
+        if client_active {
+            ACCENT
+        } else {
+            TEXT_SECONDARY
+        },
+        l.rect((246, 446, 660, 18)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Ctrl+Alt+Q on the sharing PC ends control at once. Only one desk mode can run at a time.",
+        12,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((246, 474, 660, 34)),
+        DT_WRAP,
+    );
+}
+
 // ───────────────────────────── Displays page ─────────────────────────────
 
 fn paint_displays(hdc: HDC, state: &AppState, l: Layout) {
@@ -2217,6 +2551,7 @@ pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
     match state.page {
         Page::Share => paint_share(hdc, state, l),
         Page::Connect => paint_connect(hdc, state, l),
+        Page::Desk => paint_desk(hdc, state, l),
         Page::Displays => paint_displays(hdc, state, l),
         Page::Settings => paint_settings(hdc, state, l),
     }

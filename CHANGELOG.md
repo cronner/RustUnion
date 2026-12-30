@@ -9,6 +9,69 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2026.12.1] - 2026-12-29
+
+### Added
+
+- **Desk mode (software KVM):** share one physical mouse and keyboard between two PCs.
+  `rustunion desk share [--bind 0.0.0.0] [--port 4260] [--edge left|right|top|bottom]`
+  listens on TCP 4260 with the existing Noise handshake and pairing code;
+  `rustunion desk connect HOST[:PORT]` uses the other PC's mouse and keyboard. The sharing
+  PC's low-level hooks detect the pointer leaving the chosen edge, park the cursor in the
+  middle of the display and send relative motion, buttons, wheel and scan-code keys over the
+  encrypted link. The other PC injects them with `SendInput`, warps the cursor inside its
+  barrier edge, and returns control when the pointer touches that edge again or when
+  `Ctrl+Alt+Q` is pressed on the sharing PC. Held keys and buttons are released on every
+  leave, disconnect and blocked `SendInput`.
+- **Drag windows between PCs (Desk mode):** a left-button drag that starts on a window title
+  bar and crosses the edge hides the window on the sharing PC (alpha-0 layered window, kept
+  topmost and still captured), streams it through a temporary one-shot host on a free port,
+  and opens a normal RustUnion viewer on the other PC near its edge. Remote input lands in
+  the hidden window. Dragging that viewer window to the edge (or closing it) stops the
+  stream and puts the original window back on the sharing PC at the dragged height;
+  `Ctrl+Alt+Q`, disconnects, **Stop** and closing the app window (it waits up to 3 seconds for
+  the restore) restore it too; killing the process outright cannot. The temporary stream is
+  loopback-only when the desk host is loopback-only. Only one window is handed off at a
+  time.
+- **New viewer options** `--position X,Y` and `--size WIDTHxHEIGHT` (physical pixels) for the
+  initial viewer window; used for handed-off windows and also usable from the command line.
+- **Desk page in the app:** fifth sidebar page with the edge choice and **Share** button, the
+  desk status and pairing code, address and pairing code fields with **Connect**, and
+  **Stop** while a desk task runs. The sidebar shows `Desk mode is on`.
+- **`src/desk.rs`** (cross-platform): desk message encode/decode with validation and limits,
+  edge-crossing geometry, cursor parking/return/warp points, window placement and return
+  position, `DeskEvent`s, and unit tests.
+- **`src/desk_win.rs`** (Windows): low-level mouse/keyboard hook thread, `SendInput`
+  emulator with held-key release, encrypted desk host/client sessions with keepalives,
+  temporary window-stream host, window hide/restore, foreground helper, address parsing and
+  loopback link tests.
+
+### Changed
+
+- `Page` indices shift: Desk is page 2, Displays is 3 and Settings is 4; `settings` still
+  opens Settings through `Page::Settings`. The app window now has five pages and the text
+  field model has five fields (two for the Desk page).
+- README, `docs/guide.md` and `AGENTS.md` describe desk mode, its options, limits and the
+  RustDesk license assessment.
+
+### Notes
+
+- **RustDesk:** no code was taken from RustDesk. Its repository `LICENCE` file is the GNU
+  Affero General Public License v3.0; RustUnion is GPL-3.0-or-later. AGPL-3.0 code can be
+  combined with GPLv3 through AGPLv3/GPLv3 section 13, but the combined work would then be
+  under AGPL-3.0's network source-offer obligation, so RustDesk code was deliberately not
+  copied. RustDesk is also a remote-desktop product without seamless mouse/keyboard sharing
+  or dragging windows between computers, so its code would not supply those features anyway.
+  The desk mode code follows RustUnion's own earlier `deskunion-window` lineage and the
+  DeskUnion (GPL-3.0-or-later) hook flow, with attribution in the source and docs.
+- Verified on one Windows 11 PC (150% scaling): 101 unit tests, clippy with `-D warnings` and
+  the release build; the Desk page was opened at runtime and **Share**/**Stop** opened and
+  closed a listener on `0.0.0.0:4260` from the app; `view --position 120,140 --size 700x420`
+  opened a streaming viewer at that outer position with a 700x420 client area; two encrypted
+  desk links over loopback passed (greeting, keepalive, clean stop, wrong code rejected).
+  Not verified: two real PCs with physical mouse/keyboard (edge crossing, injection,
+  `Ctrl+Alt+Q`) and the physical drag of a real window across the edge.
+
 ## [2026.12.0] - 2026-12-29
 
 First date-based release. Content is the same as 0.2.1, with the new version string.
