@@ -12,8 +12,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 #[command(
     name = "rustunion",
     version,
-    about = "Standalone Windows remote desktop: share or control a screen over an encrypted connection",
-    after_help = "Run without a command to open the RustUnion app window (Share, Connect, Displays and Settings)."
+    about = "Windows remote desktop and mouse & keyboard sharing over encrypted connections",
+    after_help = "Run without a command to open the RustUnion app window: Remote desktop (Share, Connect, Displays), Mouse & keyboard (Share input, Use input) and Settings."
 )]
 struct Cli {
     #[command(subcommand)]

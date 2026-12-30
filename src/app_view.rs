@@ -10,6 +10,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::app_ui::{
     AppState, DeskRole, Focus, HostPhase, Page, Target, ToggleId, VISIBLE_SOURCE_ROWS,
+    desk_status_summary, remote_status_summary,
 };
 use crate::desk::Edge;
 use crate::displays::fit_layout;
@@ -37,7 +38,15 @@ const MUTED_DOT: windows::Win32::Foundation::COLORREF = rgb(100, 116, 139);
 // ───────────────────────────── geometry ─────────────────────────────
 
 fn nav_rect(l: Layout, page: Page) -> RECT {
-    l.rect((12, 96 + page as i32 * 46, 176, 42))
+    let y = match page {
+        Page::Share => 104,
+        Page::Connect => 150,
+        Page::Displays => 196,
+        Page::ShareInput => 274,
+        Page::UseInput => 320,
+        Page::Settings => 390,
+    };
+    l.rect((12, y, 176, 42))
 }
 
 fn share_button_rect(l: Layout) -> RECT {
@@ -124,35 +133,43 @@ const DESK_EDGE_CHOICES: [(&str, Edge); 4] = [
 ];
 
 fn desk_share_card(l: Layout) -> RECT {
-    l.rect((228, 96, 704, 196))
+    l.rect((228, 96, 704, 300))
 }
 
 fn desk_connect_card(l: Layout) -> RECT {
-    l.rect((228, 306, 704, 214))
+    l.rect((228, 96, 704, 250))
 }
 
 fn desk_edge_rect(l: Layout, index: usize) -> RECT {
-    l.rect((246 + index as i32 * 76, 194, 70, 30))
+    l.rect((246 + index as i32 * 92, 196, 84, 36))
 }
 
 fn desk_share_button_rect(l: Layout) -> RECT {
-    l.rect((778, 186, 136, 36))
+    l.rect((778, 196, 136, 36))
+}
+
+fn desk_allow_row_rect(l: Layout) -> RECT {
+    l.rect((240, 312, 668, 46))
 }
 
 fn desk_address_field_rect(l: Layout) -> RECT {
-    l.rect((246, 398, 170, 36))
+    l.rect((246, 196, 204, 40))
 }
 
 fn desk_find_button_rect(l: Layout) -> RECT {
-    l.rect((422, 398, 68, 36))
+    l.rect((456, 196, 72, 40))
 }
 
 fn desk_code_field_rect(l: Layout) -> RECT {
-    l.rect((498, 398, 270, 36))
+    l.rect((542, 196, 240, 40))
 }
 
 fn desk_connect_button_rect(l: Layout) -> RECT {
-    l.rect((782, 398, 132, 36))
+    l.rect((798, 196, 116, 40))
+}
+
+fn desk_settings_row_rect(l: Layout) -> RECT {
+    l.rect((604, 524, 312, 42))
 }
 
 fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
@@ -207,11 +224,17 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             ));
             out.push((connect_button_rect(l), Target::Connect));
         }
-        Page::Desk => {
+        Page::ShareInput => {
             for index in 0..DESK_EDGE_CHOICES.len() {
                 out.push((desk_edge_rect(l, index), Target::SegmentDeskEdge(index)));
             }
             out.push((desk_share_button_rect(l), Target::DeskShareToggle));
+            out.push((
+                desk_allow_row_rect(l),
+                Target::Toggle(ToggleId::DeskAllowLan),
+            ));
+        }
+        Page::UseInput => {
             out.push((
                 desk_address_field_rect(l),
                 Target::Field(FieldId::DeskAddress),
@@ -263,6 +286,10 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             out.push((
                 viewer_row_rect(l, 1),
                 Target::Toggle(ToggleId::SoftwareDecoder),
+            ));
+            out.push((
+                desk_settings_row_rect(l),
+                Target::Toggle(ToggleId::DeskAllowLan),
             ));
         }
     }
@@ -499,25 +526,34 @@ fn icon_layout(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Found
     );
 }
 
-fn icon_desk(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+fn icon_keyboard(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
     let width = icon_stroke(size);
     stroke_round(
         hdc,
-        icon_rect(x, y, size, 0, 2, 9, 8),
+        icon_rect(x, y, size, 1, 4, 16, 10),
         size / 9,
         color,
         width,
     );
+    for (col, row) in [(4, 8), (8, 8), (12, 8), (4, 11), (12, 11)] {
+        fill_ellipse(hdc, icon_rect(x, y, size, col, row, 2, 2), color);
+    }
+    fill_rect(hdc, icon_rect(x, y, size, 7, 11, 4, 2), color);
+}
+
+fn icon_mouse(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
+    let width = icon_stroke(size);
     stroke_round(
         hdc,
-        icon_rect(x, y, size, 8, 7, 9, 8),
-        size / 9,
+        icon_rect(x, y, size, 4, 1, 9, 15),
+        size / 4,
         color,
         width,
     );
-    let (x0, y0) = (icon_x(x, size, 2), icon_x(y, size, 15));
-    let (x1, y1) = (icon_x(x, size, 15), icon_x(y, size, 15));
+    let (x0, y0) = (icon_x(x, size, 5), icon_x(y, size, 6));
+    let (x1, y1) = (icon_x(x, size, 12), icon_x(y, size, 6));
     draw_line(hdc, x0, y0, x1, y1, color, width);
+    fill_rect(hdc, icon_rect(x, y, size, 8, 3, 2, 3), color);
 }
 
 fn icon_sliders(hdc: HDC, x: i32, y: i32, size: i32, color: windows::Win32::Foundation::COLORREF) {
@@ -588,8 +624,9 @@ fn page_icon(
     match page {
         Page::Share => icon_monitor(hdc, x, y, size, color),
         Page::Connect => icon_arrow(hdc, x, y, size, color),
-        Page::Desk => icon_desk(hdc, x, y, size, color),
         Page::Displays => icon_layout(hdc, x, y, size, color),
+        Page::ShareInput => icon_keyboard(hdc, x, y, size, color),
+        Page::UseInput => icon_mouse(hdc, x, y, size, color),
         Page::Settings => icon_sliders(hdc, x, y, size, color),
     }
 }
@@ -915,20 +952,36 @@ fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_PRIMARY,
-        l.rect((58, 21, 132, 22)),
+        l.rect((58, 21, 138, 22)),
         DT_SINGLE,
     );
     draw_text(
         hdc,
         l,
-        "Remote desktop",
+        "Remote desktop & desk",
         11,
         400,
         SEGOE,
         TEXT_MUTED,
-        l.rect((58, 42, 132, 16)),
+        l.rect((58, 42, 140, 16)),
         DT_SINGLE,
     );
+    // Two groups: remote desktop and mouse & keyboard sharing are separate features.
+    for (label, top) in [("REMOTE DESKTOP", 84), ("MOUSE & KEYBOARD", 254)] {
+        draw_text(
+            hdc,
+            l,
+            label,
+            10,
+            700,
+            SEGOE,
+            TEXT_MUTED,
+            l.rect((30, top, 160, 14)),
+            DT_SINGLE,
+        );
+    }
+    let settings_separator = l.rect((20, 378, 160, 1));
+    fill_rect(hdc, settings_separator, SEPARATOR);
 
     for page in Page::ALL {
         let rect = nav_rect(l, page);
@@ -988,8 +1041,8 @@ fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
         paint_focus_ring(hdc, l, state, target, rect, l.px(8));
     }
 
-    // Bottom status block.
-    let separator_y = height - l.px(100);
+    // Bottom status block: one row per feature so both states stay visible at the same time.
+    let separator_y = height - l.px(104);
     fill_rect(
         hdc,
         RECT {
@@ -1003,41 +1056,46 @@ fn paint_sidebar(hdc: HDC, state: &AppState, l: Layout) {
     let sharing = state.host_running();
     let viewer = state.viewer_running();
     let desk = state.desk_running();
-    let dot_color = if sharing || desk { SUCCESS } else { MUTED_DOT };
-    let dot = l.rect((24, 0, 8, 8));
-    let dot_rect = RECT {
-        left: dot.left,
-        top: separator_y + l.px(19),
-        right: dot.right,
-        bottom: separator_y + l.px(27),
-    };
-    fill_ellipse(hdc, dot_rect, dot_color);
-    let status = if desk {
-        "Desk mode is on"
-    } else {
-        match (sharing, viewer) {
-            (true, true) => "Sharing · Viewer open",
-            (true, false) => "Sharing is on",
-            (false, true) => "Viewer is open",
-            (false, false) => "Not sharing",
-        }
-    };
-    draw_text(
-        hdc,
-        l,
-        status,
-        12,
-        500,
-        SEGOE,
-        TEXT_SECONDARY,
-        RECT {
-            left: l.px(40),
-            top: separator_y + l.px(13),
-            right: l.px(194),
-            bottom: separator_y + l.px(33),
-        },
-        DT_SINGLE,
-    );
+    let desk_role = state.desk_snapshot().role;
+    let rows = [
+        (
+            sharing || viewer,
+            format!("Remote desktop: {}", remote_status_summary(sharing, viewer)),
+        ),
+        (
+            desk,
+            format!("Mouse & keyboard: {}", desk_status_summary(desk, desk_role)),
+        ),
+    ];
+    for (index, (on, text)) in rows.iter().enumerate() {
+        let row_top = separator_y + l.px(8 + index as i32 * 20);
+        fill_ellipse(
+            hdc,
+            RECT {
+                left: l.px(24),
+                top: row_top + l.px(4),
+                right: l.px(32),
+                bottom: row_top + l.px(12),
+            },
+            if *on { SUCCESS } else { MUTED_DOT },
+        );
+        draw_text(
+            hdc,
+            l,
+            text,
+            11,
+            500,
+            SEGOE,
+            TEXT_SECONDARY,
+            RECT {
+                left: l.px(40),
+                top: row_top,
+                right: l.px(198),
+                bottom: row_top + l.px(16),
+            },
+            DT_SINGLE,
+        );
+    }
     draw_text(
         hdc,
         l,
@@ -1786,38 +1844,37 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
     }
 }
 
-// ───────────────────────────── Desk page ─────────────────────────────
+// ───────────────────────────── Share input page ─────────────────────────────
 
-fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
+fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
     let live = state.desk_snapshot();
     let running = state.desk_running();
     let host_active = running && live.role == DeskRole::Host;
     let client_active = running && live.role == DeskRole::Client;
 
-    // Sharing card.
     let card = desk_share_card(l);
     fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
         l,
-        "Share this PC's mouse and keyboard",
-        14,
-        600,
+        "When the pointer leaves at the chosen edge, the other PC takes over the mouse and keyboard.",
+        12,
+        400,
         SEGOE,
-        TEXT_PRIMARY,
-        l.rect((246, 110, 480, 20)),
+        TEXT_SECONDARY,
+        l.rect((246, 114, 660, 18)),
         DT_SINGLE,
     );
     draw_text(
         hdc,
         l,
-        "When the pointer leaves at the chosen edge, the other PC takes over the mouse and keyboard. Copied text is shared both ways; drag a window over the edge to send it.",
+        "Copied text is shared both ways; drag a window over the edge to send it.",
         12,
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 132, 510, 36)),
-        DT_WRAP,
+        l.rect((246, 134, 660, 18)),
+        DT_SINGLE,
     );
     draw_text(
         hdc,
@@ -1827,7 +1884,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 172, 300, 16)),
+        l.rect((246, 170, 300, 16)),
         DT_SINGLE,
     );
     for (index, (label, edge)) in DESK_EDGE_CHOICES.iter().enumerate() {
@@ -1855,7 +1912,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
             share_hover,
             share_pressed,
         );
-    } else if running {
+    } else if client_active {
         paint_button(
             hdc,
             l,
@@ -1879,6 +1936,8 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
     paint_focus_ring(hdc, l, state, share_target, share_button, l.px(8));
     let host_status = if live.role == DeskRole::Host {
         live.status_line()
+    } else if client_active {
+        "Not sharing. Stop Use input before sharing this PC.".into()
     } else {
         "Not sharing.".into()
     };
@@ -1886,11 +1945,11 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         hdc,
         l,
         &host_status,
-        12,
-        500,
+        13,
+        600,
         SEGOE,
         if host_active { ACCENT } else { TEXT_SECONDARY },
-        l.rect((246, 236, 620, 18)),
+        l.rect((246, 250, 660, 20)),
         DT_SINGLE,
     );
     draw_text(
@@ -1901,33 +1960,62 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         400,
         CONSOLAS,
         TEXT_MUTED,
-        l.rect((246, 258, 620, 18)),
+        l.rect((246, 276, 660, 18)),
         DT_SINGLE,
     );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        desk_allow_row_rect(l),
+        "Allow another PC on the network",
+        "Listen on all networks and answer Find. Off listens on this PC only (127.0.0.1).",
+        state.settings.desk_allow_lan,
+        Target::Toggle(ToggleId::DeskAllowLan),
+    );
+    draw_text(
+        hdc,
+        l,
+        "Runs on its own; remote desktop sharing and viewing keep working at the same time.",
+        12,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((246, 368, 660, 18)),
+        DT_SINGLE,
+    );
+}
 
-    // Connect card.
+// ───────────────────────────── Use input page ─────────────────────────────
+
+fn paint_use_input(hdc: HDC, state: &AppState, l: Layout) {
+    let live = state.desk_snapshot();
+    let running = state.desk_running();
+    let host_active = running && live.role == DeskRole::Host;
+    let client_active = running && live.role == DeskRole::Client;
+
     let card = desk_connect_card(l);
     fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
         l,
-        "Use another PC's mouse and keyboard",
-        14,
-        600,
+        "Connect to the PC that shares its mouse and keyboard. Click Find to look on your local network.",
+        12,
+        400,
         SEGOE,
-        TEXT_PRIMARY,
-        l.rect((246, 320, 480, 20)),
+        TEXT_SECONDARY,
+        l.rect((246, 114, 660, 18)),
         DT_SINGLE,
     );
     draw_text(
         hdc,
         l,
-        "Connect to the PC that shares. Drag a handed-off window to your screen edge to send it back.",
+        "Drag a handed-off window to your screen edge to send it back.",
         12,
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 342, 660, 20)),
+        l.rect((246, 134, 660, 18)),
         DT_SINGLE,
     );
     draw_text(
@@ -1938,7 +2026,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 378, 200, 16)),
+        l.rect((246, 174, 200, 16)),
         DT_SINGLE,
     );
     paint_field(
@@ -1972,7 +2060,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((498, 378, 200, 16)),
+        l.rect((542, 174, 200, 16)),
         DT_SINGLE,
     );
     paint_field(
@@ -1998,7 +2086,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
             connect_hover,
             connect_pressed,
         );
-    } else if running {
+    } else if host_active {
         paint_button(
             hdc,
             l,
@@ -2022,6 +2110,8 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
     paint_focus_ring(hdc, l, state, connect_target, connect_button, l.px(8));
     let client_status = if live.role == DeskRole::Client {
         live.status_line()
+    } else if host_active {
+        "Not connected. Stop Share input before using another PC.".into()
     } else {
         "Not connected.".into()
     };
@@ -2029,26 +2119,26 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         hdc,
         l,
         &client_status,
-        12,
-        500,
+        13,
+        600,
         SEGOE,
         if client_active {
             ACCENT
         } else {
             TEXT_SECONDARY
         },
-        l.rect((246, 446, 660, 18)),
+        l.rect((246, 254, 660, 20)),
         DT_SINGLE,
     );
     draw_text(
         hdc,
         l,
-        "Ctrl+Alt+Q on the sharing PC ends control at once. Only one desk mode can run at a time.",
+        "Ctrl+Alt+Q on the sharing PC ends control at once. One mouse & keyboard task runs at a time on this PC; remote desktop sharing and viewing keep working.",
         12,
         400,
         SEGOE,
         TEXT_MUTED,
-        l.rect((246, 474, 660, 34)),
+        l.rect((246, 282, 660, 40)),
         DT_WRAP,
     );
 }
@@ -2302,7 +2392,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "Sharing",
+        "Remote desktop",
         15,
         600,
         SEGOE,
@@ -2567,6 +2657,31 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         state.settings.software_decoder,
         Target::Toggle(ToggleId::SoftwareDecoder),
     );
+
+    // Mouse & keyboard card: its own LAN switch, independent of the remote desktop host.
+    let desk = l.rect((588, 492, 344, 84));
+    fill_round_border(hdc, desk, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Mouse & keyboard",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((604, 502, 300, 20)),
+        DT_SINGLE,
+    );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        desk_settings_row_rect(l),
+        "Allow another PC",
+        "Accept mouse & keyboard links on the local network.",
+        state.settings.desk_allow_lan,
+        Target::Toggle(ToggleId::DeskAllowLan),
+    );
 }
 
 /// Paints the whole app window for `state`.
@@ -2589,8 +2704,9 @@ pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
     match state.page {
         Page::Share => paint_share(hdc, state, l),
         Page::Connect => paint_connect(hdc, state, l),
-        Page::Desk => paint_desk(hdc, state, l),
         Page::Displays => paint_displays(hdc, state, l),
+        Page::ShareInput => paint_share_input(hdc, state, l),
+        Page::UseInput => paint_use_input(hdc, state, l),
         Page::Settings => paint_settings(hdc, state, l),
     }
     paint_footer(hdc, state, l);

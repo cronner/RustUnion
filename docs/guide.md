@@ -7,12 +7,16 @@ drops. Everything is inside the one `rustunion.exe`: screen capture, H.264 encod
 encryption, pairing, the viewer window, input injection, the app window and automatic
 reconnect.
 
-Its encrypted TCP channel (default port 4252) carries video, input and keepalives. **Desk
-mode** adds a second, small encrypted link (default port 4260) that shares one physical
-mouse and keyboard between two PCs and can hand a dragged window from one PC to the other.
-**LAN auto discovery** lets the app and the CLI find sharing PCs on the local network over a
-small UDP broadcast on fixed ports, so the other PC's IP address usually does not have to be
-typed. RustUnion has no external service, no installer and no runtime to install.
+RustUnion has two separate parts that run on their own and can be used at the same time:
+**remote desktop** (share a screen, view and control it) and **mouse & keyboard sharing**
+(share one physical mouse and keyboard between two PCs and hand a dragged window over; the
+app calls it **Share input** and **Use input**, and the CLI calls it desk mode). Its
+encrypted TCP channel (default port 4252) carries video, input and keepalives. **Desk mode**
+adds a second, small encrypted link (default port 4260) that shares one physical mouse and
+keyboard between two PCs and can hand a dragged window from one PC to the other. **LAN auto
+discovery** lets the app and the CLI find sharing PCs on the local network over a small UDP
+broadcast on fixed ports, so the other PC's IP address usually does not have to be typed.
+RustUnion has no external service, no installer and no runtime to install.
 
 ## How it works
 
@@ -62,14 +66,17 @@ flowchart LR
 
 ## Desk mode: shared mouse and keyboard and window handoff
 
-Desk mode turns two PCs into one desk, in the spirit of DeskUnion/Synergy, next to the normal
-remote-desktop viewer:
+Desk mode turns two PCs into one desk, in the spirit of DeskUnion/Synergy. In the app it is
+the **Mouse & keyboard** group: **Share input** on the PC with the physical mouse and
+keyboard, and **Use input** on the other PC. It runs next to the remote desktop part: sharing
+or viewing a screen does not stop or block input sharing, and the other way around. Only one
+mouse & keyboard task at a time runs on a PC (either **Share input** or **Use input**).
 
 - **One physical mouse and keyboard.** On the PC with the real mouse and keyboard, Desk mode
-  (`desk share`, or **Desk → Share** in the app) listens on TCP 4260 with the same Noise
+  (`desk share`, or **Share input → Share** in the app) listens on TCP 4260 with the same Noise
   handshake and pairing code as the streaming host (`host-code.txt`). The other PC connects
-  (`desk connect HOST:PORT`, or **Desk → Connect**) and learns from the greeting which edge of
-  the sharing PC the client sits at; its own barrier is the opposite edge.
+  (`desk connect HOST:PORT`, or **Use input → Connect**) and learns from the greeting which
+  edge of the sharing PC the client sits at; its own barrier is the opposite edge.
 - **Crossing the edge.** Low-level mouse and keyboard hooks (`WH_MOUSE_LL`,
   `WH_KEYBOARD_LL`) on the sharing PC watch the pointer. When it crosses the chosen edge
   (for example the right edge), the cursor is parked in the middle of the display, the
@@ -141,10 +148,11 @@ remote-desktop viewer:
 A PC that shares does not have to be looked up by IP address:
 
 - **Who answers.** `host` and `desk share` start a small responder when their TCP listener is
-  not loopback-only (`--bind 0.0.0.0`, or **Allow other PCs** on in the app). It listens on
-  all IPv4 interfaces on a fixed UDP discovery port: **UDP 4252** for the streaming host
-  (`host`) and **UDP 4260** for desk sharing (`desk share`). A loopback-only listener
-  (`--bind 127.0.0.1` or **Allow other PCs** off) does not answer. The temporary one-shot
+  not loopback-only (`--bind 0.0.0.0`; **Allow other PCs** for the remote desktop host and
+  **Allow another PC on the network** for **Share input** in the app). It listens on all IPv4
+  interfaces on a fixed UDP discovery port: **UDP 4252** for the streaming host (`host`) and
+  **UDP 4260** for desk sharing (`desk share`). A loopback-only listener (`--bind 127.0.0.1`,
+  or the matching app switch off) does not answer. The temporary one-shot
   streaming host that carries a handed-off window (`--once`) never answers either. Both
   discover and share can run on the same PC.
 - **Protocol.** A client sends the datagram `RUSTUNION-DISCOVER 1` to the limited broadcast
@@ -157,8 +165,8 @@ A PC that shares does not have to be looked up by IP address:
   malformed, truncated, with trailing bytes or with an unknown kind or edge is ignored. One
   entry is kept per PC and service. There is no pairing code and no secret in a request or
   reply.
-- **App.** The **Connect** page has a **Find** button next to the host address, and the
-  **Desk** page has one next to the address in **Use another PC's mouse and keyboard**.
+- **App.** The **Connect** page (remote desktop) has a **Find** button next to the host
+  address, and the **Use input** page (mouse & keyboard) has one next to the address field.
   **Find** searches for 1.5 seconds in the background and fills in the address of the found
   PC. With one PC found, the search happens again after 15 seconds; with several PCs, the
   first press fills in the first PC (other PCs before this PC, then by name) and further
@@ -221,11 +229,14 @@ environment variable `RUSTUNION_DATA_DIR`):
 the command line (before the first connection attempt) or when Connect is used in the app.
   Afterwards `rustunion view` without arguments reuses them.
 - `settings.txt` — the app's saved settings as `key=value` lines: `port`, `fps`,
-  `bitrate_mbps`, `max_size`, `allow_lan`, `remote_input`, `show_cursor`,
-  `software_encoder`, `software_decoder`, `viewer_fullscreen` and `last_source` (the last
-  shared display, `monitor:<n>`; windows cannot be addressed after a reboot). Deleted or
-  missing values fall back to defaults (port 4252, 30 fps, 8 Mbit/s, 1920x1080, LAN, remote
-  input and cursor on, software encoder/decoder off, `last_source=monitor:0`).
+  `bitrate_mbps`, `max_size`, `allow_lan` (remote desktop host), `desk_allow_lan` (mouse &
+  keyboard host on **Share input**), `remote_input`, `show_cursor`, `software_encoder`,
+  `software_decoder`, `viewer_fullscreen` and `last_source` (the last shared display,
+  `monitor:<n>`; windows cannot be addressed after a reboot). Deleted or missing values fall
+  back to defaults (port 4252, 30 fps, 8 Mbit/s, 1920x1080, LAN for both hosts, remote input
+  and cursor on, software encoder/decoder off, `last_source=monitor:0`). A file without
+  `desk_allow_lan` uses `allow_lan` for it, so LAN-off installs keep desk sharing on
+  loopback.
 - `autostart-args.txt` — remembered custom `host` options from the `autostart` CLI only; the
   app builds its login command from `settings.txt` (see below).
 
@@ -306,9 +317,11 @@ The host keeps listening for the next viewer after a session ends unless it was 
 
 Run `rustunion.exe` with no arguments (or double-click it) to open the app window. It uses
 the dark palette and amber accent of the viewer, opens without a console window, shows the
-amber "R" app icon in its title bar, and has five pages in the left sidebar. The icon is
-also embedded in the exe, where Windows uses it for the Explorer file icon and the taskbar
-button; the viewer and demo windows carry the same icon:
+amber "R" app icon in its title bar, and has six pages in the left sidebar in two groups:
+**REMOTE DESKTOP** (**Share**, **Connect**, **Displays**) and **MOUSE & KEYBOARD** (**Share
+input**, **Use input**), with **Settings** below a separator. The icon is also embedded in
+the exe, where Windows uses it for the Explorer file icon and the taskbar button; the viewer
+and demo windows carry the same icon:
 
 - **Share** — the host status card (off, starting, waiting for a viewer, viewer connected,
   stopped with an error), **Start sharing** / **Stop sharing**, and the list of capture
@@ -322,28 +335,44 @@ button; the viewer and demo windows carry the same icon:
   and address are saved to `viewer.txt`. **Connect** opens the viewer in its own window (a
   separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
   while it is open.
-- **Desk** — two cards. **Share this PC's mouse and keyboard**: choose the edge where the
-  other PC sits (**Left**, **Right**, **Top**, **Bottom**) and click **Share**; the card shows
-  the desk status (`Listening on 0.0.0.0:4260; waiting for the other PC.`, connected PC,
-  which PC has control, window handed off/returned) and the pairing code from
-  `host-code.txt`. **Use another PC's mouse and keyboard**: address field with a **Find**
-  button that fills in a sharing PC found on the local network, pairing code field and
-  **Connect**; the status line shows connecting, connected, control on either PC, or
-  retrying. Only one desk task runs at a time; the running task's button changes to
-  **Stop**. Desk listening follows **Settings → Allow other PCs** (on: `0.0.0.0`, off:
-  `127.0.0.1`); the port is always 4260.
+- **Share input** (under **MOUSE & KEYBOARD**) — share this PC's mouse, keyboard and copied
+  text: choose the edge where the other PC sits (**Left**, **Right**, **Top**, **Bottom**)
+  and click **Share**; the card shows the desk status (`Listening on 0.0.0.0:4260; waiting
+  for the other PC.`, connected PC, which PC has control, window handed off/returned), the
+  pairing code from `host-code.txt`, and **Allow another PC on the network** (on:
+  `0.0.0.0:4260` and answers **Find**; off: `127.0.0.1:4260` only; saved as
+  `desk_allow_lan`). The port is always 4260. While sharing input, the button is **Stop**
+  and the Use input page says to stop it first.
+- **Use input** (under **MOUSE & KEYBOARD**) — use another PC's mouse, keyboard and copied
+  text: address field with a **Find** button that fills in a sharing PC found on the local
+  network, pairing code field (empty uses the saved code) and **Connect** / **Stop**; the
+  status line shows connecting, connected, control on either PC, or retrying. While
+  connected, the Share input page says to stop it first.
 - **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
   sizes, main display marked). Click a display tile to make it the shared source, then use
   **Share this display** / **Stop sharing**.
 - **Settings** — all options save at once:
-  - **Sharing:** port (1024–65535; an invalid value is restored when the field loses focus
-    with an error in the footer), **Allow other PCs** (bind `0.0.0.0`; off binds `127.0.0.1`),
-    **Remote control**, **Show cursor**, **Software encoder**.
+  - **Remote desktop:** port (1024–65535; an invalid value is restored when the field loses
+    focus with an error in the footer), **Allow other PCs** (bind `0.0.0.0`; off binds
+    `127.0.0.1`), **Remote control**, **Show cursor**, **Software encoder**.
   - **Startup:** **Start host with Windows** and the exact login command that applies (or
     will apply when switched on).
   - **Video:** frame rate 15/24/30/60, bitrate 2/4/8/16/32 Mbit/s, maximum size
     720p/1080p/1440p/4K.
   - **Viewer:** open full screen, software decoder.
+  - **Mouse & keyboard:** **Allow another PC** (`desk_allow_lan`: accept mouse & keyboard
+    links on the local network; off listens on `127.0.0.1` only). The same switch is on
+    **Share input**. A settings file without `desk_allow_lan` starts it equal to
+    `allow_lan`, so LAN-off installs keep desk sharing on loopback.
+
+The remote desktop pages (**Share**, **Connect**, **Displays**) and the mouse & keyboard
+pages (**Share input**, **Use input**) are separate tasks. Starting or stopping the screen
+stream never stops or blocks the mouse & keyboard link and the other way around, and both
+can be used at the same time. Only one mouse & keyboard task at a time runs on a PC: while
+one runs, the other page's button is disabled and its status says to stop it first (for
+example `Not connected. Stop Share input before using another PC.`). The sidebar footer shows
+two rows at once: **Remote desktop** (`Off`, `Sharing`, `Viewer open`, `Both on`)
+and **Mouse & keyboard** (`Off`, `Sharing`, `In use`).
 
 Host options are read when sharing starts: stop sharing and start again after changing the
 port, video, input or source options. The window can be resized; the layout scales with the
@@ -471,9 +500,11 @@ host. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep
 open in Windows Firewall on the sharing PC, and UDP 4260 (desk sharing) and UDP 4252
 (streaming host) for discovery. `desk share` and `host` print `Findable on the local network
 ... (UDP 4260)` / `(UDP 4252)` while they answer discovery, and `LAN discovery is off: ...`
-on stderr (the service still runs) when the UDP port cannot be opened. The app uses `--bind 0.0.0.0` when **Allow other
-PCs** is on and `127.0.0.1` otherwise, always on port 4260 and with the saved host code.
-Clipboard text sync needs no option: it is on whenever a desk link is connected. Window
+on stderr (the service still runs) when the UDP port cannot be opened. The app uses
+`--bind 0.0.0.0` when **Allow another PC on the network** is on (on **Share input** or
+**Settings → Mouse & keyboard**) and `127.0.0.1` otherwise, always on port 4260 and with the
+saved host code; **Allow other PCs** is the remote desktop host's switch and does not change
+desk listening. Clipboard text sync needs no option: it is on whenever a desk link is connected. Window
 handoff also opens a temporary stream port on the sharing PC besides 4260, so allow
 `rustunion.exe` in Windows Firewall. A step-by-step checklist for two real PCs is in
 [desk-two-pc-test.md](desk-two-pc-test.md).
@@ -575,6 +606,10 @@ options are kept. You can also run `autostart on` again after moving `rustunion.
   anti-cheat software block synthetic input; full-screen exclusive games may not react. Multi
   PC desk mode is meant for a trusted LAN; ports 4252 and 4260 should not be exposed to the
   internet.
+- Remote desktop and mouse & keyboard sharing are independent tasks. Anyone who can reach
+  port 4260 and knows the pairing code can take over mouse and keyboard while **Share
+  input** runs, also while remote desktop sharing or viewing is on. **Allow another PC on
+  the network** off limits the desk host to this PC.
 - While a desk link is connected, plain text copied on either PC replaces the other PC's
   clipboard. Only Unicode text is sent (no images or files), at most 65 000 bytes (about
   64 KiB) per copy, inside
@@ -589,9 +624,10 @@ options are kept. You can also run `autostart on` again after moving `rustunion.
 - A static window produces only an initial frame (and periodic IDRs once input frames arrive);
   Windows Graphics Capture delivers frames when the window content changes.
 - The viewer window is software-rendered with `softbuffer` and uses nearest-neighbour scaling.
-- The app shows and controls only the host it started itself. A host started at login by
-autostart or from the command line is not shown in the app; **Start sharing** then reports
-that the port or address is in use. Stop that host from Task Manager first.
+- The app shows and controls only the hosts it started itself. A host started at login by
+  autostart or from the command line is not shown in the app; **Start sharing** (or **Share
+  input**) then reports that the port or address is in use. Stop that host from Task Manager
+  first. Autostart starts only the remote desktop host, never mouse & keyboard sharing.
 - Autostart is controlled on the app's Settings page (`rustunion settings` or Ctrl+Alt+S in
   the viewer) and stored under the per-user `Run` key. The host runs hidden at login with no
   tray icon, so stopping it needs Task Manager (or turning the switch off and ending the
@@ -669,10 +705,10 @@ dependency `winresource` (MIT), which embeds the app icon and version strings in
 ## Verification status
 
 Verified on the development PC (Windows 11, one display, 150% scaling, one machine,
-loopback, release build 2026.12.3 for the release and discovery checks, 2026.12.2 for the
-desk checks):
+loopback, release build 2026.12.4 for the split, desk and discovery checks, 2026.12.2 for
+the earlier desk checks):
 
-- `cargo test` — 117 unit tests: pairing code parsing and keys, protocol encode/decode, input
+- `cargo test` — 122 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
   handshake/roundtrip/wrong-code rejection over real loopback TCP sockets, PNG snapshot
   writing, demo pattern, blit scaling/letterboxing/dimming, retry backoff and total
@@ -697,10 +733,15 @@ desk checks):
   an empty search, result sorting (other PCs before this PC, loopback last), computer-name
   cleaning, and the app's **Find** logic: rescan versus stepping through fresh results
   (wrap-around, 15 s expiry, other kind, empty list), field filling and notice text for one
-  and several PCs, and keeping an address typed while a search runs.
+  and several PCs, and keeping an address typed while a search runs; and the split app:
+  `desk_allow_lan` defaults/parsing/round-trip, old settings files without `desk_allow_lan`
+  keeping desk sharing on loopback when `allow_lan=0`, six-page index round-trip, the two
+  sidebar status summaries (and that the widest row fits its column at 96 and 150% DPI),
+  the bind address following each host's own LAN switch, and separate controls on Share
+  input, Use input and Settings.
 - `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass. The
   executable's PE subsystem is Windows GUI (2); `rustunion.exe --version` prints
-  `rustunion 2026.12.3` and `--help` lists the subcommands from Git Bash, and
+  `rustunion 2026.12.4` and `--help` lists the subcommands from Git Bash, and
   `cmd /c "rustunion.exe --version"` also prints output.
 - **App icon**: `ExtractIconEx` returned a 48×48 large icon and a 24×24 small icon from
   `rustunion.exe` (system icon sizes at 150% scaling), and `LoadImageW` loaded icon resource
@@ -714,6 +755,43 @@ desk checks):
   file icon for the exe (`SHGetFileInfo`, 32×32 large and 16×16 small) was the same amber
   "R". Screenshots of the app, viewer and demo windows showed the amber "R" icon in the
   title bar, and the 256 px icon loaded from the exe resource was saved and inspected.
+- **Separated remote desktop and mouse & keyboard** (release build 2026.12.4, one PC,
+  150% scaling, private data folder and registry keys, synthetic window messages,
+  screenshots of all six pages inspected): the sidebar showed **REMOTE DESKTOP** (Share,
+  Connect, Displays), **MOUSE & KEYBOARD** (Share input, Use input) and Settings below a
+  separator, with footer rows `Remote desktop: Off` and `Mouse & keyboard: Off`. On Share
+  input, **Share** opened `0.0.0.0:4260` TCP and UDP 4260 only, `discover` listed only the
+  desk service and the footer showed `Remote desktop: Off` / `Mouse & keyboard: Sharing`;
+  **Share → Start sharing** then opened TCP/UDP 4252, `discover` listed `AI-PC
+  192.168.1.141:4252 remote desktop` and `AI-PC 192.168.1.141:4260 desk`, the footer showed
+  `Remote desktop: Sharing` / `Mouse & keyboard: Sharing`, and a headless `view
+  127.0.0.1:4252 --code ...` decoded 3 frames (0 decode errors) while input was shared.
+  **Stop sharing** on Share closed 4252 and UDP 4252; 4260, UDP 4260, the desk discovery
+  reply and the Share input `Listening on 0.0.0.0:4260; waiting for the other PC.` state
+  stayed. With a headless `desk share --port 4360 --name TestDesk --code <same code>`,
+  **Use input → Find** filled `192.168.1.141:4360` and showed `Found "TestDesk" at
+  192.168.1.141:4360 (edge right).`; **Connect** with an empty code field (saved host code)
+  connected (`Connected to "TestDesk".`, TCP `192.168.1.141:60695 -> 192.168.1.141:4360`
+  established) and the footer showed `Remote desktop: Off` / `Mouse & keyboard: In use`.
+  With Use input still connected, **Share → Start sharing** opened TCP/UDP 4252, the desk
+  link stayed connected, the headless viewer again decoded 3 frames, and the footer showed
+  `Remote desktop: Sharing` / `Mouse & keyboard: In use`. **Stop** on Use input closed the
+  desk connection while the remote desktop host stayed on. While Use input was active,
+  Share input showed `Not sharing. Stop Use input before sharing this PC.`, a disabled
+  **Share** button and, on click, `Stop Use input first.` with no new listener; while Share
+  input was active, Use input showed `Not connected. Stop Share input before using another
+  PC.`, a disabled **Connect** button and, on click, `Stop Share input first.` With the
+  app's own Connect viewer opened against a loopback host (an older `settings.txt` with
+  `allow_lan=0` and no `desk_allow_lan`), the host bound `127.0.0.1:4252` only, a child
+  viewer process ran, the screenshot showed `Remote desktop: Both on` on one line in the
+  footer, and closing the app ended the viewer (no `rustunion` processes left). The older
+  settings file also kept the desk host on `127.0.0.1:4260` only (no UDP). With **Settings →
+  Mouse & keyboard → Allow another PC** off, `settings.txt` had `desk_allow_lan=0`, Share
+  input listened on `127.0.0.1:4260` only (no UDP) and answered no discovery; turning it
+  back on while sharing showed `Saved. Stop sharing input and start again to use the new
+  option.` (`desk_allow_lan=1`), and a remote desktop host with **Allow other PCs** on bound
+  `0.0.0.0:4252` + UDP `0.0.0.0:4252` while the desk host stayed on `127.0.0.1:4260`. All
+  listeners were gone after stopping; closing the app exited with code 0.
 - **App window pages**: launched with a private `RUSTUNION_DATA_DIR` and private registry
   test keys (`RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`), driven by
   synthetic window messages at 150% scaling, and checked with client-area screenshots:
@@ -762,14 +840,11 @@ desk checks):
   showed the connecting banner and its title-bar icon, and exited with code 0 after a posted
   `WM_CLOSE` (within 8 seconds). Closing the viewer from the app flow and the `Ctrl+Alt+Q`
   shortcut were not exercised.
-- **Desk page in the app**: at 150% scaling with private data and registry keys, the Desk
-  page showed the sidebar icon, five pages, edge selection (Right selected), pairing code,
-  address/code fields and both cards. Clicking **Share** changed the button to **Stop** and
-  the status to `Listening on 0.0.0.0:4260; waiting for the other PC.`, showed `Desk mode is
-  on` in the sidebar and opened a real listener (`0.0.0.0:4260 LISTENING`, app process id);
-  clicking **Stop** closed the listener and returned to `Not sharing.` Idle and listening
-  screenshots were inspected. The Connect card was not clicked at runtime (the desk client
-  protocol was tested over loopback instead).
+- **Mouse & keyboard pages in the app**: the earlier single **Desk** page check (2026.12.3:
+  sidebar icon, five pages, edge selection, **Share** → `Listening on 0.0.0.0:4260; waiting
+  for the other PC.` and a real `0.0.0.0:4260` listener, **Stop** → `Not sharing.`) is
+  replaced by the separate **Share input** and **Use input** pages checked in 2026.12.4
+  (bullet above), including idle, listening, connected, blocked and stopped states.
 - **LAN discovery**: release build 2026.12.3 on one PC. With `desk share --bind 0.0.0.0
   --port 4360 --name TestDesk` and a streaming `host --bind 0.0.0.0 --port 4352` running,
   `rustunion discover` listed `AI-PC 192.168.1.141:4352 remote desktop streaming host` and
@@ -786,17 +861,18 @@ desk checks):
   and --code to replace it` and printed no `Found` line. Without any responder, `discover`
   printed the no-PC hint; `--timeout 0.1` was rejected with the 0.2–10 range error. In the
   app at 150% scaling, clicking **Find** on the Connect page filled `192.168.1.141:4352` and
-  showed `Found "AI-PC" at 192.168.1.141:4352.`; clicking **Find** on the Desk page filled
-  `192.168.1.141:4360` and showed `Found "TestDesk" at 192.168.1.141:4360 (edge right).`;
-  with no host running, Connect **Find** showed `No host PC answered on the local network
-  (check sharing and Windows Firewall).` Screenshots of both pages (footer `Version
-  2026.12.3`) were inspected. The one-shot handoff host and loopback-only listeners skip
-  discovery (covered by code review and unit tests, not by a runtime capture).
+  showed `Found "AI-PC" at 192.168.1.141:4352.`; clicking **Find** on the Desk page (now
+  **Use input**, re-checked in 2026.12.4 above) filled `192.168.1.141:4360` and showed
+  `Found "TestDesk" at 192.168.1.141:4360 (edge right).`; with no host running, Connect
+  **Find** showed `No host PC answered on the local network (check sharing and Windows
+  Firewall).` Screenshots of both pages (footer `Version 2026.12.3`) were inspected. The
+  one-shot handoff host and loopback-only listeners skip discovery (covered by code review
+  and unit tests, not by a runtime capture).
 - **Desk link and clipboard loopback**: `desk share` and `desk connect` (release build) over
   `127.0.0.1` with the test pairing code connected, stayed connected for a few seconds with
   clipboard polling active, and were then ended after the check; the real clipboard was not
-  written. The Desk page with the new clipboard wording and footer `Version 2026.12.2` was
-  inspected in a screenshot at 150% scaling.
+  written. The mouse & keyboard pages with the clipboard wording and footer `Version
+  2026.12.4` were inspected in screenshots at 150% scaling.
 - **Handoff prerequisites**: a demo window made alpha-0 layered (with and without
   `WS_EX_TRANSPARENT`) in a temporary experiment was captured and decoded by the streaming
   host and headless viewer (3 frames, non-black); `view 127.0.0.1:4298 --position 120,140
@@ -809,6 +885,8 @@ navigation was posted to it (the window is restored only when minimized).
 Not verified:
 
 - A session between two physically separate Windows PCs, through a real LAN and firewall.
+- The separated app on two physically separate PCs: the split pages, the two status rows and
+  simultaneous use were checked on one PC over loopback and a local listener only.
 - Auto discovery between two physically separate PCs across a real LAN, Wi-Fi or firewall,
   and stepping through several found PCs with **Find** (one PC can run only one responder per
   UDP port): the responder, the search, the single-PC fill and the stepping logic

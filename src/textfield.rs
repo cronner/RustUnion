@@ -14,9 +14,9 @@ pub enum FieldId {
     Code,
     /// TCP port on the Settings page.
     Port,
-    /// Address of the sharing PC on the Desk page (`192.168.1.20` or `HOST:4260`).
+    /// Address of the sharing PC on the Use input page (`192.168.1.20` or `HOST:4260`).
     DeskAddress,
-    /// Pairing code on the Desk page.
+    /// Pairing code on the Use input page.
     DeskCode,
 }
 

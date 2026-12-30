@@ -17,9 +17,12 @@ viewer window. A small UDP broadcast responder in `src/discovery.rs` lets the ap
 buttons) and the CLI (`discover`, `desk connect` without an address, `view` without a saved
 profile) find sharing PCs on the local network (UDP 4252 for the streaming host, UDP 4260
 for desk sharing) without typing an IP address. Running `rustunion.exe` with no arguments opens a full custom-drawn dark app
-window with five pages — **Share**, **Connect**, **Desk**, **Displays** and **Settings** —
-that starts and stops the host or desk mode in a thread, picks the capture source, saves
-settings in `settings.txt` and manages the login entry. The viewer opened from Connect runs
+window with six pages in two groups: **REMOTE DESKTOP** (**Share**, **Connect**, **Displays**)
+and **MOUSE & KEYBOARD** (**Share input**, **Use input**), with **Settings** below a
+separator. The two groups are separate features that run independently and can be used at
+the same time: remote desktop sharing/viewing and the one mouse & keyboard task (share input
+or use input) each run in their own thread with their own buttons and status. The app picks
+the capture source, saves settings in `settings.txt` and manages the login entry. The viewer opened from Connect runs
 as a child `rustunion.exe view ...` process because winit needs a process main thread. The
 icon and version strings are embedded into the exe by `build.rs` with the `winresource` build
 dependency. There are no other crates or services.
@@ -34,7 +37,7 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.3`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2026.12.4`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
@@ -84,12 +87,12 @@ cargo build --release
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, `--record-input` |
 | `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, optional initial `--position`/`--size`, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
-| `src/settings.rs` | `Settings` struct, defaults, `settings.txt` load/save, choice tables, login host args |
+| `src/settings.rs` | `Settings` struct (`allow_lan` for the remote desktop host, `desk_allow_lan` for the mouse & keyboard host), defaults, `settings.txt` load/save, choice tables, login host args |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
 | `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping |
 | `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
-| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/settings/autostart), wndproc, DWM style, single instance, tests |
-| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the five pages, icons, text fields |
+| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), wndproc, DWM style, single instance, tests |
+| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the six pages, icons, text fields |
 | `src/autostart.rs` | `Run` entry, `StartupApproved` low bit, `autostart-args.txt`, moved-path reconcile, registry helpers |
 | `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers, `app_window_icon()` for winit windows |
 | `build.rs` | Embeds the icon (`assets/rustunion.ico`, resource id 1) and version strings into `rustunion.exe` via `winresource` |
@@ -126,7 +129,9 @@ cargo build --release
   initial DPI comes from a screen DC (`GetDeviceCaps(LOGPIXELSX)`) because `GetDpiForSystem`
   returns 96 for per-monitor aware processes; `WM_DPICHANGED` updates `state.dpi` and resizes.
   The binary stays GUI-subsystem; `WM_ERASEBKGND` returns 1 and `WM_PAINT` paints through a
-  memory bitmap. Pages: Share, Connect, Desk, Displays, Settings. Mouse: hover, click, drag-select,
+  memory bitmap. Pages: Share, Connect, Displays (group REMOTE DESKTOP), Share input, Use
+  input (group MOUSE & KEYBOARD), Settings; the sidebar footer shows two status rows, one
+  for remote desktop and one for mouse & keyboard. Mouse: hover, click, drag-select,
   wheel scroll of the source list; keyboard: Tab/Shift+Tab focus order, Space/Enter activate,
   Esc leaves fields, Ctrl+A/C/V/X and `WM_PASTE` in fields, auto-repeat ignored. Focus rings
   are drawn only after keyboard navigation (`show_focus_ring`); mouse clicks keep the UI quiet.
@@ -135,9 +140,17 @@ cargo build --release
 - **App controllers:** the host runs in a thread (`run_host_controlled`) with an `Arc<AtomicBool>`
   stop flag and a shared `HostLive` snapshot updated by `HostEvent`s; the UI polls every 150 ms
   with a timer. Starting sharing validates settings, picks the selected `SourceChoice` and
-  binds `0.0.0.0` when Allow other PCs is on, otherwise `127.0.0.1`. Stopping asks the host to
-  stop between sessions and frames. Accepted sockets must be switched back to blocking mode
-  on Windows (non-blocking is inherited from the listener).
+  binds `0.0.0.0` when Allow other PCs (`allow_lan`) is on, otherwise `127.0.0.1`. Stopping
+  asks the host to stop between sessions and frames. Accepted sockets must be switched back
+  to blocking mode on Windows (non-blocking is inherited from the listener). The remote
+  desktop host and the desk task run in separate threads; starting or stopping one never
+  stops the other, so both can be used at the same time. One desk task at a time (host or
+  client): `toggle_desk` refuses the other role with `Stop the running desk mode first.`
+  and the other page disables its button and shows a stop-first status (`Stop Share input
+  first.` or `Stop Use input first.`). The desk host binds `bind_addr(settings.desk_allow_lan)`
+  (`0.0.0.0` or `127.0.0.1`); `allow_lan` only controls the remote desktop host. Existing
+  settings files without `desk_allow_lan` parse it from `allow_lan` so LAN-off installs stay
+  on loopback. Autostart starts only the remote desktop host.
 - **Desk mode:** `desk::DeskMessage` on the existing Noise `SecureConnection` with the saved
   pairing code (`host-code.txt`; the client falls back to `viewer.txt`). The sharing side
   (`desk_win` server) runs `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks on a dedicated message-loop
@@ -202,8 +215,9 @@ cargo build --release
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
   release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
 - **Settings:** `settings.txt` is `key=value` lines in the data folder. Defaults: port 4252,
-  fps 30, bitrate 8 Mbit/s, 1920×1080, allow LAN / remote input / cursor on, software
-  encoder/decoder and viewer full screen off, `last_source=monitor:0`. Port input is validated
+  fps 30, bitrate 8 Mbit/s, 1920×1080, allow LAN, desk LAN (`desk_allow_lan`), remote input
+  and cursor on, software encoder/decoder and viewer full screen off,
+  `last_source=monitor:0`. Port input is validated
   1024–65535; an invalid value is restored on blur with an error notice. Every change saves
   at once and rewrites the autostart command when autostart is on (`sync_login_entry`).
 - **Autostart:** `autostart::prepare_host_args` adds `--bind 0.0.0.0` and `--hidden` unless
@@ -300,6 +314,9 @@ cargo build --release
 
 ## Known limits
 
+- Remote desktop and mouse & keyboard sharing are separate tasks that run independently and
+  can be used at the same time; one mouse & keyboard task (share input or use input) at a
+  time per PC. Autostart starts only the remote desktop host.
 - One viewer at a time; no audio, file or image transfer. Remote desktop mode has no
   clipboard sync; desk mode syncs plain text (up to 65 000 bytes per copy) both ways while
   connected. Window move between PCs exists only in desk mode: it streams the original

@@ -9,6 +9,50 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2026.12.4] - 2026-12-29
+
+### Changed
+
+- **Remote desktop and mouse & keyboard are now two separate parts of the app.** The
+  sidebar has two groups: **REMOTE DESKTOP** (**Share**, **Connect**, **Displays**) and
+  **MOUSE & KEYBOARD** (**Share input**, **Use input**), with **Settings** below a separator.
+  The old **Desk** page is split into **Share input** (share this PC's mouse, keyboard and
+  copied text) and **Use input** (use another PC's mouse, keyboard and copied text), each
+  with its own page, button, status line and tips. New sidebar icons: a keyboard for **Share
+  input** and a mouse for **Use input**; the tagline is "Remote desktop & desk".
+- **Independent features that can run at the same time.** Remote desktop sharing, remote
+  desktop viewing, sharing input and using input each run in their own thread and do not
+  stop each other: you can share the screen and share input, or share the screen and use
+  another PC's input, at the same time. One mouse & keyboard task still runs at a time on a
+  PC: while one runs, the other page's button is disabled and its status says to stop the
+  running task (for example `Not connected. Stop Share input before using another PC.`).
+- **Two-row sidebar status:** the footer shows **Remote desktop** (Off, Sharing, Viewer open,
+  Both on) and **Mouse & keyboard** (Off, Sharing, In use) at the same time. The widest row
+  fits its column at 96 and 150% DPI (unit-tested).
+- **Mouse & keyboard wording in the app:** notices and hints now use **Share input** and
+  **Use input** instead of "desk mode": `Share input: sharing this PC's mouse and
+  keyboard.`, `Use input: connecting...`, `Stopping mouse & keyboard task...`, `Stop Share
+  input first.` / `Stop Use input first.`, `Stop Share input before changing the edge.`,
+  `Mouse & keyboard stopped: ...` and `The mouse & keyboard task stopped unexpectedly.` The
+  Find hint when no desk PC answers now says `check Share input and Windows Firewall`, and
+  the Settings description says `Accept mouse & keyboard links on the local network.`
+- **New setting `desk_allow_lan`** (default on; `desk_allow_lan=1` or `0` in `settings.txt`):
+  the mouse & keyboard host has its own LAN switch, **Allow another PC on the network**, on
+  the **Share input** page and in the new **Mouse & keyboard** card on **Settings**. It
+  replaces the shared rule where desk listening followed **Allow other PCs**. On listens on
+  `0.0.0.0:4260` and answers **Find**; off listens on `127.0.0.1:4260` only. **Allow other
+  PCs** still controls the remote desktop host. Existing `settings.txt` files without
+  `desk_allow_lan` start it equal to `allow_lan`, so an install with LAN off keeps desk
+  sharing on loopback after the upgrade. Changing the switch while sharing input saves at
+  once and shows `Saved. Stop sharing input and start again to use the new option.`
+- **Settings** page: the left card is now titled **Remote desktop**; the **Mouse & keyboard**
+  card with **Allow another PC** is in the right column below **Viewer**.
+- **Tests:** 122 unit tests, including `desk_allow_lan` defaults/parsing/round-trip, old
+  settings files without `desk_allow_lan` keeping loopback when `allow_lan=0`, six-page
+  round-trip, the two sidebar status summaries (with row-width checks at 96 and 150% DPI),
+  the bind address following each host's LAN switch (`allow_lan` / `desk_allow_lan`) and
+  separate controls on the Share input, Use input and Settings pages.
+
 ## [2026.12.3] - 2026-12-29
 
 ### Added

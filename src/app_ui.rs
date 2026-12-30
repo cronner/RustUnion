@@ -1,12 +1,15 @@
 //! The RustUnion desktop app window (Windows only).
 //!
-//! One native GDI window (`RustUnionMain`, title `RustUnion`) with five pages in a sidebar:
-//! **Share** (start and stop the host, choose a display or window, show the pairing code and
-//! address), **Connect** (viewer address and code), **Desk** (share one mouse and keyboard
-//! with another PC and drag windows between PCs), **Displays** (the Windows screen layout)
-//! and **Settings** (port, video, viewer and Windows autostart). The window paints itself with
-//! the same dark palette as the viewer, has no console, and keeps working when the viewer,
-//! host or desk mode runs on background threads.
+//! One native GDI window (`RustUnionMain`, title `RustUnion`) with six pages in two sidebar
+//! groups. **Remote desktop**: **Share** (start and stop the screen host, choose a display or
+//! window, show the pairing code and address), **Connect** (viewer address and code) and
+//! **Displays** (the Windows screen layout). **Mouse & keyboard**: **Share input** (share this
+//! PC's mouse, keyboard and copied text, and drag windows to the other PC) and **Use input**
+//! (use another PC's mouse, keyboard and copied text, and get handed-off windows). **Settings**
+//! (remote desktop, mouse & keyboard, viewer and Windows autostart). Remote desktop and
+//! mouse & keyboard sharing are separate tasks that run independently and can be on at the
+//! same time. The window paints itself with the same dark palette as the viewer, has no
+//! console, and keeps working when the viewer, host or desk mode runs on background threads.
 //!
 //! `rustunion` with no arguments opens this window on Share; `rustunion settings` opens it on
 //! Settings; `Ctrl+Alt+S` in the viewer brings the window up on Settings.
@@ -120,25 +123,28 @@ const VK_KEY_X: u16 = 0x58;
 /// Pages in the sidebar, in display order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    /// Host controls and what to share.
+    /// Remote desktop: host controls and what to share.
     Share = 0,
-    /// Viewer connection.
+    /// Remote desktop: viewer connection.
     Connect = 1,
-    /// Desk mode: shared mouse and keyboard, and windows dragged between PCs.
-    Desk = 2,
-    /// Windows screen layout and display selection.
-    Displays = 3,
-    /// Sharing, video, viewer and startup options.
-    Settings = 4,
+    /// Remote desktop: Windows screen layout and display selection.
+    Displays = 2,
+    /// Mouse & keyboard: share this PC's mouse, keyboard and copied text.
+    ShareInput = 3,
+    /// Mouse & keyboard: use another PC's mouse, keyboard and copied text.
+    UseInput = 4,
+    /// Remote desktop, mouse & keyboard, viewer and startup options.
+    Settings = 5,
 }
 
 impl Page {
     /// All pages in sidebar order.
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Page::Share,
         Page::Connect,
-        Page::Desk,
         Page::Displays,
+        Page::ShareInput,
+        Page::UseInput,
         Page::Settings,
     ];
 
@@ -147,8 +153,9 @@ impl Page {
         match self {
             Page::Share => "Share",
             Page::Connect => "Connect",
-            Page::Desk => "Desk",
             Page::Displays => "Displays",
+            Page::ShareInput => "Share input",
+            Page::UseInput => "Use input",
             Page::Settings => "Settings",
         }
     }
@@ -158,11 +165,12 @@ impl Page {
         match self {
             Page::Share => "Let another PC see and control this PC.",
             Page::Connect => "View and control another PC in its own window.",
-            Page::Desk => {
-                "Share mouse, keyboard and copied text with another PC, and drag windows between them."
-            }
             Page::Displays => "This is how Windows arranges your screens. Pick the one to share.",
-            Page::Settings => "Sharing, video, viewer and startup options.",
+            Page::ShareInput => "Share this PC's mouse, keyboard and copied text with another PC.",
+            Page::UseInput => {
+                "Use another PC's mouse, keyboard and copied text, and get windows sent over."
+            }
+            Page::Settings => "Remote desktop, mouse & keyboard, viewer and startup options.",
         }
     }
 
@@ -171,9 +179,10 @@ impl Page {
         match index {
             0 => Some(Page::Share),
             1 => Some(Page::Connect),
-            2 => Some(Page::Desk),
-            3 => Some(Page::Displays),
-            4 => Some(Page::Settings),
+            2 => Some(Page::Displays),
+            3 => Some(Page::ShareInput),
+            4 => Some(Page::UseInput),
+            5 => Some(Page::Settings),
             _ => None,
         }
     }
@@ -183,6 +192,7 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToggleId {
     AllowLan,
+    DeskAllowLan,
     RemoteInput,
     ShowCursor,
     SoftwareEncoder,
@@ -431,7 +441,7 @@ impl DeskLive {
         }
     }
 
-    /// One-line status for the Desk page.
+    /// One-line status for the mouse & keyboard page that owns this task.
     pub(crate) fn status_line(&self) -> String {
         match (&self.role, &self.phase) {
             (DeskRole::Host, DeskPhase::Stopped) => "Not sharing.".into(),
@@ -811,6 +821,15 @@ fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
             save_settings(state);
             sync_login_entry(state);
         }
+        ToggleId::DeskAllowLan => {
+            state.settings.desk_allow_lan = !state.settings.desk_allow_lan;
+            save_settings(state);
+            if state.desk_running() && state.desk_snapshot().role == DeskRole::Host {
+                state.notice = Some(Notice::info(
+                    "Saved. Stop sharing input and start again to use the new option.",
+                ));
+            }
+        }
         ToggleId::RemoteInput => {
             state.settings.remote_input = !state.settings.remote_input;
             save_settings(state);
@@ -899,11 +918,7 @@ fn start_sharing(state: &mut AppState) {
     };
     let settings = &state.settings;
     let options = HostOptions {
-        bind: if settings.allow_lan {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        },
+        bind: bind_addr(settings.allow_lan),
         port: settings.port,
         fps: settings.fps,
         bitrate_bps: settings.bitrate_bps(),
@@ -975,17 +990,24 @@ fn stop_sharing(state: &mut AppState) {
     }
 }
 
+/// Bind address for a host: all interfaces when its LAN switch is on, loopback otherwise. The
+/// remote desktop host passes `allow_lan`; the mouse & keyboard host passes its own
+/// `desk_allow_lan` and does not follow `allow_lan`.
+fn bind_addr(allow_lan: bool) -> IpAddr {
+    if allow_lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+}
+
 fn start_desk_host(state: &mut AppState) {
     if state.desk.handle.is_some() {
         return;
     }
     let edge = state.desk.edge;
     let options = DeskHostOptions {
-        bind: if state.settings.allow_lan {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        },
+        bind: bind_addr(state.settings.desk_allow_lan),
         port: DESK_DEFAULT_PORT,
         edge,
         code: None,
@@ -1028,11 +1050,13 @@ fn start_desk_host(state: &mut AppState) {
             state.desk.live = live;
             state.desk.seen_version = 1;
             state.notice = Some(Notice::info(
-                "Desk mode: sharing this PC's mouse and keyboard.",
+                "Share input: sharing this PC's mouse and keyboard.",
             ));
         }
         Err(error) => {
-            state.notice = Some(Notice::error(format!("Could not start desk mode: {error}")));
+            state.notice = Some(Notice::error(format!(
+                "Could not start the mouse & keyboard task: {error}"
+            )));
         }
     }
 }
@@ -1110,10 +1134,12 @@ fn start_desk_client(state: &mut AppState) {
             state.desk.stop = Some(stop);
             state.desk.live = live;
             state.desk.seen_version = 1;
-            state.notice = Some(Notice::info("Desk mode: connecting..."));
+            state.notice = Some(Notice::info("Use input: connecting..."));
         }
         Err(error) => {
-            state.notice = Some(Notice::error(format!("Could not start desk mode: {error}")));
+            state.notice = Some(Notice::error(format!(
+                "Could not start the mouse & keyboard task: {error}"
+            )));
         }
     }
 }
@@ -1121,7 +1147,7 @@ fn start_desk_client(state: &mut AppState) {
 fn stop_desk(state: &mut AppState) {
     if let Some(stop) = &state.desk.stop {
         stop.store(true, Ordering::Release);
-        state.notice = Some(Notice::info("Stopping desk mode..."));
+        state.notice = Some(Notice::info("Stopping mouse & keyboard task..."));
     }
 }
 
@@ -1130,7 +1156,11 @@ fn toggle_desk(state: &mut AppState, role: DeskRole) {
         if state.desk_snapshot().role == role {
             stop_desk(state);
         } else {
-            state.notice = Some(Notice::info("Stop the running desk mode first."));
+            let running = match state.desk_snapshot().role {
+                DeskRole::Host => "Share input",
+                DeskRole::Client => "Use input",
+            };
+            state.notice = Some(Notice::info(format!("Stop {running} first.")));
         }
     } else if role == DeskRole::Host {
         start_desk_host(state);
@@ -1264,11 +1294,30 @@ fn fill_from_found(state: &mut AppState, kind: ServiceKind, index: usize, keep_t
 fn no_pc_message(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Desk => {
-            "No sharing PC answered on the local network (check Share and Windows Firewall)."
+            "No sharing PC answered on the local network (check Share input and Windows Firewall)."
         }
         ServiceKind::Stream => {
             "No host PC answered on the local network (check sharing and Windows Firewall)."
         }
+    }
+}
+
+/// Short state text for the Remote desktop row in the sidebar.
+pub(crate) fn remote_status_summary(host_running: bool, viewer_running: bool) -> &'static str {
+    match (host_running, viewer_running) {
+        (false, false) => "Off",
+        (true, false) => "Sharing",
+        (false, true) => "Viewer open",
+        (true, true) => "Both on",
+    }
+}
+
+/// Short state text for the Mouse & keyboard row in the sidebar.
+pub(crate) fn desk_status_summary(running: bool, role: DeskRole) -> &'static str {
+    match (running, role) {
+        (false, _) => "Off",
+        (true, DeskRole::Host) => "Sharing",
+        (true, DeskRole::Client) => "In use",
     }
 }
 
@@ -1406,7 +1455,7 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
                 && state.desk.edge != edge
             {
                 if state.desk_running() {
-                    state.notice = Some(Notice::info("Stop desk mode before changing the edge."));
+                    state.notice = Some(Notice::info("Stop Share input before changing the edge."));
                 } else {
                     state.desk.edge = edge;
                     state.notice = None;
@@ -1522,21 +1571,24 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             order.push(Focus::Target(Target::Toggle(ToggleId::ViewerFullscreen)));
             order.push(Focus::Target(Target::Connect));
         }
-        Page::Desk => {
-            for index in 0..Edge::ALL.len() {
-                order.push(Focus::Target(Target::SegmentDeskEdge(index)));
-            }
-            order.push(Focus::Target(Target::DeskShareToggle));
-            order.push(Focus::Field(FieldId::DeskAddress));
-            order.push(Focus::Target(Target::FindDeskHost));
-            order.push(Focus::Field(FieldId::DeskCode));
-            order.push(Focus::Target(Target::DeskConnectToggle));
-        }
         Page::Displays => {
             for index in 0..state.displays.len() {
                 order.push(Focus::Target(Target::DisplayTile(index)));
             }
             order.push(Focus::Target(Target::DisplayShareButton));
+        }
+        Page::ShareInput => {
+            for index in 0..Edge::ALL.len() {
+                order.push(Focus::Target(Target::SegmentDeskEdge(index)));
+            }
+            order.push(Focus::Target(Target::DeskShareToggle));
+            order.push(Focus::Target(Target::Toggle(ToggleId::DeskAllowLan)));
+        }
+        Page::UseInput => {
+            order.push(Focus::Field(FieldId::DeskAddress));
+            order.push(Focus::Target(Target::FindDeskHost));
+            order.push(Focus::Field(FieldId::DeskCode));
+            order.push(Focus::Target(Target::DeskConnectToggle));
         }
         Page::Settings => {
             order.push(Focus::Field(FieldId::Port));
@@ -1560,6 +1612,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             for toggle in [
                 ToggleId::ViewerFullscreen,
                 ToggleId::SoftwareDecoder,
+                ToggleId::DeskAllowLan,
                 ToggleId::Autostart,
             ] {
                 order.push(Focus::Target(Target::Toggle(toggle)));
@@ -1768,7 +1821,7 @@ fn handle_field_key(hwnd: HWND, state: &mut AppState, vk: u16, lparam: LPARAM) -
                     invalidate(hwnd);
                 } else if state.page == Page::Connect {
                     activate(state, hwnd, Target::Connect);
-                } else if state.page == Page::Desk {
+                } else if state.page == Page::UseInput {
                     activate(state, hwnd, Target::DeskConnectToggle);
                 }
             }
@@ -1914,10 +1967,12 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
                     };
                     live.version = live.version.wrapping_add(1);
                 }
-                state.notice = Some(Notice::error(format!("Desk mode stopped: {error}")));
+                state.notice = Some(Notice::error(format!("Mouse & keyboard stopped: {error}")));
             }
             Err(_) => {
-                state.notice = Some(Notice::error("The desk mode task stopped unexpectedly."));
+                state.notice = Some(Notice::error(
+                    "The mouse & keyboard task stopped unexpectedly.",
+                ));
             }
         }
         dirty = true;
@@ -2871,10 +2926,115 @@ mod tests {
 
     #[test]
     fn page_indices_roundtrip() {
+        assert_eq!(Page::ALL.len(), 6);
         for page in Page::ALL {
             assert_eq!(Page::from_index(page as usize), Some(page));
         }
-        assert_eq!(Page::from_index(5), None);
+        assert_eq!(Page::from_index(5), Some(Page::Settings));
+        assert_eq!(Page::from_index(6), None);
+        // Remote desktop and mouse & keyboard pages are separate, and Settings comes last.
+        assert_eq!(Page::ShareInput.title(), "Share input");
+        assert_eq!(Page::UseInput.title(), "Use input");
+        assert_eq!(Page::ALL[5], Page::Settings);
+    }
+
+    #[test]
+    fn sidebar_summaries_show_each_feature_separately() {
+        assert_eq!(remote_status_summary(false, false), "Off");
+        assert_eq!(remote_status_summary(true, false), "Sharing");
+        assert_eq!(remote_status_summary(false, true), "Viewer open");
+        assert_eq!(remote_status_summary(true, true), "Both on");
+        assert_eq!(desk_status_summary(false, DeskRole::Host), "Off");
+        assert_eq!(desk_status_summary(false, DeskRole::Client), "Off");
+        assert_eq!(desk_status_summary(true, DeskRole::Host), "Sharing");
+        assert_eq!(desk_status_summary(true, DeskRole::Client), "In use");
+    }
+
+    #[test]
+    fn sidebar_status_rows_fit_their_column() {
+        // SAFETY: GetDC(None) returns a screen DC that is released at the end of the test.
+        let hdc = unsafe { GetDC(None) };
+        assert!(!hdc.0.is_null());
+        for dpi in [96u32, 144] {
+            let l = crate::uikit::Layout::new(dpi);
+            let available = l.px(198) - l.px(40);
+            let rows = [
+                format!("Remote desktop: {}", remote_status_summary(true, true)),
+                format!("Remote desktop: {}", remote_status_summary(false, true)),
+                format!(
+                    "Mouse & keyboard: {}",
+                    desk_status_summary(true, DeskRole::Client)
+                ),
+                format!(
+                    "Mouse & keyboard: {}",
+                    desk_status_summary(true, DeskRole::Host)
+                ),
+            ];
+            for row in rows {
+                let width =
+                    crate::uikit::text_width(hdc, l, &row, 11, 500, windows::core::w!("Segoe UI"));
+                assert!(
+                    width <= available,
+                    "{row:?} is {width} px but the column is {available} px at {dpi} DPI"
+                );
+            }
+        }
+        // SAFETY: `hdc` came from GetDC(None).
+        unsafe {
+            let _ = ReleaseDC(None, hdc);
+        }
+    }
+
+    #[test]
+    fn bind_addr_uses_each_hosts_own_lan_setting() {
+        assert_eq!(bind_addr(true), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(bind_addr(false), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mut state = test_state();
+        state.settings.allow_lan = true;
+        state.settings.desk_allow_lan = false;
+        assert_eq!(
+            bind_addr(state.settings.desk_allow_lan),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        state.settings.allow_lan = false;
+        state.settings.desk_allow_lan = true;
+        assert_eq!(
+            bind_addr(state.settings.desk_allow_lan),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+    }
+
+    #[test]
+    fn separated_pages_have_their_own_controls() {
+        let mut state = test_state();
+        state.page = Page::ShareInput;
+        let list = targets(&state);
+        assert!(list.iter().any(|(_, t)| *t == Target::DeskShareToggle));
+        assert!(
+            list.iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAllowLan))
+        );
+        assert!(!list.iter().any(|(_, t)| *t == Target::DeskConnectToggle));
+        assert!(
+            !list
+                .iter()
+                .any(|(_, t)| *t == Target::Field(FieldId::DeskAddress))
+        );
+        state.page = Page::UseInput;
+        let list = targets(&state);
+        assert!(list.iter().any(|(_, t)| *t == Target::DeskConnectToggle));
+        assert!(list.iter().any(|(_, t)| *t == Target::FindDeskHost));
+        assert!(!list.iter().any(|(_, t)| *t == Target::DeskShareToggle));
+        state.page = Page::Settings;
+        let list = targets(&state);
+        assert!(
+            list.iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::AllowLan))
+        );
+        assert!(
+            list.iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAllowLan))
+        );
     }
 
     #[test]

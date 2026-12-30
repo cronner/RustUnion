@@ -35,8 +35,13 @@ pub struct Settings {
     pub max_width: u32,
     /// Largest delivered height for the host, in pixels.
     pub max_height: u32,
-    /// Listen on all networks (`0.0.0.0`) instead of loopback only.
+    /// Listen on all networks (`0.0.0.0`) instead of loopback only for the remote desktop host.
     pub allow_lan: bool,
+    /// Listen on all networks (`0.0.0.0`) instead of loopback only for mouse & keyboard
+    /// sharing (`Share input` in the app). It is independent of `allow_lan`; a settings file
+    /// without this key starts it equal to `allow_lan` so LAN-off installs keep desk sharing
+    /// on loopback.
+    pub desk_allow_lan: bool,
     /// Accept remote mouse and keyboard input on the host.
     pub remote_input: bool,
     /// Draw the mouse cursor in display captures.
@@ -60,6 +65,7 @@ impl Default for Settings {
             max_width: 1920,
             max_height: 1080,
             allow_lan: true,
+            desk_allow_lan: true,
             remote_input: true,
             show_cursor: true,
             software_encoder: false,
@@ -125,6 +131,8 @@ pub fn valid_monitor_id(value: &str) -> bool {
 /// Parses settings from the `key=value` text form. Missing or invalid values keep defaults.
 pub fn from_text(text: &str) -> Settings {
     let mut settings = Settings::default();
+    let mut allow_lan: Option<bool> = None;
+    let mut desk_allow_lan: Option<bool> = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -156,7 +164,12 @@ pub fn from_text(text: &str) -> Settings {
             }
             "allow_lan" => {
                 if let Some(flag) = parse_bool(value) {
-                    settings.allow_lan = flag;
+                    allow_lan = Some(flag);
+                }
+            }
+            "desk_allow_lan" => {
+                if let Some(flag) = parse_bool(value) {
+                    desk_allow_lan = Some(flag);
                 }
             }
             "remote_input" => {
@@ -190,6 +203,12 @@ pub fn from_text(text: &str) -> Settings {
             _ => {}
         }
     }
+    settings.allow_lan = allow_lan.unwrap_or(settings.allow_lan);
+    // Older settings files have no `desk_allow_lan`: desk sharing followed `allow_lan`, so a
+    // LAN-off install stays on loopback after the upgrade.
+    settings.desk_allow_lan = desk_allow_lan
+        .or(allow_lan)
+        .unwrap_or(settings.desk_allow_lan);
     settings
 }
 
@@ -198,13 +217,14 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let bool_text = |value: bool| if value { "1" } else { "0" };
         format!(
-            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\n",
+            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\ndesk_allow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\n",
             self.port,
             self.fps,
             self.bitrate_mbps,
             self.max_width,
             self.max_height,
             bool_text(self.allow_lan),
+            bool_text(self.desk_allow_lan),
             bool_text(self.remote_input),
             bool_text(self.show_cursor),
             bool_text(self.software_encoder),
@@ -296,6 +316,7 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.port, 4252);
         assert!(defaults.allow_lan);
+        assert!(defaults.desk_allow_lan);
         assert!(defaults.remote_input);
         assert!(defaults.show_cursor);
         assert_eq!(from_text(&defaults.to_text()), defaults);
@@ -310,6 +331,7 @@ mod tests {
             max_width: 2560,
             max_height: 1440,
             allow_lan: false,
+            desk_allow_lan: false,
             remote_input: false,
             show_cursor: false,
             software_encoder: true,
@@ -324,7 +346,7 @@ mod tests {
     #[test]
     fn invalid_values_fall_back_or_snap_to_choices() {
         let parsed = from_text(
-            "port=80\nfps=45\nbitrate_mbps=11\nmax_size=1600x900\nallow_lan=maybe\nremote_input=0\nlast_source=window:123\n",
+            "port=80\nfps=45\nbitrate_mbps=11\nmax_size=1600x900\nallow_lan=maybe\ndesk_allow_lan=off\nremote_input=0\nlast_source=window:123\n",
         );
         assert_eq!(parsed.port, 4252);
         assert_eq!(parsed.fps, 30);
@@ -332,10 +354,32 @@ mod tests {
         assert_eq!(parsed.bitrate_mbps, 8);
         assert_eq!((parsed.max_width, parsed.max_height), (1920, 1080));
         assert!(parsed.allow_lan);
+        assert!(!parsed.desk_allow_lan);
+        assert!(from_text("desk_allow_lan=maybe\n").desk_allow_lan);
         assert!(!parsed.remote_input);
         assert_eq!(parsed.last_source, "monitor:0");
         assert_eq!(from_text("port=65535\n").port, 65535);
         assert_eq!(from_text("port=99999\n").port, 4252);
+    }
+
+    #[test]
+    fn old_settings_without_desk_lan_keep_desk_on_loopback() {
+        let old_off = from_text("port=4252\nallow_lan=0\n");
+        assert!(!old_off.allow_lan);
+        assert!(!old_off.desk_allow_lan);
+        let old_on = from_text("allow_lan=1\n");
+        assert!(old_on.allow_lan);
+        assert!(old_on.desk_allow_lan);
+        let separate = from_text("allow_lan=0\ndesk_allow_lan=1\n");
+        assert!(!separate.allow_lan);
+        assert!(separate.desk_allow_lan);
+        let separate_off = from_text("allow_lan=1\ndesk_allow_lan=0\n");
+        assert!(separate_off.allow_lan);
+        assert!(!separate_off.desk_allow_lan);
+        assert!(from_text("").desk_allow_lan);
+        let saved = from_text(&old_off.to_text());
+        assert!(!saved.allow_lan);
+        assert!(!saved.desk_allow_lan);
     }
 
     #[test]
