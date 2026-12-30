@@ -83,6 +83,22 @@ remote-desktop viewer:
   by scan code, so it works on any layout). `Leave` is also sent when `SendInput` is blocked
   (for example by a higher-privilege window) or when the session ends, and both sides release
   every key and button they still hold.
+- **Copy and paste.** Both PCs share plain text through the desk link while it is connected,
+  in both directions and whatever PC has control. Each side remembers the Windows clipboard
+  sequence number (`GetClipboardSequenceNumber`) when the session starts, so existing
+  clipboard content is never sent at connect time. A session polls the clipboard every
+  200 ms; when the sequence number changes and the clipboard holds plain Unicode text
+  (`CF_UNICODETEXT`, 1 to 65 000 bytes in UTF-8, no NUL; the cap keeps a full message plus
+  the 16-byte Noise tag inside one encrypted message), it sends `Clipboard { text }`. The
+  other PC puts the text on its clipboard and remembers the sequence number of that write,
+  so the text is not sent back; the same remembered text is also not sent again. Images,
+  files and other formats are ignored, and copying a non-text item clears the memory so the
+  same text copied later is sent again. A busy clipboard (another app holds it open) is
+  retried at the next poll for reads, and up to three times 15 ms apart for writes; a write
+  that still fails is logged and skipped. If both PCs copy at the same moment, each keeps
+  the text it received and no loop starts. Clipboard polling needs no input control, so it
+  also works while the pointer is on the sharing PC, and copying inside a handed-off window
+  syncs through the same desk link.
 - **Dragging a window to the other PC.** When the physical left-button drag that crosses the
   edge started on a title bar (tracked left-button press plus `WM_NCHITTEST` `HTCAPTION`),
   the sharing PC first injects a left-button release so the window's local move loop ends and
@@ -381,11 +397,11 @@ total frames across all sessions and the number of reconnects.
 
 | Command / option | Default | Meaning |
 |---|---|---|
-| `desk share` | – | Share this PC's physical mouse and keyboard |
+| `desk share` | – | Share this PC's physical mouse and keyboard and copied text |
 | `--bind <ip>` | `0.0.0.0` | Listen address for `desk share`; `127.0.0.1` accepts this PC only |
 | `--port <port>` | `4260` | TCP port of the desk link |
 | `--edge <edge>` | `right` | Screen edge of the sharing PC where the other PC sits (`left`, `right`, `top`, `bottom`) |
-| `desk connect <HOST:PORT>` | – | Use the other PC's mouse and keyboard; port defaults to 4260 |
+| `desk connect <HOST:PORT>` | – | Use the other PC's mouse and keyboard; copied text is shared both ways automatically; port defaults to 4260 |
 | `--code <code>` | saved code | Pairing code: `desk share` uses `host-code.txt`; `desk connect` tries `viewer.txt`, then `host-code.txt` |
 | `--no-reconnect` | off (connect retries) | Exit instead of retrying when the connection fails or ends |
 | `--name <name>` | Windows computer name | Name shown on the other PC |
@@ -394,6 +410,10 @@ Desk mode keeps the pairing code from `host-code.txt` across restarts, like the 
 host. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep TCP port 4260
 open in Windows Firewall on the sharing PC. The app uses `--bind 0.0.0.0` when **Allow other
 PCs** is on and `127.0.0.1` otherwise, always on port 4260 and with the saved host code.
+Clipboard text sync needs no option: it is on whenever a desk link is connected. Window
+handoff also opens a temporary stream port on the sharing PC besides 4260, so allow
+`rustunion.exe` in Windows Firewall. A step-by-step checklist for two real PCs is in
+[desk-two-pc-test.md](desk-two-pc-test.md).
 
 ### Autostart with Windows
 
@@ -472,6 +492,11 @@ options are kept. You can also run `autostart on` again after moving `rustunion.
   anti-cheat software block synthetic input; full-screen exclusive games may not react. Multi
   PC desk mode is meant for a trusted LAN; ports 4252 and 4260 should not be exposed to the
   internet.
+- While a desk link is connected, plain text copied on either PC replaces the other PC's
+  clipboard. Only Unicode text is sent (no images or files), at most 65 000 bytes (about
+  64 KiB) per copy, inside
+  the encrypted link; larger text stays on the PC where it was copied. Do not copy passwords
+  or other secrets you do not want on the other PC.
 - Window capture through `kessel-video`/Windows Graphics Capture includes the window frame and
   title bar; a crop to the client area is future work.
 - The host's input thread sets per-monitor DPI awareness so monitor and window rectangles are
@@ -504,8 +529,9 @@ RustUnion keeps that design as its own app: one TCP channel for video, input and
 with no dependency on DeskUnion.
 
 Desk mode reuses the same encrypted connection and pairing code on a second TCP port (4260)
-with a small message format (`src/desk.rs`: `Hello`, `Welcome`, `Enter`, `Leave`, `Input`,
-`WindowEnter`, `WindowReturn`, `Ping`, `Pong`). The low-level hook flow (edge crossing,
+with a small message format (`src/desk.rs`, protocol version 2: `Hello`, `Welcome`, `Enter`,
+`Leave`, `Input`, `WindowEnter`, `WindowReturn`, `Ping`, `Pong`, `Clipboard`). The low-level
+hook flow (edge crossing,
 cursor parking in the display center, entry warp inside the edge, release on disconnect) is
 adapted from DeskUnion (GPL-3.0-or-later), a hard fork of lan-mouse; `src/desk.rs` and
 `src/desk_win.rs` carry the attribution. RustDesk was evaluated as a code source and not
@@ -520,10 +546,11 @@ global hook loop) were written for RustUnion from the Win32 APIs instead.
 
 - Allow several viewers, per-viewer input permission, and a jitter/latency readout.
 - Optional client-area crop for window capture and a hardware overlay renderer for 4K/60 fps.
-- Optional transfer of clipboard and files between the two PCs.
+- Optional file transfer between the two PCs, clipboard images and an opt-out for text sync
+  in desk mode.
 - Desk mode: meaningful multi-monitor edge maps, a nicer handoff (client-area crop, more
-  than one handed-off window, automatic clipboard sync), file transfer, and real two-PC
-  verification of hooks, injection and window handoff.
+  than one handed-off window), file transfer, and real two-PC verification of hooks,
+  injection, clipboard sync and window handoff.
 - A saved-connections list and quality presets in the viewer.
 - Screen-reader names and roles (UI Automation) and high-contrast support for the app window.
 - Multi-monitor layout checks and DPI scaling above 150% for the app window.
@@ -551,9 +578,9 @@ dependency `winresource` (MIT), which embeds the app icon and version strings in
 ## Verification status
 
 Verified on the development PC (Windows 11, one 3840×2160 display, 150% scaling, one machine,
-loopback, release build 2026.12.1 for the release; debug build 2026.12.1 for the desk checks):
+loopback, release build 2026.12.2 for the release and the desk checks):
 
-- `cargo test` — 101 unit tests: pairing code parsing and keys, protocol encode/decode, input
+- `cargo test` — 107 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
   handshake/roundtrip/wrong-code rejection over real loopback TCP sockets, PNG snapshot
   writing, demo pattern, blit scaling/letterboxing/dimming, retry backoff and total
@@ -566,12 +593,16 @@ loopback, release build 2026.12.1 for the release; debug build 2026.12.1 for the
   field editing/selection/filters/code grouping, layout scaling, the embedded app icon PNG,
   the keyframe/backpressure gate state machine, desk message encode/decode/limits,
   edge-crossing geometry, parking/return/warp points, viewer placement and returned-window
-  position, desk address parsing, title sanitizing, and two real encrypted desk links over
-  loopback (greeting, keepalive, clean stop; wrong pairing code rejected before any desk
-  message).
+  position, desk address parsing, title sanitizing, clipboard message encode/decode/size
+  rules, the clipboard echo-suppression tracker, simulated clipboard sync between two
+  endpoints (both directions, no echo, busy clipboard, non-text copies), a maximum-size
+  clipboard message through a real encrypted connection pair, and two real encrypted desk
+  links over loopback (greeting, clean stop, wrong pairing code rejected before any desk
+  message; clipboard text both ways with echo suppression and keepalive over a simulated
+  clipboard).
 - `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass. The
-  executable's PE subsystem is Windows GUI (2); `rustunion.exe --version` prints
-  `rustunion 2026.12.0` and `--help` lists the subcommands from Git Bash, and
+  executable's PE subsystem is Windows GUI (2);   `rustunion.exe --version` prints
+  `rustunion 2026.12.2` and `--help` lists the subcommands from Git Bash, and
   `cmd /c "rustunion.exe --version"` also prints output.
 - **App icon**: `ExtractIconEx` returned a 48×48 large icon and a 24×24 small icon from
   `rustunion.exe` (system icon sizes at 150% scaling), and `LoadImageW` loaded icon resource
@@ -641,6 +672,11 @@ loopback, release build 2026.12.1 for the release; debug build 2026.12.1 for the
   clicking **Stop** closed the listener and returned to `Not sharing.` Idle and listening
   screenshots were inspected. The Connect card was not clicked at runtime (the desk client
   protocol was tested over loopback instead).
+- **Desk link and clipboard loopback**: `desk share` and `desk connect` (release build) over
+  `127.0.0.1` with the test pairing code connected, stayed connected for a few seconds with
+  clipboard polling active, and were then ended after the check; the real clipboard was not
+  written. The Desk page with the new clipboard wording and footer `Version 2026.12.2` was
+  inspected in a screenshot at 150% scaling.
 - **Handoff prerequisites**: a demo window made alpha-0 layered (with and without
   `WS_EX_TRANSPARENT`) in a temporary experiment was captured and decoded by the streaming
   host and headless viewer (3 frames, non-black); `view 127.0.0.1:4298 --position 120,140
@@ -662,6 +698,10 @@ Not verified:
   edge, the hidden window receiving injected input, and dragging the viewer window back over
   the edge. The pieces (WGC on alpha-0 layered windows, temporary host, positioned viewer)
   were each checked separately.
+- Clipboard transfer between two real PCs with the real Windows clipboard. The message format,
+  echo suppression and two-sided sync are unit-tested with a simulated clipboard; the Win32
+  clipboard read/write code and the desk session loop (including clipboard polling) ran on
+  the development PC, but no test wrote the real clipboard.
 - A hardware H.264 decoder in the viewer (the viewer selected the software decoder on the
   development PC).
 - Real physical mouse and keyboard input from the viewer into the host desktop, including

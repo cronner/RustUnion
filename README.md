@@ -6,9 +6,10 @@ own mouse and keyboard, and reconnects by itself when the host restarts or the n
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
 pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 2026.12.1, tested on one Windows 11 PC over loopback. A session between two separate
-> PCs, real physical input injection, real edge crossing between two PCs and a real Windows
-> login with autostart have not been verified yet. See [Verification](#verification).
+> **Status:** 2026.12.2, tested on one Windows 11 PC over loopback. A session between two separate
+> PCs, real physical input injection, real edge crossing between two PCs, clipboard transfer
+> between two PCs and a real Windows login with autostart have not been verified yet. See
+> [Verification](#verification).
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -23,8 +24,9 @@ pairing, the viewer window, input injection, the app window and Windows autostar
     (waiting, viewer connected, streaming).
   - **Connect** — enter the host address and pairing code and open the viewer; full-screen
     toggle and built-in tips.
-  - **Desk** — share this PC's mouse and keyboard at a chosen screen edge (**Share**), or
-    connect to a PC that shares (**Connect**); shows the desk status and pairing code.
+  - **Desk** — share this PC's mouse, keyboard and copied text at a chosen screen edge
+    (**Share**), or connect to a PC that shares (**Connect**); shows the desk status and
+    pairing code.
   - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
     to choose what to share and start or stop sharing from there.
   - **Settings** — port, Allow other PCs, Remote control, Show cursor, Software encoder,
@@ -42,6 +44,11 @@ pairing, the viewer window, input injection, the app window and Windows autostar
   cross the edge; the window disappears on the sharing PC, appears in a viewer window near
   the other PC's edge and accepts the shared mouse and keyboard. Drag that viewer window to
   the screen edge (or close it) to send the window back to the sharing PC.
+- **Copy and paste (Desk mode):** plain text copied on either PC (`Ctrl+C`) goes over the
+  encrypted desk link and lands on the other PC's clipboard, ready for `Ctrl+V` there. It
+  works both ways while the link is connected, up to 65 000 bytes (about 64 KiB) per copy,
+  text only. Existing clipboard content is not sent when the link connects, and text received
+  from the other PC is not echoed back.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -138,12 +145,16 @@ disconnect instead of retrying.
 3. Move the pointer to the chosen edge on the sharing PC: the other PC now gets mouse and
    keyboard. Move its pointer back to its edge to return, or press `Ctrl+Alt+Q` on the
    sharing PC.
-4. Drag a window by its title bar over the edge: it opens in a viewer window on the other PC.
+4. Copy text on either PC (`Ctrl+C`) and paste it on the other (`Ctrl+V`). Text is shared
+   both ways while the desk link is connected.
+5. Drag a window by its title bar over the edge: it opens in a viewer window on the other PC.
    Drag that viewer window to the edge or close it to send the window back.
 
-Both PCs need TCP port 4260 open on private networks. Without `--code` the client uses its
-saved `viewer.txt` code, then its own `host-code.txt`. Without `--bind 0.0.0.0` (command line)
-or **Allow other PCs** (app Settings) desk mode only listens on loopback.
+Both PCs need TCP port 4260 open on private networks, and for window handoff the sharing PC
+must allow `rustunion.exe` (it opens a temporary stream port). Without `--code` the client
+uses its saved `viewer.txt` code, then its own `host-code.txt`. Without `--bind 0.0.0.0`
+(command line) or **Allow other PCs** (app Settings) desk mode only listens on loopback. A
+step-by-step check on two real PCs is in [docs/desk-two-pc-test.md](docs/desk-two-pc-test.md).
 
 ### Start the host with Windows
 
@@ -172,8 +183,8 @@ are needed. To stop a hidden host, turn the switch off and end `rustunion.exe` i
 | `rustunion list` | List displays and visible windows with source ids |
 | `rustunion host [OPTIONS]` | Share a display (default) or window and accept remote input |
 | `rustunion view [HOST:PORT] [OPTIONS]` | Connect, view and control a host; retries automatically |
-| `rustunion desk share [OPTIONS]` | Share this PC's mouse and keyboard; the other PC sits at `--edge left\|right\|top\|bottom` |
-| `rustunion desk connect <HOST[:PORT]> [OPTIONS]` | Use another PC's mouse and keyboard and get handed-off windows |
+| `rustunion desk share [OPTIONS]` | Share this PC's mouse, keyboard and copied text; the other PC sits at `--edge left\|right\|top\|bottom` |
+| `rustunion desk connect <HOST[:PORT]> [OPTIONS]` | Use another PC's mouse, keyboard and copied text, and get handed-off windows |
 | `rustunion demo [--size WxH] [--fps N]` | Open an animated test window for loopback checks |
 | `rustunion autostart [status\|on\|off] [-- HOST OPTIONS]` | Show or change the login entry |
 
@@ -211,19 +222,23 @@ pixel conversion path.
 ## Verification
 
 Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
-release build 2026.12.1 for the release, debug build 2026.12.1 for the desk checks):
+release build 2026.12.2 for the release and the desk checks):
 
-- `cargo test` — 101 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 107 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
   mapping, pointer clamping, record mode, autostart quoting and private-key registry round
   trips, settings file parsing and login arguments, display layout fitting, text-field
   editing and filters, the embedded app icon PNG, the frame gate, plus desk mode: message
   encode/decode and limits, edge-crossing geometry, cursor parking/return/warp points, window
-  placement and return position, address parsing, title sanitizing, and two real encrypted
-  desk links over loopback (greeting, keepalive, clean stop; wrong pairing code rejected).
+  placement and return position, address parsing, title sanitizing, clipboard message
+  encode/decode/size rules, the clipboard echo-suppression tracker, simulated clipboard sync
+  between two endpoints (both directions, no echo, busy clipboard, non-text copies), a
+  maximum-size clipboard message through a real encrypted connection pair, and two real
+  encrypted desk links over loopback (greeting, clean stop, wrong pairing code rejected;
+  clipboard text both ways with echo suppression and keepalive over a simulated clipboard).
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
-  print output, and `rustunion 2026.12.0` is printed.
+  print output, and `rustunion 2026.12.2` is printed.
 - **App window** at 150% scaling with private registry test keys and a private data folder,
   driven by synthetic window messages and checked with screenshots of every page: Share
   (source list, Start sharing → listening on 192.168.1.141:5055, Stop sharing), Connect
@@ -241,6 +256,11 @@ release build 2026.12.1 for the release, debug build 2026.12.1 for the desk chec
 - **Viewer placement for handed-off windows**: `view ... --position 120,140 --size 700x420`
   opened a streaming viewer whose outer window rect was `120,140` with a `700x420` client
   area (hardware H.264 encoder, `RustUnion Demo`, 30 fps).
+- **Desk link and clipboard loopback**: `desk share` and `desk connect` (release build) over
+  `127.0.0.1` with the test pairing code connected, stayed connected for a few seconds with
+  clipboard polling active, and were then ended after the check; the real clipboard was not
+  written. The Desk page with the new clipboard wording and footer `Version 2026.12.2` was
+  inspected in a screenshot at 150% scaling.
 - **Loopback stream from the app**: with the app hosting the primary display, the headless
   viewer decoded 3 frames (0 decode errors) with the hardware H.264 encoder; from Connect,
   the viewer opened as its own process titled
@@ -276,6 +296,10 @@ Not verified:
   separately: Windows Graphics Capture streams an alpha-0 layered window, the temporary
   stream host works, and the viewer opens at the requested position and size; the physical
   drag across the edge was not performed.
+- Clipboard transfer between two real PCs with the real Windows clipboard. The message
+  format, echo suppression and two-sided sync are unit-tested with a simulated clipboard;
+  the Win32 clipboard read/write code and the desk session loop (including clipboard
+  polling) ran on the development PC, but no test wrote the real clipboard.
 - The icon as actually drawn on the taskbar itself (the Explorer file icon was extracted
   through the shell and matched), and icon rendering at other DPI scalings.
 - A real Windows login/logout with autostart on, and the `Ctrl+Alt+S` chord from a physical
@@ -304,6 +328,11 @@ Not verified:
   Some games and anti-cheat software block synthetic input; full-screen exclusive games may
   not react. Multi-PC desk mode is meant for a trusted LAN; anyone with the pairing code can
   take over the keyboard, mouse and the connection while it runs.
+- While a desk link is connected, plain text copied on either PC replaces the other PC's
+  clipboard. Only Unicode text is sent (no images or files), at most 65 000 bytes (about
+  64 KiB) per copy, inside
+  the encrypted link; larger text stays on the PC where it was copied. Do not copy passwords
+  or other secrets you do not want on the other PC.
 - Window capture includes the window frame and title bar; a client-area crop is future work.
 - A static window produces only an initial frame until its content changes.
 

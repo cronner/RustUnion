@@ -9,6 +9,48 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2026.12.2] - 2026-12-29
+
+### Added
+
+- **Copy and paste in desk mode:** plain Unicode text copied on either PC (`Ctrl+C`) is sent
+  over the encrypted desk link and put on the other PC's clipboard for `Ctrl+V` there. It
+  works both ways while the link is connected, whatever PC has input control, and also for
+  text copied inside a handed-off window. Copies of 1 byte to 65 000 bytes (about 64 KiB,
+  UTF-8) are synced; that cap keeps one message plus the 16-byte Noise tag inside a single
+  encrypted message. Empty text, NUL characters and larger text stay on the PC where they
+  were copied. Images,
+  files and other clipboard formats are ignored. Existing clipboard content is not sent when
+  the link connects, and text received from the other PC is not echoed back. Sessions poll
+  the clipboard every 200 ms; a busy clipboard is retried (reads at the next poll, writes up
+  to three times, 15 ms apart). Console logs show only character counts, never the text.
+- **Two-PC desk test checklist:** `docs/desk-two-pc-test.md` walks through setup, mouse and
+  keyboard, copy and paste and window handoff, with a troubleshooting table.
+
+### Changed
+
+- **Desk protocol version 2:** adds the `Clipboard { text }` message (tag 9, allowed above the
+  1024-byte limit of other messages). A 2026.12.1 peer is rejected at the greeting with a
+  version error instead of failing on the first copy.
+- The Desk page subtitle, the Share card description and the `desk share` / `desk connect`
+  help texts now mention shared copied text.
+
+### Notes
+
+- Verification for 2026.12.2: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test` (107 tests, including clipboard
+  message round trip and limits, the echo-suppression tracker, simulated two-sided
+  clipboard sync, a maximum-size clipboard message through a real encrypted connection, and
+  the loopback desk link moving clipboard text both ways without echo), the release build
+  (`rustunion 2026.12.2` prints from `--version`), the Desk
+  page at 150% scaling with the new wording and footer `Version 2026.12.2` (screenshot),
+  and a loopback `desk share`/`desk connect` run (release build) that connected and stayed
+  connected for a few seconds with clipboard polling active before the processes were ended.
+  Clipboard sync between two real PCs with the real Windows clipboard was not run: no test
+  wrote the real clipboard. Real physical mouse and keyboard sharing and real window
+  dragging between two PCs are still not verified; `docs/desk-two-pc-test.md` is the
+  checklist for those.
+
 ## [2026.12.1] - 2026-12-29
 
 ### Added

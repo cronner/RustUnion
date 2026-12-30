@@ -1787,7 +1787,7 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "When the pointer leaves this PC at the chosen edge, the other PC takes over the mouse and keyboard. Drag a window over the edge to send it to the other PC.",
+        "When the pointer leaves at the chosen edge, the other PC takes over the mouse and keyboard. Copied text is shared both ways; drag a window over the edge to send it.",
         12,
         400,
         SEGOE,

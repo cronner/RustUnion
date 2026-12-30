@@ -20,8 +20,8 @@ use thiserror::Error;
 /// Default TCP port for desk mode. The streaming host uses 4252, so both can run side by side.
 pub const DESK_DEFAULT_PORT: u16 = 4260;
 
-/// Version of the desk message format.
-pub const DESK_PROTOCOL_VERSION: u16 = 1;
+/// Version of the desk message format. Version 2 adds `Clipboard`.
+pub const DESK_PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -29,8 +29,20 @@ pub const MAX_NAME_LEN: usize = 64;
 /// Maximum window title length in bytes.
 pub const MAX_TITLE_LEN: usize = 256;
 
-/// Maximum size of one encoded desk message in bytes.
+/// Maximum size of one encoded desk message in bytes (all messages except `Clipboard`).
 pub const MAX_DESK_MESSAGE: usize = 1024;
+
+/// Maximum clipboard text size in UTF-8 bytes. Larger copies stay on the PC where they were
+/// copied. 65 000 bytes (about 64 KiB) leaves room for the message header and the 16-byte
+/// Noise tag inside one encrypted message (65 535 bytes).
+pub const MAX_CLIPBOARD_LEN: usize = 65_000;
+
+/// Maximum size of one encoded `Clipboard` message in bytes (tag, 4-byte length, text).
+pub const MAX_CLIPBOARD_MESSAGE: usize = 1 + 4 + MAX_CLIPBOARD_LEN;
+
+// One maximum-size clipboard message plus the AEAD tag must fit in one Noise message, or
+// `SecureConnection::send` would reject it and end the session.
+const _: () = assert!(MAX_CLIPBOARD_MESSAGE + 16 <= crate::secure::MAX_NOISE_MESSAGE);
 
 /// How far inside the entry edge the cursor is warped on the PC that receives control.
 pub const WARP_INSET: i32 = 8;
@@ -254,6 +266,7 @@ const TAG_WINDOW_ENTER: u8 = 5;
 const TAG_WINDOW_RETURN: u8 = 6;
 const TAG_PING: u8 = 7;
 const TAG_PONG: u8 = 8;
+const TAG_CLIPBOARD: u8 = 9;
 
 /// A message on the encrypted desk link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +317,11 @@ pub enum DeskMessage {
     Ping,
     /// Keepalive reply.
     Pong,
+    /// Either direction: plain Unicode text copied on one PC, for the other PC's clipboard.
+    Clipboard {
+        /// The copied text, 1 to [`MAX_CLIPBOARD_LEN`] UTF-8 bytes, without NUL characters.
+        text: String,
+    },
 }
 
 fn valid_text(text: &str, max: usize, what: &str) -> Result<(), DeskError> {
@@ -326,6 +344,21 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
     #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(text.len() as u16).to_be_bytes());
     out.extend_from_slice(text.as_bytes());
+}
+
+/// Clipboard text may contain newlines, tabs and any other character a document has, but not
+/// NUL (Windows text ends at NUL) and only up to [`MAX_CLIPBOARD_LEN`] UTF-8 bytes.
+fn valid_clipboard(text: &str) -> Result<(), DeskError> {
+    if text.is_empty() {
+        return Err(DeskError::format("clipboard text is empty"));
+    }
+    if text.len() > MAX_CLIPBOARD_LEN {
+        return Err(DeskError::format("clipboard text is too long"));
+    }
+    if text.contains('\0') {
+        return Err(DeskError::format("clipboard text contains NUL"));
+    }
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -478,6 +511,14 @@ impl DeskMessage {
             }
             DeskMessage::Ping => out.push(TAG_PING),
             DeskMessage::Pong => out.push(TAG_PONG),
+            DeskMessage::Clipboard { text } => {
+                valid_clipboard(text)?;
+                let len = u32::try_from(text.len())
+                    .map_err(|_| DeskError::format("clipboard text is too long"))?;
+                out.push(TAG_CLIPBOARD);
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
         }
         Ok(out)
     }
@@ -487,7 +528,12 @@ impl DeskMessage {
         if bytes.is_empty() {
             return Err(DeskError::format("empty message"));
         }
-        if bytes.len() > MAX_DESK_MESSAGE {
+        let limit = if bytes[0] == TAG_CLIPBOARD {
+            MAX_CLIPBOARD_MESSAGE
+        } else {
+            MAX_DESK_MESSAGE
+        };
+        if bytes.len() > limit {
             return Err(DeskError::format("message is too large"));
         }
         let mut reader = Reader::new(bytes);
@@ -567,10 +613,82 @@ impl DeskMessage {
             TAG_WINDOW_RETURN => DeskMessage::WindowReturn { y: reader.u16()? },
             TAG_PING => DeskMessage::Ping,
             TAG_PONG => DeskMessage::Pong,
+            TAG_CLIPBOARD => {
+                let len = usize::try_from(reader.u32()?)
+                    .map_err(|_| DeskError::format("invalid clipboard length"))?;
+                if len == 0 || len > MAX_CLIPBOARD_LEN {
+                    return Err(DeskError::format(format!("invalid clipboard length {len}")));
+                }
+                let raw = reader.take(len)?;
+                let text = std::str::from_utf8(raw)
+                    .map_err(|_| DeskError::format("clipboard text is not valid UTF-8"))?;
+                valid_clipboard(text)?;
+                DeskMessage::Clipboard {
+                    text: text.to_owned(),
+                }
+            }
             other => return Err(DeskError::format(format!("unknown message tag {other}"))),
         };
         reader.finish()?;
         Ok(message)
+    }
+}
+
+/// Decides when clipboard text must cross the desk link and keeps a copy from bouncing back
+/// and forth between the two PCs.
+///
+/// Windows bumps the clipboard sequence number on every change. A session remembers the last
+/// sequence number it handled and the last text it sent or applied, so text that arrives from
+/// the other PC and is written locally is not sent back, and nothing already on the clipboard
+/// when the link connects is sent at all.
+#[derive(Clone, Debug)]
+pub struct ClipboardTracker {
+    last_seq: u32,
+    last_text: Option<String>,
+}
+
+impl ClipboardTracker {
+    /// Start tracking from the clipboard state `seq`; existing clipboard content is not sent.
+    pub fn new(seq: u32) -> Self {
+        Self {
+            last_seq: seq,
+            last_text: None,
+        }
+    }
+
+    /// Whether the clipboard changed since the last tracked state.
+    pub fn seq_changed(&self, seq: u32) -> bool {
+        seq != self.last_seq
+    }
+
+    /// The local clipboard changed to sequence `seq`. `text` is the new clipboard text, or
+    /// `None` when the clipboard holds no plain text (for example an image). Returns the text
+    /// to send to the other PC, if any.
+    pub fn local_change(&mut self, seq: u32, text: Option<&str>) -> Option<String> {
+        if seq == self.last_seq {
+            return None;
+        }
+        self.last_seq = seq;
+        match text {
+            Some(text) => {
+                if self.last_text.as_deref() == Some(text) {
+                    return None;
+                }
+                self.last_text = Some(text.to_owned());
+                Some(text.to_owned())
+            }
+            None => {
+                self.last_text = None;
+                None
+            }
+        }
+    }
+
+    /// Text from the other PC was written to the local clipboard, which now has sequence number
+    /// `seq`. Remember it so the next poll does not send it back.
+    pub fn applied_remote(&mut self, seq: u32, text: &str) {
+        self.last_seq = seq;
+        self.last_text = Some(text.to_owned());
     }
 }
 
@@ -1194,5 +1312,152 @@ mod tests {
         window.extend_from_slice(&100u32.to_be_bytes());
         window.extend_from_slice(&0u16.to_be_bytes());
         assert!(DeskMessage::decode(&window).is_err());
+    }
+
+    #[test]
+    fn clipboard_messages_round_trip() {
+        for text in [
+            "hello".to_owned(),
+            "Hej med dig\nlinje 2\tog \"citat\" 🎉".to_owned(),
+            "x".repeat(MAX_CLIPBOARD_LEN),
+        ] {
+            let message = DeskMessage::Clipboard { text };
+            let bytes = message.encode().expect("encode");
+            assert!(bytes.len() <= MAX_CLIPBOARD_MESSAGE);
+            assert!(bytes.len() <= 5 + MAX_CLIPBOARD_LEN);
+            assert_eq!(DeskMessage::decode(&bytes).expect("decode"), message);
+        }
+    }
+
+    #[test]
+    fn clipboard_messages_are_validated() {
+        // Too long for the link, empty, or with a NUL.
+        for text in [
+            "x".repeat(MAX_CLIPBOARD_LEN + 1),
+            String::new(),
+            "a\0b".to_owned(),
+        ] {
+            assert!(DeskMessage::Clipboard { text }.encode().is_err());
+        }
+        // Only clipboard messages may exceed the normal 1024-byte message limit.
+        let long = DeskMessage::Clipboard {
+            text: "y".repeat(MAX_CLIPBOARD_LEN),
+        }
+        .encode()
+        .expect("encode");
+        let mut oversized = long.clone();
+        oversized.push(0);
+        assert!(DeskMessage::decode(&oversized).is_err());
+        let mut hello = vec![TAG_HELLO, 0, 2, 0, 1];
+        hello.resize(MAX_DESK_MESSAGE + 1, b'a');
+        assert!(DeskMessage::decode(&hello).is_err());
+        // Declared length zero, over the limit, or longer than the message; invalid UTF-8.
+        assert!(DeskMessage::decode(&[TAG_CLIPBOARD, 0, 0, 0, 0]).is_err());
+        let mut too_long = vec![TAG_CLIPBOARD];
+        too_long.extend_from_slice(&u32::try_from(MAX_CLIPBOARD_LEN + 1).unwrap().to_be_bytes());
+        too_long.resize(5 + MAX_CLIPBOARD_LEN + 1, b'a');
+        assert!(DeskMessage::decode(&too_long).is_err());
+        assert!(DeskMessage::decode(&[TAG_CLIPBOARD, 0, 0, 0, 5, b'a']).is_err());
+        assert!(DeskMessage::decode(&[TAG_CLIPBOARD, 0, 0, 0, 2, 0xFF, 0xFE]).is_err());
+        let mut nul = vec![TAG_CLIPBOARD];
+        nul.extend_from_slice(&3u32.to_be_bytes());
+        nul.extend_from_slice(b"a\0b");
+        assert!(DeskMessage::decode(&nul).is_err());
+        // Trailing bytes are rejected for clipboard messages too.
+        let mut trailing = [TAG_CLIPBOARD, 0, 0, 0, 1].to_vec();
+        trailing.push(b'a');
+        trailing.push(b'b');
+        assert!(DeskMessage::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn clipboard_tracker_sends_new_text_once_and_suppresses_echoes() {
+        let mut tracker = ClipboardTracker::new(10);
+        // Nothing already on the clipboard at connect time is sent.
+        assert!(!tracker.seq_changed(10));
+        assert_eq!(tracker.local_change(10, Some("old")), None);
+        // A new local copy is sent once.
+        assert!(tracker.seq_changed(11));
+        assert_eq!(
+            tracker.local_change(11, Some("hello")),
+            Some("hello".into())
+        );
+        assert!(!tracker.seq_changed(11));
+        // The same text again (new sequence) is not sent a second time.
+        assert_eq!(tracker.local_change(12, Some("hello")), None);
+        // Text from the other PC is written locally and must not bounce back.
+        tracker.applied_remote(13, "from B");
+        assert!(!tracker.seq_changed(13));
+        assert_eq!(tracker.local_change(13, Some("from B")), None);
+        // A different local copy after that is sent.
+        assert_eq!(
+            tracker.local_change(14, Some("new local")),
+            Some("new local".into())
+        );
+        // Copying a non-text item (image, files) resets the memory, so the same text copied
+        // again later is sent again.
+        assert_eq!(tracker.local_change(15, None), None);
+        assert_eq!(
+            tracker.local_change(16, Some("new local")),
+            Some("new local".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_tracker_does_not_echo_between_two_sides() {
+        let mut a = ClipboardTracker::new(0);
+        let mut b = ClipboardTracker::new(0);
+        // A copies text: B applies it, then B's poll sees the written sequence and sends nothing.
+        let sent = a.local_change(1, Some("fra A")).expect("A sends");
+        b.applied_remote(1, &sent);
+        assert!(!b.seq_changed(1));
+        assert_eq!(b.local_change(1, Some("fra A")), None);
+        assert!(!a.seq_changed(1));
+        // B copies text: A applies it, no echo on either side.
+        let sent = b.local_change(2, Some("fra B")).expect("B sends");
+        a.applied_remote(2, &sent);
+        assert_eq!(a.local_change(2, Some("fra B")), None);
+        assert!(!a.seq_changed(2));
+        assert!(!b.seq_changed(2));
+    }
+
+    /// A maximum-size clipboard message must pass through a real encrypted connection: one
+    /// Noise message carries 65 519 plaintext bytes at most.
+    #[test]
+    fn max_clipboard_message_fits_one_noise_message() {
+        use crate::pairing::psk_from_code;
+        use crate::secure::SecureConnection;
+        use std::net::{TcpListener, TcpStream};
+
+        let message = DeskMessage::Clipboard {
+            text: "z".repeat(MAX_CLIPBOARD_LEN),
+        };
+        let encoded = message.encode().expect("encode");
+        assert_eq!(encoded.len(), MAX_CLIPBOARD_MESSAGE);
+
+        let psk = psk_from_code("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").expect("psk");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server_psk = psk;
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut conn = SecureConnection::accept(stream, &server_psk).expect("handshake");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(bytes) = conn.poll_recv().expect("receive") {
+                    return DeskMessage::decode(&bytes).expect("decode");
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the maximum clipboard message never arrived"
+                );
+            }
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut client = SecureConnection::connect(stream, &psk).expect("handshake");
+        client
+            .send(&encoded)
+            .expect("a maximum clipboard message fits one Noise message");
+        assert_eq!(server.join().expect("server thread"), message);
     }
 }

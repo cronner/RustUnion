@@ -158,7 +158,7 @@ impl Page {
             Page::Share => "Let another PC see and control this PC.",
             Page::Connect => "View and control another PC in its own window.",
             Page::Desk => {
-                "Share one mouse and keyboard with another PC and drag windows between them."
+                "Share mouse, keyboard and copied text with another PC, and drag windows between them."
             }
             Page::Displays => "This is how Windows arranges your screens. Pick the one to share.",
             Page::Settings => "Sharing, video, viewer and startup options.",

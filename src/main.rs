@@ -28,7 +28,7 @@ enum Command {
     Host(HostArgs),
     /// Connect to a host, view it and control it with local mouse and keyboard; retries on its own
     View(ViewArgs),
-    /// Share one mouse and keyboard with another PC (software KVM) and drag windows between PCs
+    /// Share one mouse, keyboard and copied text with another PC (software KVM), and drag windows
     Desk(DeskArgs),
     /// Open an animated test window for loopback tests
     Demo(DemoArgs),
@@ -132,9 +132,9 @@ struct DeskArgs {
 
 #[derive(Subcommand)]
 enum DeskAction {
-    /// Share this PC's mouse and keyboard; the other PC sits at the chosen screen edge
+    /// Share this PC's mouse, keyboard and copied text; the other PC sits at the chosen edge
     Share(DeskShareArgs),
-    /// Use another PC's mouse and keyboard and get windows dragged over from it
+    /// Use another PC's mouse, keyboard and copied text, and get windows dragged over from it
     Connect(DeskConnectArgs),
 }
 

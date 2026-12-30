@@ -29,7 +29,17 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -61,9 +71,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config;
 use crate::desk::{
-    DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput, DeskMessage,
-    DisplayRect, Edge, MAX_NAME_LEN, MAX_TITLE_LEN, clamp_to_display, crossed_edge, parking_point,
-    return_point, returned_window_position, vertical_fraction, viewer_placement, warp_point,
+    ClipboardTracker, DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput,
+    DeskMessage, DisplayRect, Edge, MAX_CLIPBOARD_LEN, MAX_NAME_LEN, MAX_TITLE_LEN,
+    clamp_to_display, crossed_edge, parking_point, return_point, returned_window_position,
+    vertical_fraction, viewer_placement, warp_point,
 };
 use crate::displays;
 use crate::host::{self, HostOptions, SourceChoice};
@@ -1383,6 +1394,16 @@ pub fn run_desk_host_controlled(
     stop: Arc<AtomicBool>,
     on_event: DeskCallback,
 ) -> Result<(), String> {
+    run_desk_host_with(options, stop, on_event, &SystemClipboard)
+}
+
+/// Host loop with an explicit clipboard backend (tests pass a simulated clipboard).
+fn run_desk_host_with(
+    options: DeskHostOptions,
+    stop: Arc<AtomicBool>,
+    on_event: DeskCallback,
+    clipboard_io: &dyn ClipboardIo,
+) -> Result<(), String> {
     let (code, psk) = resolve_host_code(&options.code)?;
     let server_name = options
         .name
@@ -1493,6 +1514,7 @@ pub fn run_desk_host_controlled(
                     options.edge,
                     &code,
                     stream_bind,
+                    clipboard_io,
                     &stop,
                     &on_event,
                 );
@@ -1513,11 +1535,202 @@ pub fn run_desk_host_controlled(
     }
 }
 
+/// How often desk sessions look for a new local copy.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(200);
+
+/// What a clipboard read found.
+enum ClipboardRead {
+    /// Plain text that fits the desk link.
+    Text(String),
+    /// The clipboard changed but holds no plain text (or text that cannot be sent).
+    NoText,
+    /// Another app holds the clipboard open; try again at the next poll.
+    Busy,
+}
+
+/// Local clipboard access for desk sync. Separated from the Win32 calls so tests can use a
+/// simulated clipboard instead of the real one.
+trait ClipboardIo {
+    /// Current clipboard sequence number; it changes with every clipboard update.
+    fn sequence(&self) -> u32;
+    /// Read local clipboard text.
+    fn read(&self) -> ClipboardRead;
+    /// Put plain text on the local clipboard; false when the clipboard is busy.
+    fn write(&self, text: &str) -> bool;
+}
+
+/// The real Windows clipboard of this PC.
+struct SystemClipboard;
+
+impl ClipboardIo for SystemClipboard {
+    fn sequence(&self) -> u32 {
+        // SAFETY: `GetClipboardSequenceNumber` has no preconditions and cannot fail.
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    fn read(&self) -> ClipboardRead {
+        // SAFETY: the clipboard is opened and closed in this function; the returned handle is
+        // owned by the clipboard and is only read while it is locked.
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return ClipboardRead::Busy;
+            }
+            let result = (|| {
+                let format = CF_UNICODETEXT.0 as u32;
+                if IsClipboardFormatAvailable(format).is_err() {
+                    return ClipboardRead::NoText;
+                }
+                let Ok(handle) = GetClipboardData(format) else {
+                    return ClipboardRead::NoText;
+                };
+                let global = HGLOBAL(handle.0);
+                let ptr = GlobalLock(global) as *const u16;
+                if ptr.is_null() {
+                    return ClipboardRead::NoText;
+                }
+                let capacity = (GlobalSize(global) / size_of::<u16>()).max(1);
+                let mut len = 0usize;
+                // SAFETY: the clipboard text is NUL-terminated inside a block of `capacity`
+                // UTF-16 units; the walk stops at the terminator or the block end.
+                while len < capacity && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                // SAFETY: the first `len` UTF-16 units are initialized while the block is locked.
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(global);
+                // The slice ends at the first NUL, so the text cannot contain one.
+                if text.is_empty() || text.len() > MAX_CLIPBOARD_LEN {
+                    ClipboardRead::NoText
+                } else {
+                    ClipboardRead::Text(text)
+                }
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    fn write(&self, text: &str) -> bool {
+        for attempt in 0..3 {
+            // SAFETY: the clipboard is opened and closed in this function; the global memory
+            // block is allocated, filled while locked, and handed to the clipboard on success.
+            let written = unsafe {
+                if OpenClipboard(None).is_err() {
+                    false
+                } else {
+                    let done = (|| {
+                        let _ = EmptyClipboard();
+                        let units: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        let bytes = units.len() * size_of::<u16>();
+                        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+                            return false;
+                        };
+                        let ptr = GlobalLock(memory) as *mut u16;
+                        if ptr.is_null() {
+                            return false;
+                        }
+                        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+                        let _ = GlobalUnlock(memory);
+                        SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok()
+                    })();
+                    let _ = CloseClipboard();
+                    done
+                }
+            };
+            if written {
+                return true;
+            }
+            if attempt < 2 {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        false
+    }
+}
+
+/// Keeps the local clipboard and the other PC's clipboard in step while a desk session runs.
+struct ClipboardSync<'a> {
+    io: &'a dyn ClipboardIo,
+    tracker: ClipboardTracker,
+    last_poll: Option<Instant>,
+}
+
+impl<'a> ClipboardSync<'a> {
+    /// Start watching from the current clipboard state; existing clipboard content is not sent.
+    fn start(io: &'a dyn ClipboardIo) -> Self {
+        Self {
+            io,
+            tracker: ClipboardTracker::new(io.sequence()),
+            last_poll: None,
+        }
+    }
+
+    /// Check the local clipboard (at most every [`CLIPBOARD_POLL`]). Returns text to send to the
+    /// other PC when the user copied something new.
+    fn poll(&mut self, now: Instant) -> Option<String> {
+        if let Some(last) = self.last_poll
+            && now.duration_since(last) < CLIPBOARD_POLL
+        {
+            return None;
+        }
+        self.last_poll = Some(now);
+        let seq = self.io.sequence();
+        if !self.tracker.seq_changed(seq) {
+            return None;
+        }
+        match self.io.read() {
+            ClipboardRead::Busy => None,
+            ClipboardRead::NoText => {
+                let _ = self.tracker.local_change(seq, None);
+                None
+            }
+            ClipboardRead::Text(text) => self.tracker.local_change(seq, Some(&text)),
+        }
+    }
+
+    /// Put text from the other PC on the local clipboard. Returns false when the clipboard
+    /// could not be written.
+    fn apply_remote(&mut self, text: &str) -> bool {
+        if self.io.write(text) {
+            self.tracker.applied_remote(self.io.sequence(), text);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle a `Clipboard` message from the other PC. Logs only the character count.
+    fn receive(&mut self, text: &str) {
+        if self.apply_remote(text) {
+            println!(
+                "Clipboard: text from the other PC is ready to paste ({} characters)",
+                text.chars().count()
+            );
+        } else {
+            eprintln!(
+                "Could not put text from the other PC on the clipboard (another app may be holding it)"
+            );
+        }
+    }
+
+    /// Poll the local clipboard and send a new local copy to the other PC.
+    fn send_local(&mut self, conn: &mut SecureConnection, now: Instant) -> Result<(), String> {
+        if let Some(text) = self.poll(now) {
+            let characters = text.chars().count();
+            send_desk(conn, &DeskMessage::Clipboard { text })?;
+            println!("Clipboard: sent {characters} characters to the other PC");
+        }
+        Ok(())
+    }
+}
+
 fn run_host_session(
     conn: &mut SecureConnection,
     edge: Edge,
     code: &str,
     stream_bind: IpAddr,
+    clipboard_io: &dyn ClipboardIo,
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
 ) -> Result<(), String> {
@@ -1534,6 +1747,7 @@ fn run_host_session(
     let mut pending = (0i32, 0i32);
     let mut last_flush = Instant::now();
     let mut liveness = Liveness::new(Instant::now());
+    let mut clipboard = ClipboardSync::start(clipboard_io);
     let result = loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
@@ -1576,6 +1790,7 @@ fn run_host_session(
                             }
                         }
                         DeskMessage::Pong => {}
+                        DeskMessage::Clipboard { text } => clipboard.receive(&text),
                         _ => {}
                     }
                 }
@@ -1698,6 +1913,10 @@ fn run_host_session(
             let title = handoff.title.clone();
             handoff.stop_and_restore(Some((edge, u16::MAX / 2)));
             emit(DeskEvent::WindowReturned { title });
+        }
+        // Text copied on this PC goes to the other PC.
+        if let Err(e) = clipboard.send_local(conn, Instant::now()) {
+            break Err(e);
         }
         let now = Instant::now();
         if liveness.keepalive_due(now) {
@@ -1848,7 +2067,15 @@ fn run_client_once(
         peer: address_text,
     });
     let barrier = server_edge.opposite();
-    let result = run_client_session(&mut conn, host, barrier, code, stop, emit.as_ref());
+    let result = run_client_session(
+        &mut conn,
+        host,
+        barrier,
+        code,
+        &SystemClipboard,
+        stop,
+        emit.as_ref(),
+    );
     result.map(|()| ClientOnce::Ended)
 }
 
@@ -1942,6 +2169,7 @@ fn run_client_session(
     host: &str,
     barrier: Edge,
     code: &str,
+    clipboard_io: &dyn ClipboardIo,
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
 ) -> Result<(), String> {
@@ -1957,6 +2185,7 @@ fn run_client_session(
     };
     let mut viewer: Option<ViewerChild> = None;
     let mut liveness = Liveness::new(Instant::now());
+    let mut clipboard = ClipboardSync::start(clipboard_io);
     let result = 'session: loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
@@ -2055,6 +2284,7 @@ fn run_client_session(
                             }
                         }
                         DeskMessage::Pong => {}
+                        DeskMessage::Clipboard { text } => clipboard.receive(&text),
                         _ => {}
                     }
                 }
@@ -2117,6 +2347,10 @@ fn run_client_session(
             && child.has_exited()
         {
             viewer = None;
+        }
+        // Text copied on this PC goes to the sharing PC.
+        if let Err(e) = clipboard.send_local(conn, Instant::now()) {
+            break Err(e);
         }
         let now = Instant::now();
         if liveness.keepalive_due(now) {
@@ -2207,8 +2441,9 @@ mod tests {
         }
     }
 
-    /// Real encrypted desk link over loopback: greeting, keepalive, clean stop. No physical
-    /// mouse or keyboard input is generated or required.
+    /// Real encrypted desk link over loopback: greeting, clipboard text both ways (with echo
+    /// suppression), keepalive and clean stop, using a simulated clipboard. No physical mouse
+    /// or keyboard input is generated or required, and the real clipboard is never touched.
     #[test]
     fn loopback_link_greets_and_stops() {
         const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
@@ -2219,8 +2454,12 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let host_events = Arc::clone(&events);
         let host_stop = Arc::clone(&stop);
+        let fake_clip = Arc::new(FakeClipboard::default());
+        // Existing clipboard content before the session starts must not be sent.
+        fake_clip.copy_text("gammelt");
+        let host_clip = Arc::clone(&fake_clip);
         let host_thread = thread::spawn(move || {
-            run_desk_host_controlled(
+            run_desk_host_with(
                 DeskHostOptions {
                     bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,
@@ -2232,6 +2471,7 @@ mod tests {
                 Box::new(move |event| {
                     host_events.lock().unwrap().push(event);
                 }),
+                host_clip.as_ref(),
             )
         });
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2287,6 +2527,55 @@ mod tests {
             }
         };
         assert_eq!(reply, DeskMessage::Pong);
+        // A new local copy on the sharing PC arrives as one Clipboard message.
+        fake_clip.copy_text("Hej fra værten\nlinje 2 🎉");
+        let clipboard_deadline = Instant::now() + Duration::from_secs(5);
+        let copied = loop {
+            match conn.poll_recv().expect("poll") {
+                Some(bytes) => {
+                    let message = DeskMessage::decode(&bytes).expect("decode");
+                    if matches!(message, DeskMessage::Clipboard { .. }) {
+                        break message;
+                    }
+                }
+                None => assert!(
+                    Instant::now() < clipboard_deadline,
+                    "no clipboard message arrived"
+                ),
+            }
+        };
+        assert_eq!(
+            copied,
+            DeskMessage::Clipboard {
+                text: "Hej fra værten\nlinje 2 🎉".into()
+            }
+        );
+        // Text copied on the other PC is put on the sharing PC's clipboard and not echoed back.
+        send_desk(
+            &mut conn,
+            &DeskMessage::Clipboard {
+                text: "fra klienten".into(),
+            },
+        )
+        .expect("send clipboard");
+        let write_deadline = Instant::now() + Duration::from_secs(5);
+        while fake_clip.text().as_deref() != Some("fra klienten") {
+            assert!(
+                Instant::now() < write_deadline,
+                "the sharing PC did not write the clipboard"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let echo_until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < echo_until {
+            if let Some(bytes) = conn.poll_recv().expect("poll") {
+                let message = DeskMessage::decode(&bytes).expect("decode");
+                assert!(
+                    !matches!(message, DeskMessage::Clipboard { .. }),
+                    "clipboard text was echoed back: {message:?}"
+                );
+            }
+        }
         stop.store(true, Ordering::Release);
         drop(conn);
         let result = host_thread.join().expect("host thread");
@@ -2354,5 +2643,118 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, DeskEvent::Connected { .. }))
         );
+    }
+
+    /// Simulated clipboard for one "PC" in clipboard sync tests; never touches the real one.
+    #[derive(Default)]
+    struct FakeClipboard {
+        state: std::sync::Mutex<FakeState>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        seq: u32,
+        text: Option<String>,
+        busy: bool,
+    }
+
+    impl FakeClipboard {
+        fn copy_text(&self, text: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.seq += 1;
+            state.text = Some(text.to_owned());
+        }
+
+        fn copy_non_text(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.seq += 1;
+            state.text = None;
+        }
+
+        fn text(&self) -> Option<String> {
+            self.state.lock().unwrap().text.clone()
+        }
+
+        fn set_busy(&self, busy: bool) {
+            self.state.lock().unwrap().busy = busy;
+        }
+    }
+
+    impl ClipboardIo for FakeClipboard {
+        fn sequence(&self) -> u32 {
+            self.state.lock().unwrap().seq
+        }
+
+        fn read(&self) -> ClipboardRead {
+            let state = self.state.lock().unwrap();
+            if state.busy {
+                return ClipboardRead::Busy;
+            }
+            match &state.text {
+                Some(text) if text.len() <= MAX_CLIPBOARD_LEN => ClipboardRead::Text(text.clone()),
+                _ => ClipboardRead::NoText,
+            }
+        }
+
+        fn write(&self, text: &str) -> bool {
+            let mut state = self.state.lock().unwrap();
+            if state.busy {
+                return false;
+            }
+            state.seq += 1;
+            state.text = Some(text.to_owned());
+            true
+        }
+    }
+
+    #[test]
+    fn clipboard_sync_moves_text_both_ways_without_echo() {
+        let a_clip = FakeClipboard::default();
+        let b_clip = FakeClipboard::default();
+        // Old clipboard content at connect time is not sent.
+        a_clip.copy_text("gammelt");
+        b_clip.copy_text("old");
+        let mut a = ClipboardSync::start(&a_clip);
+        let mut b = ClipboardSync::start(&b_clip);
+        let t0 = Instant::now();
+        let tick = |n: u32| t0 + Duration::from_millis(u64::from(n) * 250);
+        assert_eq!(a.poll(tick(0)), None);
+        assert_eq!(b.poll(tick(0)), None);
+        // A copies: A sends once, B writes it, neither side echoes it back.
+        a_clip.copy_text("Hej fra A\nlinje 2 🎉");
+        let sent = a.poll(tick(1)).expect("A sends its copy");
+        assert!(b.apply_remote(&sent));
+        assert_eq!(b_clip.text().as_deref(), Some("Hej fra A\nlinje 2 🎉"));
+        assert_eq!(b.poll(tick(2)), None);
+        assert_eq!(a.poll(tick(2)), None);
+        assert_eq!(b.poll(tick(4)), None);
+        assert_eq!(a.poll(tick(4)), None);
+        // B copies: B sends once, A writes it, no echo.
+        b_clip.copy_text("Svar fra B");
+        let sent = b.poll(tick(5)).expect("B sends its copy");
+        assert!(a.apply_remote(&sent));
+        assert_eq!(a_clip.text().as_deref(), Some("Svar fra B"));
+        assert_eq!(a.poll(tick(6)), None);
+        assert_eq!(b.poll(tick(6)), None);
+        // Copying an image (no text) is ignored, and the same text copied again is sent again.
+        b_clip.copy_non_text();
+        assert_eq!(b.poll(tick(8)), None);
+        b_clip.copy_text("Svar fra B");
+        assert_eq!(b.poll(tick(9)).as_deref(), Some("Svar fra B"));
+        // Polling respects the interval: an immediate second poll does not send.
+        b_clip.copy_text("ny");
+        assert_eq!(b.poll(tick(9) + Duration::from_millis(50)), None);
+        assert_eq!(b.poll(tick(10)).as_deref(), Some("ny"));
+        // A busy clipboard is retried at the next poll and sends the copy then.
+        b_clip.set_busy(true);
+        b_clip.copy_text("igen");
+        assert_eq!(b.poll(tick(11)), None);
+        b_clip.set_busy(false);
+        assert_eq!(b.poll(tick(12)).as_deref(), Some("igen"));
+        // A failed remote write reports false and leaves no phantom local copy to send.
+        a_clip.set_busy(true);
+        assert!(!a.apply_remote("tabt"));
+        a_clip.set_busy(false);
+        assert_eq!(a.poll(tick(13)), None);
     }
 }

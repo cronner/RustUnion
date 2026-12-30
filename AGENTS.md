@@ -31,7 +31,7 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.1`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2026.12.2`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
@@ -93,6 +93,7 @@ cargo build --release
 | `assets/icon-64.png` | 64 px PNG of the icon, embedded for the viewer and demo windows |
 | `assets/make_icon.ps1` | Redraws the icon and writes both icon files (System.Drawing) |
 | `docs/guide.md` | Full user guide, protocol details, options, security and verification status |
+| `docs/desk-two-pc-test.md` | Step-by-step checklist for testing desk mode on two real PCs |
 
 ## Architecture and invariants
 
@@ -142,19 +143,39 @@ cargo build --release
   barrier edge to send `Leave`; `Ctrl+Alt+Q` on the sharing PC does the same. `Enter` warps
   the cursor `WARP_INSET` px inside the client's entry edge; `Leave` and disconnects release
   all held keys/buttons. Keep all geometry in `desk.rs` and unit-tested; keep hooks and
-  `SendInput` in `desk_win.rs` with `// SAFETY:` comments.
+  `SendInput` in `desk_win.rs` with `// SAFETY:` comments. While active, physical deltas are
+  measured against `GetCursorPos()` (injected input for a handed-off window can move the
+  cursor) and the cursor is put back on the parking point; injected events always pass
+  through the hooks untouched.
+- **Clipboard sync (desk mode):** `DeskMessage::Clipboard { text }` (protocol version 2, tag
+  9, 1..=65 000 bytes UTF-8, no NUL, allowed above the 1024-byte limit of other messages)
+  moves plain text both ways whenever the desk link is connected, regardless of input
+  control. The 65 000-byte cap is set by a compile-time assertion so one encoded message plus
+  the 16-byte Noise tag fits `secure::MAX_NOISE_MESSAGE` (65 535 bytes).
+  `desk::ClipboardTracker` (portable, unit-tested) remembers the last handled clipboard
+  sequence number and last text: nothing on the clipboard at connect time is sent, and
+  remote text written locally is not echoed back. `desk_win` polls
+  `GetClipboardSequenceNumber` every 200 ms and reads/writes `CF_UNICODETEXT` through
+  `ClipboardIo`/`SystemClipboard`; tests use `FakeClipboard` (the loopback link test passes
+  it through `run_desk_host_with`), never the real clipboard. A busy clipboard is retried
+  (reads at the next poll, writes up to three times) and logs show only character counts,
+  never the text. Images, files and text over 65 000 bytes are not synced.
+  Bump `DESK_PROTOCOL_VERSION` when the message format changes.
 - **Window handoff (desk mode):** when the physical drag that crosses the edge started in a
   title bar (tracked `WM_LBUTTONDOWN` + `WM_NCHITTEST` `HTCAPTION`), the sharing side injects
-  no mouse-up of its own: it hides the window (`WS_EX_LAYERED` alpha 0, topmost, removed
-  from `WS_EX_TRANSPARENT` while remote), starts `host::run_host_controlled` on
-  `window:<hwnd>` with `once: true` on a free port, sends `WindowEnter`, and the client
-  spawns `rustunion.exe view HOST:PORT --code CODE --no-reconnect --position X,Y --size WxH`
-  near its barrier edge. Remote input reaches the hidden window because it is topmost and
-  focused. The client's hook sends `WindowReturn` when the viewer is the foreground window
-  during a drag across the barrier; the sharing side stops the host and restores style,
-  position and foreground; the client then sends `Leave` and closes its viewer. Closing the
-  viewer or a session end restores the window too (`HandoffGuard`). Windows Graphics
-  Capture was checked to capture alpha-0 layered windows; only one handoff at a time.
+  a left-button release to end the local move loop, hides the window (`WS_EX_LAYERED` alpha
+  0, topmost, removed from `WS_EX_TRANSPARENT` while remote), starts
+  `host::run_host_controlled` on `window:<hwnd>` with `once: true` on a free port (loopback
+  when the desk host is loopback-only), waits for `HostEvent::Listening`, then sends
+  `WindowEnter`; the client spawns `rustunion.exe view HOST:PORT --code CODE --no-reconnect
+  --position X,Y --size WxH` near its barrier edge. Remote input reaches the hidden window
+  because it is topmost and focused. The client's hook sends `WindowReturn` when the viewer
+  is the foreground window during a drag across the barrier; the sharing side stops the
+  host and restores style, position and foreground; the client then sends `Leave` and closes
+  its viewer. Closing the viewer, a session end, **Stop**, or closing the app window (it
+  waits up to 3 s for the desk task) restores the window too (`HandoffGuard`). Windows
+  Graphics Capture was checked to capture alpha-0 layered windows; only one handoff at a
+  time.
 - **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
   `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
@@ -238,7 +259,7 @@ cargo build --release
    rm -rf dist pack && mkdir -p dist pack
    cp target/release/rustunion.exe dist/rustunion.exe
    cp target/release/rustunion.exe README.md LICENSE CHANGELOG.md pack/
-   mkdir -p pack/docs && cp docs/guide.md pack/docs/guide.md
+   mkdir -p pack/docs && cp docs/guide.md docs/desk-two-pc-test.md pack/docs/
    powershell.exe -NoProfile -Command "Compress-Archive -Path 'pack/*' -DestinationPath 'dist/rustunion-YYYY.M.P-windows-x64.zip' -Force"
    rm -rf pack
    awk '/^## \[YYYY.M.P\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md > /tmp/rustunion-release-notes.md
@@ -247,7 +268,8 @@ cargo build --release
    ```
 
    Replace `YYYY.M.P` with the version (for example `2026.12.0`). The zip contains
-   `rustunion.exe`, `README.md`, `LICENSE`, `CHANGELOG.md` and `docs/guide.md`. `dist/` is
+   `rustunion.exe`, `README.md`, `LICENSE`, `CHANGELOG.md`, `docs/guide.md` and
+   `docs/desk-two-pc-test.md`. `dist/` is
    ignored by git; if a release already exists, replace its assets with `gh release upload
    YYYY.M.P dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip --clobber`.
 5. Check the release page: the tag matches `Cargo.toml`, the notes match the CHANGELOG
@@ -256,9 +278,11 @@ cargo build --release
 
 ## Known limits
 
-- One viewer at a time; no audio, clipboard or file transfer. Window move between PCs exists
-  only in desk mode: it streams the original window in a viewer window (the source window
-  stays hidden on the sharing PC) and handles one window at a time.
+- One viewer at a time; no audio, file or image transfer. Remote desktop mode has no
+  clipboard sync; desk mode syncs plain text (up to 65 000 bytes per copy) both ways while
+  connected. Window move between PCs exists only in desk mode: it streams the original
+  window in a viewer window (the source window stays hidden on the sharing PC) and handles
+  one window at a time.
 - No connection rate limit; keep ports 4252 and 4260 on a trusted LAN and do not expose them
   to the internet.
 - Pairing code and viewer profile are stored in plain text; there is no certificate pairing.
@@ -270,7 +294,8 @@ cargo build --release
   put the app under AGPL-3.0's network source offer; RustDesk also has no edge KVM or window
   handoff. Desk mode follows the GPL-compatible DeskUnion hook flow with attribution.
 - Not verified: two separate PCs over a real LAN, hardware H.264 decoding in the viewer, real
-  physical input injection, real desk-mode edge crossing/injection/`Ctrl+Alt+Q` and dragging
-  a real window across the edge, a real Windows login with autostart, the `Ctrl+Alt+S` chord
-  from physical keys, multi-monitor layouts, DPI scaling other than 150%, and older Windows
-  builds. Keep this list honest.
+  physical input injection, real desk-mode edge crossing/injection/`Ctrl+Alt+Q`, clipboard
+  transfer through the real Windows clipboard, and dragging a real window across the edge,
+  a real Windows login with autostart, the `Ctrl+Alt+S` chord from physical keys,
+  multi-monitor layouts, DPI scaling other than 150%, and older Windows builds. Keep this
+  list honest. `docs/desk-two-pc-test.md` is the checklist for the two-PC items.
