@@ -6,9 +6,14 @@ own mouse and keyboard, and reconnects by itself when the host restarts or the n
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
 pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 0.2.1, tested on one Windows 11 PC over loopback. A session between two separate
+> **Status:** 2026.12.0, tested on one Windows 11 PC over loopback. A session between two separate
 > PCs, real physical input injection and a real Windows login with autostart have not been
 > verified yet. See [Verification](#verification).
+>
+> Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
+> patch). The patch starts at `0` for the first release in a month and goes up by one for
+> each later release in the same month (for example `2026.12.0`, then `2026.12.1`;
+> January 2027 starts at `2027.1.0`). See [Versioning](docs/guide.md#versioning).
 
 ## Features
 
@@ -173,7 +178,7 @@ pixel conversion path.
 ## Verification
 
 Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
-release build 0.2.1):
+release build 2026.12.0):
 
 - `cargo test` — 80 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
@@ -182,7 +187,7 @@ release build 0.2.1):
   editing and filters, the embedded app icon PNG, and the frame gate.
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
-  print output, and `rustunion 0.2.1` is printed.
+  print output, and `rustunion 2026.12.0` is printed.
 - **App window** at 150% scaling with private registry test keys and a private data folder,
   driven by synthetic window messages and checked with screenshots of every page: Share
   (source list, Start sharing → listening on 192.168.1.141:5055, Stop sharing), Connect
@@ -201,9 +206,10 @@ release build 0.2.1):
 - **App icon**: `ExtractIconEx` returned a 48×48 and a 24×24 icon from the exe, and
   `LoadImageW` loaded resource 1 at 16, 32, 48 and 256 (PNG) pixels. The shell's file icon
   for the exe (`SHGetFileInfo`, 32×32 and 16×16) was the same amber "R". Version info showed
-  `RustUnion`, `RustUnion remote desktop`, `0.2.1` and `rustunion.exe`. The app window
-  reported big, small and class icons (48×48 and 24×24); the viewer and demo windows had the
-  64×64 icon as their small icon; title-bar screenshots showed the amber "R" icon.
+  `RustUnion`, `RustUnion remote desktop`, `2026.12.0` (also `FileVersion` and
+  `ProductVersion`) and `rustunion.exe`. The app window reported big, small and class icons
+  (48×48 and 24×24) and its footer showed `Version 2026.12.0`; the viewer and demo windows
+  had the 64×64 icon as their small icon; title-bar screenshots showed the amber "R" icon.
 - **Single instance**: a second `rustunion.exe settings` exited at once and brought the open
   window to the Settings page; closing the app exited with code 0.
 

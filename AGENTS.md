@@ -27,7 +27,7 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`0.2.1`); tags are `vX.Y.Z` |
+| Version | `Cargo.toml` (`2026.12.0`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
@@ -191,11 +191,16 @@ cargo build --release
 
 ## Release process
 
-1. Update `Cargo.toml` version and move `CHANGELOG.md` entries under the new version heading
-   (Keep a Changelog format, `## [X.Y.Z] - YYYY-MM-DD`).
+1. Pick the date version `YYYY.M.P` like Home Assistant: year, month without a leading zero,
+   patch starting at `0` for the first release in a month and going up by one for each later
+   release in the same month (for example `2026.12.0`, then `2026.12.1`). Update
+   `Cargo.toml` to it and move `CHANGELOG.md` entries under the new version heading (Keep a
+   Changelog format, `## [YYYY.M.P] - YYYY-MM-DD`). Releases up to 0.2.1 keep their old
+   `0.x.y` headings and `v` tags. Cargo reads the year as the SemVer major, so each new
+   year is a major step for Cargo; that is expected and harmless for this app.
 2. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
    `cargo build --release`.
-3. Commit, tag `vX.Y.Z`, and push `main` and the tag.
+3. Commit, tag `YYYY.M.P` (no `v` prefix), and push `main` and the tag.
 4. Build the assets, make the release notes from the matching `CHANGELOG.md` section, and
    create the release with GitHub CLI (Git Bash on Windows):
 
@@ -206,17 +211,17 @@ cargo build --release
    cp target/release/rustunion.exe dist/rustunion.exe
    cp target/release/rustunion.exe README.md LICENSE CHANGELOG.md pack/
    mkdir -p pack/docs && cp docs/guide.md pack/docs/guide.md
-   powershell.exe -NoProfile -Command "Compress-Archive -Path 'pack/*' -DestinationPath 'dist/rustunion-vX.Y.Z-windows-x64.zip' -Force"
+   powershell.exe -NoProfile -Command "Compress-Archive -Path 'pack/*' -DestinationPath 'dist/rustunion-YYYY.M.P-windows-x64.zip' -Force"
    rm -rf pack
-   awk '/^## \[X.Y.Z\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md > /tmp/rustunion-release-notes.md
-   gh release create vX.Y.Z dist/rustunion.exe dist/rustunion-vX.Y.Z-windows-x64.zip \
-     --title "RustUnion vX.Y.Z" --notes-file /tmp/rustunion-release-notes.md
+   awk '/^## \[YYYY.M.P\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md > /tmp/rustunion-release-notes.md
+   gh release create YYYY.M.P dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip \
+     --title "RustUnion YYYY.M.P" --notes-file /tmp/rustunion-release-notes.md
    ```
 
-   Replace `X.Y.Z` with the version. The zip contains `rustunion.exe`, `README.md`,
-   `LICENSE`, `CHANGELOG.md` and `docs/guide.md`. `dist/` is ignored by git; if a release
-   already exists, replace its assets with `gh release upload vX.Y.Z dist/rustunion.exe
-   dist/rustunion-vX.Y.Z-windows-x64.zip --clobber`.
+   Replace `YYYY.M.P` with the version (for example `2026.12.0`). The zip contains
+   `rustunion.exe`, `README.md`, `LICENSE`, `CHANGELOG.md` and `docs/guide.md`. `dist/` is
+   ignored by git; if a release already exists, replace its assets with `gh release upload
+   YYYY.M.P dist/rustunion.exe dist/rustunion-YYYY.M.P-windows-x64.zip --clobber`.
 5. Check the release page: the tag matches `Cargo.toml`, the notes match the CHANGELOG
    section, the zip contains the guide, and both assets download. Do not claim a CI or
    release workflow exists; the repository currently has none.

@@ -408,6 +408,17 @@ with no dependency on DeskUnion.
 - Screen-reader names and roles (UI Automation) and high-contrast support for the app window.
 - Multi-monitor layout checks and DPI scaling above 150% for the app window.
 
+## Versioning
+
+RustUnion uses date-based versions like Home Assistant: `YYYY.M.P`, for example `2026.12.0`.
+The first number is the year, the second is the month without a leading zero, and the last
+is the patch. The patch starts at `0` for the first release in a month and goes up by one
+for each later release in the same month (`2026.12.0`, `2026.12.1`, ...); a new month
+starts again at `.0` and the month has no leading zero (January 2027 is `2027.1.0`). The
+version is shown in the app window footer and by
+`rustunion.exe --version`. Git tags and release names use the same text without a `v`
+prefix. Releases up to 0.2.1 keep their old `0.x.y` names.
+
 ## Dependencies and license
 
 RustUnion is licensed under GPL-3.0-or-later. All dependencies are compatible with that license:
@@ -420,7 +431,7 @@ dependency `winresource` (MIT), which embeds the app icon and version strings in
 ## Verification status
 
 Verified on the development PC (Windows 11, one 3840×2160 display, 150% scaling, one machine,
-loopback, release build 0.2.1):
+loopback, release build 2026.12.0):
 
 - `cargo test` — 80 unit tests: pairing code parsing and keys, protocol encode/decode, input
   validation and roundtrips, keepalive timing, multi-chunk reassembly, Noise
@@ -436,15 +447,16 @@ loopback, release build 0.2.1):
   and the keyframe/backpressure gate state machine.
 - `cargo clippy --all-targets -- -D warnings` and `cargo build --release` pass. The
   executable's PE subsystem is Windows GUI (2); `rustunion.exe --version` prints
-  `rustunion 0.2.1` and `--help` lists the subcommands from Git Bash, and
+  `rustunion 2026.12.0` and `--help` lists the subcommands from Git Bash, and
   `cmd /c "rustunion.exe --version"` also prints output.
 - **App icon**: `ExtractIconEx` returned a 48×48 large icon and a 24×24 small icon from
   `rustunion.exe` (system icon sizes at 150% scaling), and `LoadImageW` loaded icon resource
   1 at 16, 32, 48 and 256 (PNG) pixels. The version resource reported `ProductName`
-  `RustUnion`, `FileDescription` `RustUnion remote desktop`, `FileVersion` `0.2.1`,
-  `OriginalFilename` `rustunion.exe` and `LegalCopyright` `GPL-3.0-or-later`. A launched app
-  window returned icon handles for `WM_GETICON` big, small and small-2 and had class `hIcon`
-  and `hIconSm` (48×48 and 24×24). A viewer window and a demo window returned the embedded
+  `RustUnion`, `FileDescription` `RustUnion remote desktop`, `FileVersion` and
+  `ProductVersion` `2026.12.0`, `OriginalFilename` `rustunion.exe` and `LegalCopyright`
+  `GPL-3.0-or-later`. A launched app window returned icon handles for `WM_GETICON` big,
+  small and small-2, had class `hIcon` and `hIconSm` (48×48 and 24×24), and showed
+  `Version 2026.12.0` in its footer. A viewer window and a demo window returned the embedded
   64×64 icon for small icons; their big icon is left to the exe icon resource. The shell's
   file icon for the exe (`SHGetFileInfo`, 32×32 large and 16×16 small) was the same amber
   "R". Screenshots of the app, viewer and demo windows showed the amber "R" icon in the

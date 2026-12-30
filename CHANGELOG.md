@@ -2,10 +2,32 @@
 
 All notable changes to RustUnion are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions are
+dated like Home Assistant: `YYYY.M.P` (year, month without a leading zero, patch). The patch
+starts at `0` for the first release in a month and goes up by one for each later release in
+that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
+
+## [2026.12.0] - 2026-12-29
+
+First date-based release. Content is the same as 0.2.1, with the new version string.
+
+### Changed
+
+- **Date-based versions**: versions and tags now follow the release date (`YYYY.M.P`, for
+  example `2026.12.0`), the same scheme Home Assistant uses. The first release of a month is
+  `.0`; each later release in that month goes up by one (`.1`, `.2`, ...). The app window
+  footer, `rustunion.exe --version`, the exe version resource and the release file names show
+  the date version. Earlier tags `v0.1.0`, `v0.2.0` and `v0.2.1` stay as they are.
+
+### Notes
+
+- Verified on one Windows 11 PC (150% scaling): 80 unit tests, clippy with `-D warnings` and
+  the release build; `rustunion.exe --version` prints `rustunion 2026.12.0` from Git Bash and
+  `cmd.exe`; the app window footer shows `Version 2026.12.0`; the exe version resource
+  reports `FileVersion` and `ProductVersion` `2026.12.0`; the GitHub tag and release are
+  `2026.12.0` with `rustunion.exe` and `rustunion-2026.12.0-windows-x64.zip`.
 
 ## [0.2.1] - 2026-12-29
 
