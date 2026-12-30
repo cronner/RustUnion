@@ -6,10 +6,10 @@ own mouse and keyboard, and reconnects by itself when the host restarts or the n
 Everything is in one `rustunion.exe`: capture, H.264 encoding and decoding, encryption,
 pairing, the viewer window, input injection, the app window and Windows autostart.
 
-> **Status:** 2026.12.2, tested on one Windows 11 PC over loopback. A session between two separate
+> **Status:** 2026.12.3, tested on one Windows 11 PC over loopback. A session between two separate
 > PCs, real physical input injection, real edge crossing between two PCs, clipboard transfer
-> between two PCs and a real Windows login with autostart have not been verified yet. See
-> [Verification](#verification).
+> between two PCs, LAN auto discovery across two PCs and a real Windows login with autostart
+> have not been verified yet. See [Verification](#verification).
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -22,11 +22,11 @@ pairing, the viewer window, input injection, the app window and Windows autostar
   - **Share** — start and stop sharing, pick a display or window from the live source list,
     see the pairing code and LAN address with copy buttons, and watch the host status
     (waiting, viewer connected, streaming).
-  - **Connect** — enter the host address and pairing code and open the viewer; full-screen
-    toggle and built-in tips.
+  - **Connect** — enter the host address and pairing code (or click **Find** to locate a host
+    on your local network) and open the viewer; full-screen toggle and built-in tips.
   - **Desk** — share this PC's mouse, keyboard and copied text at a chosen screen edge
-    (**Share**), or connect to a PC that shares (**Connect**); shows the desk status and
-    pairing code.
+    (**Share**), or connect to a PC that shares (**Connect**, with a **Find** button that
+    fills in the sharing PC's address); shows the desk status and pairing code.
   - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
     to choose what to share and start or stop sharing from there.
   - **Settings** — port, Allow other PCs, Remote control, Show cursor, Software encoder,
@@ -49,6 +49,13 @@ pairing, the viewer window, input injection, the app window and Windows autostar
   works both ways while the link is connected, up to 65 000 bytes (about 64 KiB) per copy,
   text only. Existing clipboard content is not sent when the link connects, and text received
   from the other PC is not echoed back.
+- **LAN auto discovery:** no need to look up the other PC's IP address. A streaming host or
+  desk sharing that listens on a LAN address (`--bind 0.0.0.0`, or **Allow other PCs** in the
+  app) answers a small UDP broadcast request on UDP 4252 (streaming host) or UDP 4260 (desk
+  sharing). **Find** on the Connect and Desk pages fills in the found PC's address;
+  `rustunion discover` lists every RustUnion PC on the local network with its address, and
+  `desk connect` and `view` work without an address when exactly one answers. Replies never
+  contain the pairing code, and every connection still needs it.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -65,8 +72,8 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 - **Autostart with Windows:** the switch on the Settings page (or `autostart on|off`) starts
   the host at login, hidden in the background, with the port, video and input options from
   the saved app settings.
-- **CLI for scripts:** `list`, `host`, `view`, `desk share|connect`, `demo`, `settings` and
-  `autostart status|on|off`.
+- **CLI for scripts:** `list`, `host`, `view`, `desk share|connect`, `discover`, `demo`,
+  `settings` and `autostart status|on|off`.
   The binary is a GUI program, so double-clicking it never opens a console; command-line runs
   from `cmd.exe`, PowerShell, Git Bash or scripts still print their output. In an interactive
   `cmd.exe` window the prompt returns at once while the output still prints; PowerShell, Git
@@ -80,7 +87,8 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 3. Requirements: Windows 10 version 1903 or newer (Windows 11 recommended). On Windows N
    editions, install the Media Feature Pack for H.264.
 4. On the host PC, allow TCP port 4252 (or your port) on private networks when Windows
-   Defender Firewall asks.
+   Defender Firewall asks. For auto discovery, allow UDP ports 4252 and 4260 on the private
+   network too (allow `rustunion.exe`, or the ports, inbound).
 
 ## Quick start
 
@@ -91,9 +99,9 @@ pairing, the viewer window, input injection, the app window and Windows autostar
 2. Pick a display or window under **What to share** and click **Start sharing** (or choose a
    display on **Displays** and click **Share this display**). The status card shows the
    address and the pairing code; copy them with the buttons next to each field.
-3. On the other PC, open **Connect**, enter the address and pairing code, and click
-   **Connect**. The viewer opens in its own window and reconnects by itself if the connection
-   drops.
+3. On the other PC, open **Connect**, click **Find** to fill in a host on your local network
+   (or type the address), enter the pairing code, and click **Connect**. The viewer opens in
+   its own window and reconnects by itself if the connection drops.
 
 ### Try it on one PC (loopback, command line)
 
@@ -120,14 +128,18 @@ The next time, `.\rustunion.exe view` alone reuses the saved address and code.
 
    The host prints its pairing code. Without `--window` or `--id` it shares the primary
    display. Use `--window "Notepad"` or `list` to pick a window or display.
-2. On the other PC (the **viewer**):
+2. On the other PC (the **viewer**), find the host and connect:
 
    ```sh
-   .\rustunion.exe view 192.168.1.20:4252 --code ABCD-EFGH-IJKL-MNOP-QRST-UVWX
+   .\rustunion.exe discover
+   .\rustunion.exe view --code ABCD-EFGH-IJKL-MNOP-QRST-UVWX
    ```
 
-   Use the host's LAN address. The viewer dials the host; only the host needs the firewall
-   port open. Both PCs must reach each other on the LAN (no NAT traversal).
+   `discover` lists the host with its LAN address. `view` without an address uses the saved
+   `viewer.txt`, or else the only streaming host that answers discovery;
+   `.\rustunion.exe view 192.168.1.20:4252 --code ...` works too. The viewer dials the host;
+   only the host needs the firewall port open, plus UDP 4252/4260 for discovery. Both PCs must
+   reach each other on the LAN (no NAT traversal).
 
 In the viewer, `Ctrl+Alt+Q` closes the window and releases remote input; `Ctrl+Alt+S` brings
 the RustUnion app window up on Settings; `Esc` is sent to the remote PC as a normal key.
@@ -139,9 +151,10 @@ disconnect instead of retrying.
 1. On the PC with the physical mouse and keyboard, open **Desk**, choose the screen edge
    where the other PC sits and click **Share** (or run `rustunion.exe desk share --edge right`).
    It prints the listening address and the pairing code from `host-code.txt`.
-2. On the other PC, open **Desk**, enter the address of the sharing PC and the same pairing
-   code and click **Connect** (or run `rustunion.exe desk connect 192.168.1.20:4260 --code
-   CODE`).
+2. On the other PC, open **Desk**, click **Find** to fill in the sharing PC's address (or type
+   it), enter the same pairing code and click **Connect** (or run `rustunion.exe desk connect
+   --code CODE`, which finds the only sharing PC on the local network, or `rustunion.exe desk
+   connect 192.168.1.20:4260 --code CODE`).
 3. Move the pointer to the chosen edge on the sharing PC: the other PC now gets mouse and
    keyboard. Move its pointer back to its edge to return, or press `Ctrl+Alt+Q` on the
    sharing PC.
@@ -151,10 +164,13 @@ disconnect instead of retrying.
    Drag that viewer window to the edge or close it to send the window back.
 
 Both PCs need TCP port 4260 open on private networks, and for window handoff the sharing PC
-must allow `rustunion.exe` (it opens a temporary stream port). Without `--code` the client
-uses its saved `viewer.txt` code, then its own `host-code.txt`. Without `--bind 0.0.0.0`
-(command line) or **Allow other PCs** (app Settings) desk mode only listens on loopback. A
-step-by-step check on two real PCs is in [docs/desk-two-pc-test.md](docs/desk-two-pc-test.md).
+must allow `rustunion.exe` (it opens a temporary stream port). For discovery allow UDP 4260
+(desk sharing) and UDP 4252 (streaming host) on private networks on the sharing PC. Without
+`--code` the client uses its saved `viewer.txt` code, then its own `host-code.txt`. Without
+`--bind 0.0.0.0` (command line) or **Allow other PCs** (app Settings) desk mode only listens
+on loopback and does not answer discovery; the temporary one-shot host for handed-off
+windows never answers discovery. A step-by-step check on two real PCs is in
+[docs/desk-two-pc-test.md](docs/desk-two-pc-test.md).
 
 ### Start the host with Windows
 
@@ -182,9 +198,10 @@ are needed. To stop a hidden host, turn the switch off and end `rustunion.exe` i
 | `rustunion settings` | Open the app window on Settings (brings an open window forward) |
 | `rustunion list` | List displays and visible windows with source ids |
 | `rustunion host [OPTIONS]` | Share a display (default) or window and accept remote input |
-| `rustunion view [HOST:PORT] [OPTIONS]` | Connect, view and control a host; retries automatically |
+| `rustunion view [HOST:PORT] [OPTIONS]` | Connect, view and control a host; retries automatically; without an address it uses `viewer.txt`, or else a host found on the local network |
 | `rustunion desk share [OPTIONS]` | Share this PC's mouse, keyboard and copied text; the other PC sits at `--edge left\|right\|top\|bottom` |
-| `rustunion desk connect <HOST[:PORT]> [OPTIONS]` | Use another PC's mouse, keyboard and copied text, and get handed-off windows |
+| `rustunion desk connect [HOST[:PORT]] [OPTIONS]` | Use another PC's mouse, keyboard and copied text, and get handed-off windows; without an address it finds the only sharing PC on the local network |
+| `rustunion discover [--timeout SECONDS]` | List RustUnion PCs on the local network (desk sharing and streaming hosts) with address and ready-to-use commands |
 | `rustunion demo [--size WxH] [--fps N]` | Open an animated test window for loopback checks |
 | `rustunion autostart [status\|on\|off] [-- HOST OPTIONS]` | Show or change the login entry |
 
@@ -193,7 +210,8 @@ Common host options: `--bind 0.0.0.0`, `--port 4252`, `--fps 30`, `--bitrate-mbp
 `--code CODE`. Common viewer options: `--code CODE`, `--headless`, `--exit-after-frames N`,
 `--snapshot FILE.png`, `--reconnect`/`--no-reconnect`, `--fullscreen`, `--position X,Y`,
 `--size WxH`, `--software`, `--timeout SECONDS`. Desk options: `desk share --bind 0.0.0.0
---port 4260 --edge right --code CODE`; `desk connect HOST:PORT --code CODE [--no-reconnect]`.
+--port 4260 --edge right --code CODE`; `desk connect [HOST:PORT] --code CODE
+[--no-reconnect]`. Discovery: `discover --timeout 1.5` (0.2 to 10 seconds, default 1.5).
 
 See [docs/guide.md](docs/guide.md) for every option, how the protocol works, saved files,
 security limits and verification details.
@@ -221,10 +239,10 @@ pixel conversion path.
 
 ## Verification
 
-Checked on the development PC (Windows 11, one 3840×2160 display, 150% scaling, loopback,
-release build 2026.12.2 for the release and the desk checks):
+Checked on the development PC (Windows 11, one display, 150% scaling, loopback, release build
+2026.12.3 for the release and discovery checks, 2026.12.2 for the desk checks):
 
-- `cargo test` — 107 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 117 unit tests: pairing, protocol, chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
   mapping, pointer clamping, record mode, autostart quoting and private-key registry round
   trips, settings file parsing and login arguments, display layout fitting, text-field
@@ -233,12 +251,39 @@ release build 2026.12.2 for the release and the desk checks):
   placement and return position, address parsing, title sanitizing, clipboard message
   encode/decode/size rules, the clipboard echo-suppression tracker, simulated clipboard sync
   between two endpoints (both directions, no echo, busy clipboard, non-text copies), a
-  maximum-size clipboard message through a real encrypted connection pair, and two real
+  maximum-size clipboard message through a real encrypted connection pair, two real
   encrypted desk links over loopback (greeting, clean stop, wrong pairing code rejected;
-  clipboard text both ways with echo suppression and keepalive over a simulated clipboard).
+  clipboard text both ways with echo suppression and keepalive over a simulated clipboard),
+  and LAN discovery: reply encode/decode limits, malformed, truncated and trailing-byte
+  datagrams rejected, a real responder over loopback (answer, wrong kind ignored, non-request
+  datagrams ignored, port closed on drop), two services found in one search, an empty search,
+  result sorting (other PCs before this PC), computer-name cleaning, and the app's **Find**
+  logic (rescan versus stepping through fresh results, wrap-around, 15 s expiry, field fill,
+  notices for one and several PCs, and keeping an address typed during a search).
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
-  print output, and `rustunion 2026.12.2` is printed.
+  print output, and `rustunion 2026.12.3` is printed.
+- **LAN discovery** (release build 2026.12.3, one PC, over the LAN address broadcast): with
+  `desk share --bind 0.0.0.0 --port 4360 --name TestDesk` and a streaming `host --bind
+  0.0.0.0 --port 4352` running, `rustunion discover` listed both `AI-PC 192.168.1.141:4352
+  remote desktop streaming host` and `TestDesk 192.168.1.141:4360 desk other PC at the right
+  edge` with the matching `view` and `desk connect` commands. `rustunion desk connect --code
+  ... --no-reconnect` without an address printed `Found "TestDesk" at 192.168.1.141:4360;
+  the other PC sits at the right edge.` and connected (host log: `Desk client "AI-PC"
+  connected`). `rustunion view --code ... --headless --exit-after-frames 3 --no-reconnect`
+  without an address and with an empty data folder printed `Found "AI-PC" at
+  192.168.1.141:4352 on the local network.`, connected and decoded 3 frames with 0 decode
+  errors (software decoder). Without `--code` in an empty folder it printed the same `Found`
+  line and then failed with `no saved pairing code; pass --code <code> the first time`; with
+  an incomplete `viewer.txt` it failed at once with the saved-connection error and did not
+  search. Without any responder, `discover` printed the no-PC hint; `--timeout 0.1` was
+  rejected. In the app at 150% scaling, clicking **Find** on the Connect page filled
+  `192.168.1.141:4352` and showed `Found "AI-PC" at 192.168.1.141:4352.`; clicking **Find**
+  on the Desk page filled `192.168.1.141:4360` and showed `Found "TestDesk" at
+  192.168.1.141:4360 (edge right).`; with no host running, Connect **Find** showed `No host
+  PC answered on the local network (check sharing and Windows Firewall).` Screenshots of
+  both pages (footer `Version 2026.12.3`) were inspected. Loopback-only listeners and the
+  one-shot handoff host skip the responder (code path, not exercised at runtime).
 - **App window** at 150% scaling with private registry test keys and a private data folder,
   driven by synthetic window messages and checked with screenshots of every page: Share
   (source list, Start sharing → listening on 192.168.1.141:5055, Stop sharing), Connect
@@ -283,6 +328,10 @@ Full verification details and limits are in [docs/guide.md](docs/guide.md#verifi
 Not verified:
 
 - A session between two physically separate Windows PCs over a real LAN and firewall.
+- Auto discovery between two physically separate PCs over a real LAN, Wi-Fi or firewall, and
+  stepping through several found PCs with **Find** (one PC can only run one responder per UDP
+  port); the responder, search, single-PC fill and the stepping logic (unit-tested) were
+  checked on one PC only.
 - Hardware H.264 decoding in the viewer (the development PC used software decoding).
 - Real physical mouse and keyboard injection into the host desktop, and closing the viewer
   from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone viewer closed cleanly
@@ -328,6 +377,13 @@ Not verified:
   Some games and anti-cheat software block synthetic input; full-screen exclusive games may
   not react. Multi-PC desk mode is meant for a trusted LAN; anyone with the pairing code can
   take over the keyboard, mouse and the connection while it runs.
+- Auto discovery is unauthenticated plain UDP broadcast on the local network. Anyone on the
+  same network can ask which PCs share, and a reply can be forged; it only supplies an
+  address, and the pairing code is still required to connect, so a false reply gives no
+  access by itself. Replies reveal the computer name, the service, its TCP port and (desk
+  mode) the chosen edge. The request goes only to 255.255.255.255, never to the internet, and
+  reaches only the same broadcast domain. Type the address if you need certainty, and allow
+  UDP 4252/4260 in Windows Firewall on the sharing PC.
 - While a desk link is connected, plain text copied on either PC replaces the other PC's
   clipboard. Only Unicode text is sent (no images or files), at most 65 000 bytes (about
   64 KiB) per copy, inside

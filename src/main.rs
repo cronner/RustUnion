@@ -30,6 +30,8 @@ enum Command {
     View(ViewArgs),
     /// Share one mouse, keyboard and copied text with another PC (software KVM), and drag windows
     Desk(DeskArgs),
+    /// Find RustUnion PCs on the local network (desk sharing and streaming hosts)
+    Discover(DiscoverArgs),
     /// Open an animated test window for loopback tests
     Demo(DemoArgs),
     /// Open the app window on the Settings page
@@ -86,7 +88,8 @@ struct HostArgs {
 
 #[derive(Args)]
 struct ViewArgs {
-    /// Host address as HOST:PORT (for example 192.168.1.20:4252); default: saved address
+    /// Host address as HOST:PORT (for example 192.168.1.20:4252); default: saved address, then a
+    /// streaming host found on the local network
     address: Option<String>,
     /// Pairing code shown by the host; default: saved code from the last view
     #[arg(long)]
@@ -159,8 +162,9 @@ struct DeskShareArgs {
 
 #[derive(Args)]
 struct DeskConnectArgs {
-    /// Address of the sharing PC as HOST:PORT (for example 192.168.1.20:4260); default port 4260
-    address: String,
+    /// Address of the sharing PC as HOST:PORT (for example 192.168.1.20:4260; default port 4260);
+    /// omit it to find the sharing PC on the local network
+    address: Option<String>,
     /// Pairing code of the sharing PC (default: saved viewer code, then saved host code)
     #[arg(long)]
     code: Option<String>,
@@ -170,6 +174,13 @@ struct DeskConnectArgs {
     /// Computer name shown on the sharing PC
     #[arg(long)]
     name: Option<String>,
+}
+
+#[derive(Args)]
+struct DiscoverArgs {
+    /// How many seconds to wait for replies (0.2-10)
+    #[arg(long, default_value = "1.5", value_parser = parse_timeout_seconds)]
+    timeout: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -236,6 +247,17 @@ fn parse_size(input: &str) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
+fn parse_timeout_seconds(input: &str) -> Result<f32, String> {
+    let value: f32 = input
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid number of seconds {input:?}"))?;
+    if !(0.2..=10.0).contains(&value) {
+        return Err("timeout must be between 0.2 and 10 seconds".into());
+    }
+    Ok(value)
+}
+
 fn parse_position(input: &str) -> Result<(i32, i32), String> {
     let Some((x, y)) = input.split_once(',') else {
         return Err("expected X,Y, for example 100,80".into());
@@ -282,6 +304,7 @@ fn main() -> std::process::ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     use std::time::Duration;
 
+    use rustunion::discovery::{self, Service, ServiceKind};
     use rustunion::{demo, host, viewer};
 
     match cli.command {
@@ -334,11 +357,39 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Some(Command::View(args)) => {
             let dir = rustunion::config::data_dir();
-            let (profile, used_saved) = rustunion::config::resolve_viewer_profile(
+            let resolved = rustunion::config::resolve_viewer_profile(
                 &dir,
                 args.address.as_deref(),
                 args.code.as_deref(),
-            )?;
+            );
+            let (profile, used_saved) = match resolved {
+                Ok(pair) => pair,
+                // No address given: look for a streaming host on the local network, but only
+                // when there is no saved viewer profile at all. A corrupt or incomplete
+                // profile is reported as it is instead of starting a search.
+                Err(error) if args.address.is_none() => {
+                    match rustunion::config::load_viewer_profile(&dir) {
+                        Ok(None) => {}
+                        Ok(Some(_)) | Err(_) => return Err(error),
+                    }
+                    let found = find_one(ServiceKind::Stream, discovery::DISCOVERY_TIMEOUT)
+                        .map_err(|message| {
+                            format!("{error}; {message} (or pass <HOST:PORT> --code <code>)")
+                        })?;
+                    println!(
+                        "Found \"{}\" at {} on the local network.",
+                        found.name,
+                        found.address()
+                    );
+                    let address = found.address();
+                    rustunion::config::resolve_viewer_profile(
+                        &dir,
+                        Some(&address),
+                        args.code.as_deref(),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             if used_saved {
                 println!(
                     "Using saved connection to {} ({}).",
@@ -387,16 +438,72 @@ fn run(cli: Cli) -> Result<(), String> {
                 },
                 Box::new(|_| {}),
             ),
-            DeskAction::Connect(connect) => rustunion::desk_win::run_desk_client(
-                rustunion::desk_win::DeskClientOptions {
-                    address: connect.address,
-                    code: connect.code,
-                    reconnect: !connect.no_reconnect,
-                    name: connect.name,
-                },
-                Box::new(|_| {}),
-            ),
+            DeskAction::Connect(connect) => {
+                let address = match connect.address {
+                    Some(address) => address,
+                    None => {
+                        let found = find_one(ServiceKind::Desk, discovery::DISCOVERY_TIMEOUT)
+                            .map_err(|message| format!("{message} (or pass HOST:PORT)"))?;
+                        let detail = match found.service {
+                            Service::Desk { edge } => {
+                                format!("; the other PC sits at the {} edge", edge.name())
+                            }
+                            Service::Stream => String::new(),
+                        };
+                        println!("Found \"{}\" at {}{detail}.", found.name, found.address());
+                        found.address()
+                    }
+                };
+                rustunion::desk_win::run_desk_client(
+                    rustunion::desk_win::DeskClientOptions {
+                        address,
+                        code: connect.code,
+                        reconnect: !connect.no_reconnect,
+                        name: connect.name,
+                    },
+                    Box::new(|_| {}),
+                )
+            }
         },
+        Some(Command::Discover(args)) => {
+            println!(
+                "Searching the local network for RustUnion PCs ({:.1} s)...",
+                args.timeout
+            );
+            let found = discovery::discover(
+                &[ServiceKind::Stream, ServiceKind::Desk],
+                Duration::from_secs_f32(args.timeout),
+            );
+            if found.is_empty() {
+                println!(
+                    "No RustUnion PC answered. The other PC must be sharing or hosting, both PCs must be on the same local network, and RustUnion must be allowed in Windows Firewall on the sharing PC (UDP 4252 and 4260)."
+                );
+                return Ok(());
+            }
+            println!("{:<24} {:<22} {:<15} DETAILS", "NAME", "ADDRESS", "SERVICE");
+            for item in &found {
+                let (service, details) = match item.service {
+                    Service::Stream => ("remote desktop", "streaming host".to_owned()),
+                    Service::Desk { edge } => {
+                        ("desk", format!("other PC at the {} edge", edge.name()))
+                    }
+                };
+                println!(
+                    "{:<24} {:<22} {:<15} {}",
+                    item.name,
+                    item.address(),
+                    service,
+                    details
+                );
+            }
+            if let Some(host) = found.iter().find(|item| item.kind() == ServiceKind::Stream) {
+                println!("View a host:  rustunion view {}", host.address());
+            }
+            if let Some(desk) = found.iter().find(|item| item.kind() == ServiceKind::Desk) {
+                println!("Share input:  rustunion desk connect {}", desk.address());
+            }
+            Ok(())
+        }
         Some(Command::Demo(args)) => demo::run_demo(demo::DemoOptions {
             width: args.size.0,
             height: args.size.1,
@@ -404,6 +511,30 @@ fn run(cli: Cli) -> Result<(), String> {
         }),
         Some(Command::Settings) => rustunion::app_ui::show_app(rustunion::app_ui::Page::Settings),
         Some(Command::Autostart(args)) => run_autostart(args),
+    }
+}
+
+/// Look for exactly one RustUnion service of `kind` on the local network.
+#[cfg(windows)]
+fn find_one(
+    kind: rustunion::discovery::ServiceKind,
+    timeout: std::time::Duration,
+) -> Result<rustunion::discovery::Found, String> {
+    let found = rustunion::discovery::discover(&[kind], timeout);
+    match found.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(format!(
+            "no {} answered on the local network (check that the other PC is sharing and allows RustUnion in Windows Firewall; UDP {})",
+            kind.label(),
+            kind.discovery_port()
+        )),
+        many => Err(format!(
+            "several PCs answered on the local network ({})",
+            many.iter()
+                .map(|item| format!("\"{}\" at {}", item.name, item.address()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
     }
 }
 

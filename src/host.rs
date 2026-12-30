@@ -26,6 +26,7 @@ use kessel_video::{
 use log::{debug, info, warn};
 
 use crate::config;
+use crate::discovery;
 use crate::input::{InputHandler, InputMode, InputTarget};
 use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::{
@@ -377,6 +378,25 @@ fn run_host_loop(
     let local = listener
         .local_addr()
         .map_err(|e| format!("could not read listener address: {e}"))?;
+    // Make the host findable on the local network. A loopback-only listener and a one-shot
+    // host (used for handed-off windows) are not advertised.
+    let responder = if options.bind.is_loopback() || options.once {
+        None
+    } else {
+        match discovery::Responder::start(discovery::Advertised {
+            name: discovery::computer_name(),
+            service: discovery::Service::Stream,
+            tcp_port: local.port(),
+        }) {
+            Ok(responder) => Some(responder),
+            Err(e) => {
+                eprintln!("LAN discovery is off: {e}");
+                None
+            }
+        }
+    };
+    let findable = responder.is_some();
+    let _responder = responder;
     emit(HostEvent::Listening {
         addr: local,
         code: code_display.clone(),
@@ -386,6 +406,11 @@ fn run_host_loop(
     if options.bind.is_loopback() {
         println!(
             "Loopback only. Add --bind 0.0.0.0 on the host to accept a viewer from another PC."
+        );
+    } else if findable {
+        println!(
+            "Findable on the local network (UDP {}); viewers can click Find or run `rustunion view` without an address.",
+            discovery::STREAM_DISCOVERY_PORT
         );
     }
     println!("Pairing code: {code_display}");

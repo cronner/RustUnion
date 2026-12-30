@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +63,7 @@ use crate::autostart;
 use crate::config;
 use crate::desk::{DESK_DEFAULT_PORT, DeskEvent, Edge};
 use crate::desk_win::{DeskClientOptions, DeskHostOptions};
+use crate::discovery::{self, Found, Service, ServiceKind};
 use crate::displays::{DisplayInfo, list_displays};
 use crate::host::{self, HostEvent, HostOptions, SourceChoice, SourceKind, SourceRow};
 use crate::pairing::{display_code, normalize_code};
@@ -210,6 +211,8 @@ pub(crate) enum Target {
     DeskShareToggle,
     DeskConnectToggle,
     SegmentDeskEdge(usize),
+    FindDeskHost,
+    FindStreamHost,
 }
 
 /// Keyboard focus: a page control, a text field, or nothing.
@@ -486,6 +489,30 @@ impl DeskUi {
     }
 }
 
+/// How long fresh discovery results are reused by Find before searching again.
+const SCAN_FRESH: Duration = Duration::from_secs(15);
+
+/// Background LAN search started by a Find button, and its latest results.
+#[derive(Default)]
+pub(crate) struct ScanUi {
+    pub handle: Option<JoinHandle<Vec<Found>>>,
+    pub kind: Option<ServiceKind>,
+    pub found: Vec<Found>,
+    pub scanned_at: Option<Instant>,
+    pub next: usize,
+    /// Text of the target address field when the search started, to detect typing during it.
+    pub field_before: String,
+}
+
+/// What a click on a Find button does when no search is running.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FindDecision {
+    /// Search the local network again.
+    Scan,
+    /// Reuse fresh results of the same kind and show the result at this index.
+    Step(usize),
+}
+
 /// Everything the app window knows and draws.
 pub(crate) struct AppState {
     pub page: Page,
@@ -514,6 +541,7 @@ pub(crate) struct AppState {
     pub displays_error: Option<String>,
     pub host: HostUi,
     pub desk: DeskUi,
+    pub scan: ScanUi,
     /// The viewer runs in its own process (`rustunion view ...`); the viewer window library needs
     /// the main thread of a process.
     pub viewer_handle: Option<Child>,
@@ -606,27 +634,6 @@ fn invalidate(hwnd: HWND) {
     // SAFETY: `hwnd` is our app window; a null update rectangle asks for the whole client area
     // to be repainted.
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-}
-
-fn local_ipv4() -> Option<Ipv4Addr> {
-    // A UDP connect only asks Windows which local address would be used for the route; it
-    // sends no packets.
-    for target in ["192.0.2.1:9", "8.8.8.8:80"] {
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
-            continue;
-        };
-        if socket.connect(target).is_err() {
-            continue;
-        }
-        if let Ok(addr) = socket.local_addr()
-            && let IpAddr::V4(ip) = addr.ip()
-            && !ip.is_unspecified()
-            && !ip.is_loopback()
-        {
-            return Some(ip);
-        }
-    }
-    None
 }
 
 fn save_settings(state: &mut AppState) {
@@ -1132,6 +1139,139 @@ fn toggle_desk(state: &mut AppState, role: DeskRole) {
     }
 }
 
+/// Decide whether a Find click starts a new search or steps through fresh results.
+fn find_decision(scan: &ScanUi, kind: ServiceKind, now: Instant) -> FindDecision {
+    let fresh = scan
+        .scanned_at
+        .and_then(|at| now.checked_duration_since(at))
+        .is_some_and(|age| age < SCAN_FRESH);
+    if scan.kind == Some(kind) && !scan.found.is_empty() && fresh {
+        FindDecision::Step((scan.next + 1) % scan.found.len())
+    } else {
+        FindDecision::Scan
+    }
+}
+
+fn address_field_for(kind: ServiceKind) -> FieldId {
+    match kind {
+        ServiceKind::Desk => FieldId::DeskAddress,
+        ServiceKind::Stream => FieldId::Address,
+    }
+}
+
+/// Start (or reuse) a LAN search for a RustUnion PC of `kind`, without typing an IP address.
+fn find_pc(state: &mut AppState, kind: ServiceKind) {
+    if state.scan.handle.is_some() {
+        state.notice = Some(Notice::info("Already searching the local network..."));
+        return;
+    }
+    match find_decision(&state.scan, kind, Instant::now()) {
+        FindDecision::Step(next) => {
+            state.scan.next = next;
+            // The user asked for the next found PC, so replace whatever is in the field.
+            fill_from_found(state, kind, next, false);
+        }
+        FindDecision::Scan => {
+            let field_before = state.field(address_field_for(kind)).text();
+            let spawned = thread::Builder::new()
+                .name("rustunion-discover".into())
+                .spawn(move || discovery::discover(&[kind], discovery::DISCOVERY_TIMEOUT));
+            match spawned {
+                Ok(handle) => {
+                    state.scan = ScanUi {
+                        handle: Some(handle),
+                        kind: Some(kind),
+                        found: Vec::new(),
+                        scanned_at: None,
+                        next: 0,
+                        field_before,
+                    };
+                    state.notice = Some(Notice::info(
+                        "Searching the local network for RustUnion PCs...",
+                    ));
+                }
+                Err(error) => {
+                    state.notice = Some(Notice::error(format!(
+                        "Could not start the search: {error}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn short_name(name: &str) -> String {
+    const MAX_CHARS: usize = 24;
+    if name.chars().count() <= MAX_CHARS {
+        name.to_owned()
+    } else {
+        let mut short: String = name.chars().take(MAX_CHARS - 3).collect();
+        short.push_str("...");
+        short
+    }
+}
+
+fn found_notice(found: &Found, index: usize, total: usize) -> String {
+    let edge = match found.service {
+        Service::Desk { edge } => format!(" (edge {})", edge.name()),
+        Service::Stream => String::new(),
+    };
+    let name = short_name(&found.name);
+    let address = found.address();
+    if total > 1 {
+        format!(
+            "Found {} of {}: \"{name}\" at {address}{edge}. Click Find again for the next.",
+            index + 1,
+            total,
+        )
+    } else {
+        format!("Found \"{name}\" at {address}{edge}.")
+    }
+}
+
+fn kept_edit_notice(found: &Found) -> String {
+    let edge = match found.service {
+        Service::Desk { edge } => format!(" (edge {})", edge.name()),
+        Service::Stream => String::new(),
+    };
+    format!(
+        "Found \"{}\" at {}{edge}; kept your typed address.",
+        short_name(&found.name),
+        found.address()
+    )
+}
+
+/// Put a found PC's address into the matching address field and tell the user what was filled in.
+/// With `keep_typed`, an address typed while the search ran is kept instead.
+fn fill_from_found(state: &mut AppState, kind: ServiceKind, index: usize, keep_typed: bool) {
+    let Some(found) = state.scan.found.get(index).cloned() else {
+        return;
+    };
+    let field = address_field_for(kind);
+    let current = state.field(field).text();
+    if keep_typed && !current.trim().is_empty() && current != state.scan.field_before {
+        state.notice = Some(Notice::info(kept_edit_notice(&found)));
+        return;
+    }
+    state.field_mut(field).set_text(&found.address());
+    state.notice = Some(Notice::info(found_notice(
+        &found,
+        index,
+        state.scan.found.len(),
+    )));
+}
+
+fn no_pc_message(kind: ServiceKind) -> &'static str {
+    match kind {
+        ServiceKind::Desk => {
+            "No sharing PC answered on the local network (check Share and Windows Firewall)."
+        }
+        ServiceKind::Stream => {
+            "No host PC answered on the local network (check sharing and Windows Firewall)."
+        }
+    }
+}
+
 fn copy_to_clipboard(hwnd: HWND, state: &mut AppState, text: &str, what: &str) {
     if crate::uikit::clipboard_set_text(hwnd, text) {
         state.notice = Some(Notice::info(format!("{what} copied.")));
@@ -1259,6 +1399,8 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
         Target::Connect => connect_viewer(state),
         Target::DeskShareToggle => toggle_desk(state, DeskRole::Host),
         Target::DeskConnectToggle => toggle_desk(state, DeskRole::Client),
+        Target::FindDeskHost => find_pc(state, ServiceKind::Desk),
+        Target::FindStreamHost => find_pc(state, ServiceKind::Stream),
         Target::SegmentDeskEdge(index) => {
             if let Some(&edge) = Edge::ALL.get(index)
                 && state.desk.edge != edge
@@ -1375,6 +1517,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
         }
         Page::Connect => {
             order.push(Focus::Field(FieldId::Address));
+            order.push(Focus::Target(Target::FindStreamHost));
             order.push(Focus::Field(FieldId::Code));
             order.push(Focus::Target(Target::Toggle(ToggleId::ViewerFullscreen)));
             order.push(Focus::Target(Target::Connect));
@@ -1385,6 +1528,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             }
             order.push(Focus::Target(Target::DeskShareToggle));
             order.push(Focus::Field(FieldId::DeskAddress));
+            order.push(Focus::Target(Target::FindDeskHost));
             order.push(Focus::Field(FieldId::DeskCode));
             order.push(Focus::Target(Target::DeskConnectToggle));
         }
@@ -1802,6 +1946,33 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
             Some(0) | None => Notice::info("Viewer closed."),
             Some(other) => Notice::error(format!("Viewer ended with exit code {other}.")),
         });
+        dirty = true;
+    }
+    if state
+        .scan
+        .handle
+        .as_ref()
+        .is_some_and(|handle| handle.is_finished())
+        && let Some(handle) = state.scan.handle.take()
+    {
+        let kind = state.scan.kind;
+        match handle.join() {
+            Ok(found) => {
+                state.scan.found = found;
+                state.scan.scanned_at = Some(Instant::now());
+                state.scan.next = 0;
+                match kind {
+                    Some(kind) if state.scan.found.is_empty() => {
+                        state.notice = Some(Notice::error(no_pc_message(kind)));
+                    }
+                    Some(kind) => fill_from_found(state, kind, 0, true),
+                    None => {}
+                }
+            }
+            Err(_) => {
+                state.notice = Some(Notice::error("The network search stopped unexpectedly."));
+            }
+        }
         dirty = true;
     }
     if let Some(notice) = &state.notice
@@ -2592,7 +2763,7 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
         caret_blink_on: true,
         notice: None,
         code,
-        local_ip: local_ipv4(),
+        local_ip: discovery::local_ipv4(),
         sources: Vec::new(),
         sources_error: None,
         source_scroll: 0,
@@ -2606,6 +2777,7 @@ pub fn show_app(start_page: Page) -> Result<(), String> {
             seen_version: 0,
         },
         desk: DeskUi::new(),
+        scan: ScanUi::default(),
         viewer_handle: None,
         autostart_active: false,
         autostart_error: None,
@@ -2826,6 +2998,7 @@ mod tests {
             notice: None,
             code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
             local_ip: None,
+            scan: ScanUi::default(),
             sources: Vec::new(),
             sources_error: None,
             source_scroll: 0,
@@ -2845,5 +3018,152 @@ mod tests {
             port_invalid: false,
             timer_ticks: 0,
         }
+    }
+
+    fn found_pc(name: &str, ip: [u8; 4], service: Service, tcp_port: u16) -> Found {
+        Found {
+            name: name.to_owned(),
+            ip: Ipv4Addr::from(ip),
+            service,
+            tcp_port,
+        }
+    }
+
+    #[test]
+    fn find_decision_steps_through_fresh_results_and_rescans_when_stale() {
+        let now = Instant::now();
+        let desk = found_pc(
+            "Desk",
+            [192, 168, 1, 20],
+            Service::Desk { edge: Edge::Right },
+            4260,
+        );
+        let stream = found_pc("Host", [192, 168, 1, 21], Service::Stream, 4252);
+        let mut scan = ScanUi::default();
+        // Nothing found yet: always scan.
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Desk, now),
+            FindDecision::Scan
+        );
+        scan.kind = Some(ServiceKind::Desk);
+        scan.found = vec![desk.clone(), desk];
+        scan.scanned_at = Some(now);
+        scan.next = 0;
+        // Fresh results of the same kind: step to the next PC and wrap around.
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Desk, now + Duration::from_secs(1)),
+            FindDecision::Step(1)
+        );
+        scan.next = 1;
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Desk, now + Duration::from_secs(14)),
+            FindDecision::Step(0)
+        );
+        // Another kind or stale results: scan again.
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Stream, now),
+            FindDecision::Scan
+        );
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Desk, now + Duration::from_secs(15)),
+            FindDecision::Scan
+        );
+        // An empty result list never steps, and a missing timestamp is stale.
+        scan.found.clear();
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Desk, now),
+            FindDecision::Scan
+        );
+        scan.found = vec![stream];
+        scan.kind = Some(ServiceKind::Stream);
+        scan.scanned_at = None;
+        assert_eq!(
+            find_decision(&scan, ServiceKind::Stream, now),
+            FindDecision::Scan
+        );
+    }
+
+    #[test]
+    fn fill_from_found_sets_the_field_and_notice() {
+        let mut state = test_state();
+        let desk = found_pc(
+            "TestDesk",
+            [192, 168, 1, 20],
+            Service::Desk { edge: Edge::Right },
+            4360,
+        );
+        state.scan.kind = Some(ServiceKind::Desk);
+        state.scan.found = vec![desk];
+        fill_from_found(&mut state, ServiceKind::Desk, 0, true);
+        assert_eq!(
+            state.field(FieldId::DeskAddress).text(),
+            "192.168.1.20:4360"
+        );
+        let notice = state.notice.as_ref().unwrap();
+        assert_eq!(
+            notice.text,
+            "Found \"TestDesk\" at 192.168.1.20:4360 (edge right)."
+        );
+        assert!(!notice.is_error);
+
+        // A typed address survives a search that finishes afterwards.
+        state
+            .field_mut(FieldId::DeskAddress)
+            .set_text("10.0.0.9:4260");
+        state.scan.field_before = "old".into();
+        fill_from_found(&mut state, ServiceKind::Desk, 0, true);
+        assert_eq!(state.field(FieldId::DeskAddress).text(), "10.0.0.9:4260");
+        assert_eq!(
+            state.notice.as_ref().unwrap().text,
+            "Found \"TestDesk\" at 192.168.1.20:4360 (edge right); kept your typed address."
+        );
+        // Stepping with Find replaces the typed address again.
+        fill_from_found(&mut state, ServiceKind::Desk, 0, false);
+        assert_eq!(
+            state.field(FieldId::DeskAddress).text(),
+            "192.168.1.20:4360"
+        );
+        // The text the field had when the search started is replaced normally.
+        state
+            .field_mut(FieldId::DeskAddress)
+            .set_text("192.168.1.99:4260");
+        state.scan.field_before = "192.168.1.99:4260".into();
+        fill_from_found(&mut state, ServiceKind::Desk, 0, true);
+        assert_eq!(
+            state.field(FieldId::DeskAddress).text(),
+            "192.168.1.20:4360"
+        );
+
+        // A streaming host uses the Connect field and the count notice for several results.
+        let stream = found_pc("AI-PC", [192, 168, 1, 21], Service::Stream, 4252);
+        let zeta = found_pc("Zeta", [192, 168, 1, 22], Service::Stream, 4352);
+        state.scan.kind = Some(ServiceKind::Stream);
+        state.scan.found = vec![stream, zeta];
+        fill_from_found(&mut state, ServiceKind::Stream, 0, true);
+        assert_eq!(state.field(FieldId::Address).text(), "192.168.1.21:4252");
+        assert_eq!(
+            state.notice.as_ref().unwrap().text,
+            "Found 1 of 2: \"AI-PC\" at 192.168.1.21:4252. Click Find again for the next."
+        );
+        fill_from_found(&mut state, ServiceKind::Stream, 1, false);
+        assert_eq!(state.field(FieldId::Address).text(), "192.168.1.22:4352");
+        assert_eq!(
+            state.notice.as_ref().unwrap().text,
+            "Found 2 of 2: \"Zeta\" at 192.168.1.22:4352. Click Find again for the next."
+        );
+        // A missing index does nothing.
+        fill_from_found(&mut state, ServiceKind::Stream, 5, true);
+        assert_eq!(state.field(FieldId::Address).text(), "192.168.1.22:4352");
+        // Long names are shortened in the notice.
+        state.field_mut(FieldId::Address).set_text("");
+        state.scan.found = vec![found_pc(
+            "Very-Long-Computer-Name-0123456789",
+            [192, 168, 1, 30],
+            Service::Stream,
+            4252,
+        )];
+        fill_from_found(&mut state, ServiceKind::Stream, 0, true);
+        let notice = &state.notice.as_ref().unwrap().text;
+        assert!(notice.contains("\"Very-Long-Computer-Na...\""), "{notice}");
     }
 }

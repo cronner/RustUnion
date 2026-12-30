@@ -935,8 +935,7 @@ fn safe_text(raw: &str, max: usize, fallback: &str) -> String {
 }
 
 fn computer_name() -> String {
-    let raw = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
-    safe_text(&raw, MAX_NAME_LEN, "Windows PC")
+    crate::discovery::computer_name()
 }
 
 /// Make the invisible handed-off window receive remote input (`remote == true`) or let local
@@ -1419,6 +1418,24 @@ fn run_desk_host_with(
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("could not set listener mode: {e}"))?;
+    // Make this PC findable on the local network, but never advertise a loopback-only listener.
+    let responder = if options.bind.is_loopback() {
+        None
+    } else {
+        match crate::discovery::Responder::start(crate::discovery::Advertised {
+            name: server_name.clone(),
+            service: crate::discovery::Service::Desk { edge: options.edge },
+            tcp_port: local.port(),
+        }) {
+            Ok(responder) => Some(responder),
+            Err(e) => {
+                eprintln!("LAN discovery is off: {e}");
+                None
+            }
+        }
+    };
+    let findable = responder.is_some();
+    let _responder = responder;
     on_event(DeskEvent::Listening {
         address: local.to_string(),
         edge: options.edge,
@@ -1432,6 +1449,11 @@ fn run_desk_host_with(
     println!("Pairing code: {code}");
     if options.bind.is_loopback() {
         println!("Loopback only. Use --bind 0.0.0.0 to accept a PC from the network.");
+    } else if findable {
+        println!(
+            "Findable on the local network as \"{server_name}\" (UDP {}); the other PC can click Find or run `rustunion desk connect` without an address.",
+            crate::discovery::DESK_DISCOVERY_PORT
+        );
     }
     let mut last_error: Option<String> = None;
     loop {

@@ -13,7 +13,10 @@ It reconnects by itself after a host restart or network drop. **Desk mode** (`de
 `desk connect`) adds a software KVM: the sharing PC's low-level mouse/keyboard hooks send
 input over a second encrypted desk link (default port 4260) when the pointer crosses a
 chosen screen edge, and a window dragged over the edge is streamed back to the other PC in a
-viewer window. Running `rustunion.exe` with no arguments opens a full custom-drawn dark app
+viewer window. A small UDP broadcast responder in `src/discovery.rs` lets the app (**Find**
+buttons) and the CLI (`discover`, `desk connect` without an address, `view` without a saved
+profile) find sharing PCs on the local network (UDP 4252 for the streaming host, UDP 4260
+for desk sharing) without typing an IP address. Running `rustunion.exe` with no arguments opens a full custom-drawn dark app
 window with five pages — **Share**, **Connect**, **Desk**, **Displays** and **Settings** —
 that starts and stops the host or desk mode in a thread, picks the capture source, saves
 settings in `settings.txt` and manages the login entry. The viewer opened from Connect runs
@@ -31,9 +34,9 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.2`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2026.12.3`); date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
-| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`) |
+| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `autostart-args.txt` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
 | Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
@@ -67,10 +70,11 @@ cargo build --release
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`); no arguments opens the app on Share, `settings` on Settings; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
 | `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, window placement, `DeskEvent`, tests |
+| `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
 | `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
 | `src/pairing.rs` | 120-bit pairing code generate/normalize/display and key derivation |
 | `src/protocol.rs` | Wire messages, chunking, reassembly, frame gate, keepalive timing |
@@ -147,6 +151,23 @@ cargo build --release
   measured against `GetCursorPos()` (injected input for a handed-off window can move the
   cursor) and the cursor is put back on the parking point; injected events always pass
   through the hooks untouched.
+- **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
+  `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
+  `DESK_DISCOVERY_PORT` (4260); a service whose TCP listener is not loopback-only answers
+  `RUSTUNION-HERE 1`, kind byte (1 Stream, 2 Desk), TCP port (u16 big endian), name length,
+  UTF-8 name (1..=64 bytes, no control characters) and for Desk one `Edge` byte. Never put
+  the pairing code or any other secret in a reply; connections still use the Noise handshake.
+  `Responder` binds `0.0.0.0:<discovery port>`, answers only the exact request from the
+  source address, and stops on `Drop` (keep the guard alive for the listener's lifetime).
+  `host::run_host_loop` starts it only when `!bind.is_loopback() && !options.once` (the
+  handed-off-window host is `once` and must not advertise); `desk_win::run_desk_host_with`
+  starts it only when `!options.bind.is_loopback()`. A bind failure prints to stderr and the
+  service keeps running. Discovery results from this PC (`local_ipv4()` or loopback) sort
+  last. The app's `ScanUi` runs one search thread at a time (150 ms timer poll joins it);
+  fresh results for the same kind are reused and **Find** steps through them. `find_decision`
+  (pure, unit-tested) decides scan versus step; a finished search does not overwrite an
+  address typed while it ran (`field_before`). `view` falls back to discovery only when
+  `viewer.txt` is absent (`Ok(None)`); a corrupt or incomplete profile keeps its error.
 - **Clipboard sync (desk mode):** `DeskMessage::Clipboard { text }` (protocol version 2, tag
   9, 1..=65 000 bytes UTF-8, no NUL, allowed above the 1024-byte limit of other messages)
   moves plain text both ways whenever the desk link is connected, regardless of input
@@ -232,7 +253,8 @@ cargo build --release
   `// SAFETY:` comments and `cfg(windows)` gates.
 - Windows-only code is gated by module (`#[cfg(windows)] pub mod ...`), not per-function stubs
   where practical. Non-Windows builds must still compile the transport-independent modules
-  (`config`, `pairing`, `protocol`, `secure`, `settings`, `snapshot`, `textfield`).
+  (`config`, `desk`, `discovery`, `pairing`, `protocol`, `secure`, `settings`, `snapshot`,
+  `textfield`).
 - Match the existing `rustfmt` style (`.rustfmt.toml`, max width 100, edition 2024).
 - Update `README.md` for user-facing behavior, `docs/guide.md` for details/options/security
   and verification, and `CHANGELOG.md` under `[Unreleased]` for every notable change. Bump
@@ -284,7 +306,10 @@ cargo build --release
   window in a viewer window (the source window stays hidden on the sharing PC) and handles
   one window at a time.
 - No connection rate limit; keep ports 4252 and 4260 on a trusted LAN and do not expose them
-  to the internet.
+  to the internet. Discovery is unauthenticated UDP broadcast on 4252/4260: replies are
+  spoofable, reveal the computer name, service, TCP port and edge to the local network, and
+  work only on the same broadcast domain. It advertises the name/ports only; the pairing code
+  is never sent.
 - Pairing code and viewer profile are stored in plain text; there is no certificate pairing.
 - Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI), in remote
   desktop and desk mode. The secure desktop (UAC, lock screen) cannot be controlled.
@@ -293,7 +318,8 @@ cargo build --release
 - No code was taken from RustDesk (AGPL-3.0) because combining it with GPL-3.0-or-later would
   put the app under AGPL-3.0's network source offer; RustDesk also has no edge KVM or window
   handoff. Desk mode follows the GPL-compatible DeskUnion hook flow with attribution.
-- Not verified: two separate PCs over a real LAN, hardware H.264 decoding in the viewer, real
+- Not verified: two separate PCs over a real LAN, discovery across two real PCs and a real
+  firewall, hardware H.264 decoding in the viewer, real
   physical input injection, real desk-mode edge crossing/injection/`Ctrl+Alt+Q`, clipboard
   transfer through the real Windows clipboard, and dragging a real window across the edge,
   a real Windows login with autostart, the `Ctrl+Alt+S` chord from physical keys,

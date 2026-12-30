@@ -11,9 +11,10 @@ and keyboard checks use the physical mouse and keyboard of the sharing PC.
 - Both PCs are on the same local network and can reach each other (no guest Wi-Fi isolation
   and no NAT between them).
 - Windows Defender Firewall on both PCs: allow `rustunion.exe` on **Private** networks. The
-  sharing PC needs TCP port **4260** for the desk link. Window handoff also opens a temporary
-  stream port on the sharing PC, which the other PC's viewer connects to, so allow the
-  program rather than only port 4260.
+  sharing PC needs TCP port **4260** for the desk link, and **UDP 4260** (plus UDP 4252 for a
+  streaming host) so the other PC's **Find** button and `rustunion discover` can see it.
+  Window handoff also opens a temporary stream port on the sharing PC, which the other PC's
+  viewer connects to, so allow the program rather than only port 4260.
 - On the sharing PC: **Settings → Allow other PCs** on, and **Remote control** on (needed for
   a handed-off window to take input). Or start it from the command line with
   `--bind 0.0.0.0`.
@@ -28,11 +29,16 @@ and keyboard checks use the physical mouse and keyboard of the sharing PC.
    **Share**. The card shows `Listening on 0.0.0.0:4260; waiting for the other PC.` and the
    pairing code. Note this PC's address, for example `192.168.1.20`.
    Command line: `rustunion.exe desk share --edge right`.
-2. Other PC: open **Desk**, enter the address and the pairing code, and click **Connect**.
-   The status shows the connected PC. Command line:
-   `rustunion.exe desk connect 192.168.1.20:4260 --code CODE`.
+2. Other PC: open **Desk** and click **Find** next to the address: the sharing PC's address
+   is filled in and the footer shows its name, address and edge (click **Find** again to
+   step through several PCs). Enter the pairing code and click **Connect**. The status shows
+   the connected PC. Command line: `rustunion.exe discover` lists the sharing PC, and
+   `rustunion.exe desk connect --code CODE` finds the only sharing PC on the local network
+   by itself (or pass the address: `rustunion.exe desk connect 192.168.1.20:4260 --code
+   CODE`).
 3. If the connection is refused or the pairing code is wrong, check the code, the address
-   and the firewall rule, then try again.
+   and the firewall rule, then try again. If **Find** finds no PC, check UDP 4260 on the
+   sharing PC's firewall and that both PCs are on the same network (not guest Wi-Fi).
 
 ## Check the mouse and keyboard
 
@@ -93,6 +99,7 @@ While both PCs show connected (control can be on either PC):
 | What you see | What to check |
 |---|---|
 | `waiting for the other PC` never changes | Address and port 4260, the firewall rule on the sharing PC, and that both PCs are on the same network. |
+| **Find** finds no PC, or `desk connect` without an address reports none | UDP 4260 must be allowed on the sharing PC (Windows Firewall, Private network); the sharing PC must be on **Share** with **Allow other PCs** (or `--bind 0.0.0.0`); both PCs must be on the same network and not on guest Wi-Fi or VLAN isolation. Typing the address always works. |
 | Pairing or handshake errors | The pairing code must be identical on both PCs; copy it from the sharing PC. |
 | The pointer crosses the edge, but nothing happens | Some security tools block Windows hooks. Close games and overlays and start RustUnion normally. |
 | The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. |

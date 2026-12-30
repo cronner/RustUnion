@@ -9,6 +9,41 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2026.12.3] - 2026-12-29
+
+### Added
+
+- **LAN auto discovery:** no need to look up and type the other PC's IP address. A streaming
+  `host` or `desk share` that listens on a LAN address (`--bind 0.0.0.0`, or **Allow other
+  PCs** in the app) answers a small UDP broadcast request on a fixed port: UDP 4252 for the
+  streaming host and UDP 4260 for desk sharing. The reply carries only the computer name, the
+  service kind, the TCP port and, for desk sharing, the edge; never the pairing code. A
+  loopback-only listener and the temporary one-shot host used for handed-off windows do not
+  answer. Messages and replies are plain UDP, so anyone on the same local network can send
+  them; every real connection still needs the pairing code.
+  - **App:** new **Find** buttons next to the address fields on the **Connect** and **Desk**
+    pages. **Find** searches the local network and fills in the address of the found PC; with
+    several found PCs, **Find** steps through them. If you type an address while a search
+    runs, the finished search keeps your text and says so in the footer. The footer shows the
+    PC name, address and edge, or what to check when no PC answers. The Connect help text now
+    mentions **Find**.
+  - **CLI:** `rustunion discover [--timeout SECONDS]` lists every RustUnion PC found on the
+    local network (name, address, service, details) and prints the matching `rustunion view
+    IP:PORT` and `rustunion desk connect IP:PORT` commands. `rustunion desk connect` works
+    without `HOST:PORT` (it needs exactly one answering sharing PC; with none or several it
+    prints what to check or pass). `rustunion view` without an address falls back to
+    discovery when no saved `viewer.txt` exists; a corrupt or incomplete `viewer.txt` is still
+    reported as an error and does not start a search.
+- **Discovery log lines:** `host` and `desk share` print `Findable on the local network ...
+  (UDP 4252/4260)` when they answer discovery, and `LAN discovery is off: ...` on stderr if
+  the UDP port cannot be opened (the service itself keeps running).
+- **Discovery unit tests:** reply encode/decode limits, malformed and truncated datagrams,
+  responder over loopback (answer, wrong kind, non-request datagrams, stop on drop), finding
+  two services in one search, an empty search, result sorting (other PCs before this PC),
+  computer-name cleaning, and the app's Find logic: rescan versus stepping through fresh
+  results (wrap-around, 15 s expiry, other kind, empty list), field filling and notice text
+  for one and several PCs, and keeping an address typed while a search runs.
+
 ## [2026.12.2] - 2026-12-29
 
 ### Added

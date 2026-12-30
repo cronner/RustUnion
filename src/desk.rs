@@ -164,7 +164,7 @@ impl Edge {
         }
     }
 
-    fn to_byte(self) -> u8 {
+    pub(crate) fn to_byte(self) -> u8 {
         match self {
             Edge::Left => 0,
             Edge::Right => 1,
@@ -173,7 +173,7 @@ impl Edge {
         }
     }
 
-    fn from_byte(value: u8) -> Result<Edge, DeskError> {
+    pub(crate) fn from_byte(value: u8) -> Result<Edge, DeskError> {
         match value {
             0 => Ok(Edge::Left),
             1 => Ok(Edge::Right),

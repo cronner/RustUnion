@@ -65,7 +65,11 @@ fn copy_address_rect(l: Layout) -> RECT {
 }
 
 fn address_field_rect(l: Layout) -> RECT {
-    l.rect((246, 132, 380, 40))
+    l.rect((246, 132, 296, 40))
+}
+
+fn connect_find_button_rect(l: Layout) -> RECT {
+    l.rect((550, 132, 72, 40))
 }
 
 fn code_field_rect(l: Layout) -> RECT {
@@ -136,7 +140,11 @@ fn desk_share_button_rect(l: Layout) -> RECT {
 }
 
 fn desk_address_field_rect(l: Layout) -> RECT {
-    l.rect((246, 398, 240, 36))
+    l.rect((246, 398, 170, 36))
+}
+
+fn desk_find_button_rect(l: Layout) -> RECT {
+    l.rect((422, 398, 68, 36))
 }
 
 fn desk_code_field_rect(l: Layout) -> RECT {
@@ -191,6 +199,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
         }
         Page::Connect => {
             out.push((address_field_rect(l), Target::Field(FieldId::Address)));
+            out.push((connect_find_button_rect(l), Target::FindStreamHost));
             out.push((code_field_rect(l), Target::Field(FieldId::Code)));
             out.push((
                 connect_fullscreen_rect(l),
@@ -207,6 +216,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                 desk_address_field_rect(l),
                 Target::Field(FieldId::DeskAddress),
             ));
+            out.push((desk_find_button_rect(l), Target::FindDeskHost));
             out.push((desk_code_field_rect(l), Target::Field(FieldId::DeskCode)));
             out.push((desk_connect_button_rect(l), Target::DeskConnectToggle));
         }
@@ -1596,6 +1606,20 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
         "192.168.1.20:4252",
         false,
     );
+    let find_target = Target::FindStreamHost;
+    let find_hover = state.hot == Some(find_target);
+    let find_pressed = find_hover && state.pressed == Some(find_target);
+    let find_button = connect_find_button_rect(l);
+    paint_button(
+        hdc,
+        l,
+        find_button,
+        "Find",
+        ButtonKind::Secondary,
+        find_hover,
+        find_pressed,
+    );
+    paint_focus_ring(hdc, l, state, find_target, find_button, l.px(8));
     draw_text(
         hdc,
         l,
@@ -1685,12 +1709,12 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "Start RustUnion on the other PC. On its Share page, copy the address and pairing code and enter them here.",
+        "Start RustUnion on the other PC and click Find to locate it on your network. Then enter the pairing code from its Share page.",
         12,
         400,
         SEGOE,
         TEXT_MUTED,
-        l.rect((664, 112, 250, 84)),
+        l.rect((664, 112, 250, 100)),
         DT_WRAP,
     );
     draw_text(
@@ -1926,6 +1950,20 @@ fn paint_desk(hdc: HDC, state: &AppState, l: Layout) {
         "192.168.1.20",
         false,
     );
+    let find_target = Target::FindDeskHost;
+    let find_hover = state.hot == Some(find_target);
+    let find_pressed = find_hover && state.pressed == Some(find_target);
+    let find_button = desk_find_button_rect(l);
+    paint_button(
+        hdc,
+        l,
+        find_button,
+        "Find",
+        ButtonKind::Secondary,
+        find_hover,
+        find_pressed,
+    );
+    paint_focus_ring(hdc, l, state, find_target, find_button, l.px(8));
     draw_text(
         hdc,
         l,
