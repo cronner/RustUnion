@@ -356,6 +356,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 software: args.software,
                 once: args.once,
                 code: args.code,
+                approval: None,
             };
             options.validate()?;
             // Without a selector the host shares the primary display, ready for remote control.
@@ -445,6 +446,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     edge: share.edge.into(),
                     code: share.code,
                     name: share.name,
+                    approval: None,
                 },
                 Box::new(|_| {}),
             ),

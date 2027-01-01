@@ -36,9 +36,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1,
-    XBUTTON2,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    ShowWindow, XBUTTON1, XBUTTON2,
 };
 use windows::core::BOOL;
 
@@ -595,6 +595,12 @@ fn window_rect(hwnd: isize) -> Option<TargetRect> {
     })
 }
 
+/// True when remote input should first bring the shared window to the foreground: only for a
+/// window target that is not the foreground window already.
+fn activation_needed(target: InputTarget, foreground: isize) -> bool {
+    matches!(target, InputTarget::Window(hwnd) if hwnd != foreground)
+}
+
 /// Counters for remote input handled during one host session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputStats {
@@ -608,7 +614,7 @@ pub struct InputStats {
     pub keys: u64,
     /// Reset requests received.
     pub resets: u64,
-    /// `SendInput` calls that injected nothing.
+    /// `SendInput` calls that injected fewer events than sent (or nothing).
     pub failed: u64,
 }
 
@@ -664,6 +670,94 @@ pub fn normalized_to_desktop(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32)
     (scale(x, vx, vw), scale(y, vy, vh))
 }
 
+/// `MOUSEINPUT` that places the pointer at `cursor` (normalized video coordinates) inside
+/// `target_rect`. `None` when there is no rectangle to map to.
+pub(crate) fn pointer_mouse_input(
+    target_rect: Option<TargetRect>,
+    cursor: (u16, u16),
+) -> Option<MOUSEINPUT> {
+    let rect = target_rect?;
+    let (x, y) = rect.map(cursor.0, cursor.1);
+    // SAFETY: GetSystemMetrics only reads system metrics.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (dx, dy) = normalized_to_desktop(x, y, vx, vy, vw, vh);
+    Some(MOUSEINPUT {
+        dx,
+        dy,
+        mouseData: 0,
+        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        time: 0,
+        dwExtraInfo: 0,
+    })
+}
+
+/// `MOUSEINPUT` for one mouse button press or release at the current pointer position.
+fn button_mouse_input(button: MouseButton, pressed: bool) -> MOUSEINPUT {
+    let (flags, mouse_data) = match (button, pressed) {
+        (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
+        (MouseButton::Back, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+        (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
+        (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+    };
+    MOUSEINPUT {
+        dx: 0,
+        dy: 0,
+        mouseData: mouse_data,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: 0,
+    }
+}
+
+/// `MOUSEINPUT` events for one wheel message: vertical first, then horizontal when present.
+fn wheel_mouse_inputs(horizontal: i16, vertical: i16) -> Vec<MOUSEINPUT> {
+    let mut inputs = Vec::with_capacity(2);
+    if vertical != 0 {
+        inputs.push(MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: i32::from(vertical) as u32,
+            dwFlags: MOUSEEVENTF_WHEEL,
+            time: 0,
+            dwExtraInfo: 0,
+        });
+    }
+    if horizontal != 0 {
+        inputs.push(MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: i32::from(horizontal) as u32,
+            dwFlags: MOUSEEVENTF_HWHEEL,
+            time: 0,
+            dwExtraInfo: 0,
+        });
+    }
+    inputs
+}
+
+/// One `SendInput` batch: the pointer move first (when known), then the event inputs.
+fn pointer_event_batch(pointer: Option<MOUSEINPUT>, events: &[MOUSEINPUT]) -> Vec<MOUSEINPUT> {
+    let mut batch = Vec::with_capacity(events.len() + usize::from(pointer.is_some()));
+    if let Some(pointer) = pointer {
+        batch.push(pointer);
+    }
+    batch.extend_from_slice(events);
+    batch
+}
+
 /// Applies remote input for one host session.
 pub struct InputHandler {
     mode: InputMode,
@@ -677,7 +771,15 @@ pub struct InputHandler {
     recorder: Option<Recorder>,
     stats: InputStats,
     failures_logged: u64,
+    focus_failed_logged: bool,
+    /// While set and in the future, `focus_target` skips the raise and its wait, so a window
+    /// that cannot be brought forward does not stall every click with the full retry.
+    focus_retry_after: Option<std::time::Instant>,
 }
+
+/// How long `focus_target` waits before it tries to raise a window that just failed to come
+/// to the foreground again.
+const FOCUS_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl InputHandler {
     /// Opens the session input handler. In record mode the file is created and appended to.
@@ -721,6 +823,8 @@ impl InputHandler {
             recorder,
             stats: InputStats::default(),
             failures_logged: 0,
+            focus_failed_logged: false,
+            focus_retry_after: None,
         })
     }
 
@@ -749,16 +853,16 @@ impl InputHandler {
             } => {
                 self.stats.buttons += 1;
                 if pressed && self.held_buttons.is_empty() {
+                    self.focus_target();
                     self.refresh_target();
                 }
                 self.cursor = (x, y);
-                self.place_pointer();
                 if pressed {
                     self.held_buttons.insert(button);
                 } else {
                     self.held_buttons.remove(&button);
                 }
-                self.inject_button(button, pressed);
+                self.send_pointer_event(&[button_mouse_input(button, pressed)]);
                 self.log(format_args!(
                     "button {} {} x={x} y={y}",
                     button.name(),
@@ -777,11 +881,11 @@ impl InputHandler {
             } => {
                 self.stats.scrolls += 1;
                 if self.held_buttons.is_empty() {
+                    self.focus_target();
                     self.refresh_target();
                 }
                 self.cursor = (x, y);
-                self.place_pointer();
-                self.inject_scroll(horizontal, vertical);
+                self.send_pointer_event(&wheel_mouse_inputs(horizontal, vertical));
                 self.log(format_args!(
                     "scroll h={horizontal} v={vertical} x={x} y={y}"
                 ));
@@ -814,6 +918,44 @@ impl InputHandler {
         matches!(self.mode, InputMode::Inject)
     }
 
+    /// Brings a shared window to the foreground before a remote click or wheel event, so the
+    /// event reaches the shared window and not a window that covers it on the host desktop.
+    fn focus_target(&mut self) {
+        if !self.injecting() {
+            return;
+        }
+        if let InputTarget::Window(hwnd) = self.target {
+            let target = HWND(hwnd as *mut _);
+            // SAFETY: GetForegroundWindow and IsIconic only read window state.
+            let (foreground, iconic) =
+                unsafe { (GetForegroundWindow(), IsIconic(target).as_bool()) };
+            if !activation_needed(self.target, foreground.0 as isize) {
+                return;
+            }
+            if self
+                .focus_retry_after
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                return;
+            }
+            if iconic {
+                // SAFETY: the handle came from the capture source; restoring it only shows it.
+                let _ = unsafe { ShowWindow(target, SW_RESTORE) };
+            }
+            if !crate::winutil::force_foreground(target) {
+                self.focus_retry_after = Some(std::time::Instant::now() + FOCUS_RETRY_COOLDOWN);
+                if !self.focus_failed_logged {
+                    self.focus_failed_logged = true;
+                    log::warn!(
+                        "remote input: could not bring the shared window to the foreground; remote clicks may go to the window in front"
+                    );
+                }
+            } else {
+                self.focus_retry_after = None;
+            }
+        }
+    }
+
     /// Refreshes a window target's rectangle. Only call this while no mouse button is held: a
     /// drag must keep the rectangle from the button-down moment, or a moved (captured) window
     /// would shift the mapping under the drag.
@@ -830,109 +972,64 @@ impl InputHandler {
         if !self.injecting() {
             return;
         }
-        let Some(rect) = self.target_rect else {
-            return;
-        };
-        let (x, y) = rect.map(self.cursor.0, self.cursor.1);
-        // SAFETY: GetSystemMetrics only reads system metrics.
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        let (dx, dy) = normalized_to_desktop(x, y, vx, vy, vw, vh);
-        self.send_mouse(MOUSEINPUT {
-            dx,
-            dy,
-            mouseData: 0,
-            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            time: 0,
-            dwExtraInfo: 0,
-        });
+        if let Some(pointer) = pointer_mouse_input(self.target_rect, self.cursor) {
+            self.send_mouse_batch(vec![pointer]);
+        }
     }
 
-    fn send_input(&mut self, input: INPUT) {
-        // SAFETY: `input` is fully initialized and SendInput reads exactly one INPUT.
-        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
+    /// Sends the pointer placement at `self.cursor` together with `events` in one `SendInput`
+    /// call, so Windows applies them in order and no local mouse movement on the host can come
+    /// between placing the pointer and the button or wheel event.
+    fn send_pointer_event(&mut self, events: &[MOUSEINPUT]) {
+        if !self.injecting() {
+            return;
+        }
+        let pointer = pointer_mouse_input(self.target_rect, self.cursor);
+        let batch = pointer_event_batch(pointer, events);
+        self.send_mouse_batch(batch);
+    }
+
+    fn send_inputs(&mut self, inputs: &[INPUT]) {
+        if inputs.is_empty() {
+            return;
+        }
+        // SAFETY: every INPUT in `inputs` is fully initialized; SendInput reads their count.
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize };
+        if sent < inputs.len() {
             self.stats.failed += 1;
             self.failures_logged += 1;
             if self.failures_logged == 1 || self.failures_logged.is_multiple_of(1000) {
                 log::warn!(
-                    "SendInput injected nothing ({} failures so far; is an elevated window in front?)",
+                    "SendInput injected {sent} of {} events ({} failures so far; is an elevated window in front?)",
+                    inputs.len(),
                     self.failures_logged
                 );
             }
         }
     }
 
-    fn send_mouse(&mut self, mi: MOUSEINPUT) {
-        if !self.injecting() {
+    fn send_mouse_batch(&mut self, batch: Vec<MOUSEINPUT>) {
+        if !self.injecting() || batch.is_empty() {
             return;
         }
-        self.send_input(INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 { mi },
-        });
+        let inputs: Vec<INPUT> = batch
+            .into_iter()
+            .map(|mi| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi },
+            })
+            .collect();
+        self.send_inputs(&inputs);
     }
 
     fn send_keyboard(&mut self, ki: KEYBDINPUT) {
         if !self.injecting() {
             return;
         }
-        self.send_input(INPUT {
+        self.send_inputs(&[INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki },
-        });
-    }
-
-    fn inject_button(&mut self, button: MouseButton, pressed: bool) {
-        let (flags, mouse_data) = match (button, pressed) {
-            (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-            (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
-            (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-            (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
-            (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-            (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-            (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
-            (MouseButton::Back, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
-            (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
-            (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
-        };
-        self.send_mouse(MOUSEINPUT {
-            dx: 0,
-            dy: 0,
-            mouseData: mouse_data,
-            dwFlags: flags,
-            time: 0,
-            dwExtraInfo: 0,
-        });
-    }
-
-    fn inject_scroll(&mut self, horizontal: i16, vertical: i16) {
-        if vertical != 0 {
-            self.send_mouse(MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: i32::from(vertical) as u32,
-                dwFlags: MOUSEEVENTF_WHEEL,
-                time: 0,
-                dwExtraInfo: 0,
-            });
-        }
-        if horizontal != 0 {
-            self.send_mouse(MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: i32::from(horizontal) as u32,
-                dwFlags: MOUSEEVENTF_HWHEEL,
-                time: 0,
-                dwExtraInfo: 0,
-            });
-        }
+        }]);
     }
 
     fn inject_key(&mut self, scancode: u16, pressed: bool) {
@@ -957,10 +1054,14 @@ impl InputHandler {
         }
         let buttons: Vec<MouseButton> = self.held_buttons.iter().copied().collect();
         self.held_buttons.clear();
-        for button in buttons {
-            self.inject_button(button, false);
+        let releases: Vec<MOUSEINPUT> = buttons
+            .iter()
+            .map(|button| button_mouse_input(*button, false))
+            .collect();
+        for button in &buttons {
             self.log(format_args!("release button {}", button.name()));
         }
+        self.send_mouse_batch(releases);
     }
 }
 
@@ -1234,6 +1335,123 @@ mod tests {
             InputTarget::from_source_id("monitor:x"),
             InputTarget::Unsupported
         );
+    }
+
+    #[test]
+    fn only_other_window_targets_are_activated() {
+        assert!(activation_needed(InputTarget::Window(42), 7));
+        assert!(!activation_needed(InputTarget::Window(42), 42));
+        assert!(!activation_needed(InputTarget::Monitor(0), 7));
+        assert!(!activation_needed(InputTarget::Unsupported, 7));
+    }
+
+    #[test]
+    fn pointer_and_button_inputs_build_absolute_move_and_flags() {
+        // No rectangle (record mode, unknown target): no pointer input.
+        assert!(pointer_mouse_input(None, (100, 100)).is_none());
+        let rect = TargetRect {
+            left: 100,
+            top: 50,
+            width: 1920,
+            height: 1080,
+        };
+        // SAFETY: GetSystemMetrics only reads system metrics.
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let corner = pointer_mouse_input(Some(rect), (0, 0)).unwrap();
+        assert_eq!(
+            (corner.dx, corner.dy),
+            normalized_to_desktop(100, 50, vx, vy, vw, vh)
+        );
+        assert_eq!(corner.mouseData, 0);
+        assert_eq!(
+            corner.dwFlags.0,
+            (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0
+        );
+        let far = pointer_mouse_input(Some(rect), (65535, 65535)).unwrap();
+        assert_eq!(
+            (far.dx, far.dy),
+            normalized_to_desktop(2019, 1129, vx, vy, vw, vh)
+        );
+        for (button, down, up, data) in [
+            (
+                MouseButton::Left,
+                MOUSEEVENTF_LEFTDOWN,
+                MOUSEEVENTF_LEFTUP,
+                0,
+            ),
+            (
+                MouseButton::Right,
+                MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP,
+                0,
+            ),
+            (
+                MouseButton::Middle,
+                MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP,
+                0,
+            ),
+            (
+                MouseButton::Back,
+                MOUSEEVENTF_XDOWN,
+                MOUSEEVENTF_XUP,
+                u32::from(XBUTTON1),
+            ),
+            (
+                MouseButton::Forward,
+                MOUSEEVENTF_XDOWN,
+                MOUSEEVENTF_XUP,
+                u32::from(XBUTTON2),
+            ),
+        ] {
+            let press = button_mouse_input(button, true);
+            assert_eq!((press.dx, press.dy), (0, 0));
+            assert_eq!(press.dwFlags.0, down.0, "{} down", button.name());
+            assert_eq!(press.mouseData, data, "{} down data", button.name());
+            let release = button_mouse_input(button, false);
+            assert_eq!(release.dwFlags.0, up.0, "{} up", button.name());
+            assert_eq!(release.mouseData, data, "{} up data", button.name());
+        }
+    }
+
+    #[test]
+    fn wheel_inputs_and_event_batches_keep_order() {
+        assert!(wheel_mouse_inputs(0, 0).is_empty());
+        let vertical = wheel_mouse_inputs(0, 120);
+        assert_eq!(vertical.len(), 1);
+        assert_eq!(vertical[0].dwFlags.0, MOUSEEVENTF_WHEEL.0);
+        assert_eq!(vertical[0].mouseData, 120);
+        let both = wheel_mouse_inputs(120, -120);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].dwFlags.0, MOUSEEVENTF_WHEEL.0);
+        assert_eq!(both[0].mouseData, i32::from(-120i16) as u32);
+        assert_eq!(both[1].dwFlags.0, MOUSEEVENTF_HWHEEL.0);
+        assert_eq!(both[1].mouseData, 120);
+        let move_input = pointer_mouse_input(
+            Some(TargetRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            (100, 200),
+        );
+        let button = button_mouse_input(MouseButton::Left, true);
+        // One SendInput batch: the pointer move first, then the button-down event.
+        let batch = pointer_event_batch(move_input, &[button]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], move_input.unwrap());
+        assert_eq!(batch[1].dwFlags.0, button.dwFlags.0);
+        // Without a known rectangle only the events are sent.
+        let only_button = pointer_event_batch(None, &[button]);
+        assert_eq!(only_button, vec![button]);
     }
 
     #[test]

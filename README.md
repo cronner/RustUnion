@@ -8,7 +8,7 @@ separate parts that run on their own and can be used at the same time. Everythin
 `rustunion.exe`: capture, H.264 encoding and decoding, encryption, pairing, the viewer
 window, input injection, the app window and Windows autostart.
 
-> **Status:** 2026.12.5. The 2026.12.4 base was verified on one Windows 11 PC over loopback
+> **Status:** 2027.1.0. The 2026.12.4 base was verified on one Windows 11 PC over loopback
 > and on two real Windows 11 PCs on one LAN (remote desktop + mouse & keyboard link at the
 > same time, app **Find** for the desk host, stop independence and viewer reconnect). In the
 > user's 2026.12.4 test, physical edge crossing between two PCs worked but the pointer was
@@ -26,6 +26,13 @@ window, input injection, the app window and Windows autostart.
 > silently installed and uninstalled on one PC, but the changes are not yet verified on two
 > real PCs.
 >
+> Changes in 2027.1.0 (an approval code shown on both PCs with **Approve**/**Deny**, the screen
+> layout diagram on the **Share input** page, a covered shared window coming to the front
+> before remote clicks and wheel events with the pointer move and the click in one
+> `SendInput` call, and a fix for the desk-mode edge bounce) are unit-tested; the approval
+> prompt, the screen layout drag and the new window-click handling have not yet been tried on
+> two real PCs.
+>
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
 > each later release in the same month (for example `2026.12.0`, then `2026.12.1`;
@@ -40,15 +47,20 @@ window, input injection, the app window and Windows autostart.
     source list, see the pairing code and LAN address with copy buttons and **New code**,
     and watch the host status (waiting, viewer connected, streaming).
   - **Connect** — enter the host address and pairing code (or click **Find** to locate a host
-    on your local network) and open the viewer; full-screen toggle and built-in tips.
+    on your local network) and open the viewer; full-screen toggle and built-in tips. The
+    sharing PC must approve the connection when the code it shows matches the code in the
+    viewer's title bar.
   - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
     to choose what to share and start or stop sharing from there.
-  - **Share input** — share this PC's mouse, keyboard and copied text: choose the screen
-    edge where the other PC sits, start or stop with **Share** / **Stop**, see the desk
-    status and pairing code with **New code**, and switch **Allow another PC on the
-    network**.
+  - **Share input** — share this PC's mouse, keyboard and copied text: drag the **Other PC**
+    screen in the screen layout diagram to the side of this PC where it sits (or pick
+    **Left** / **Right** / **Top** / **Bottom**), start or stop with **Share** / **Stop**,
+    see the desk status and pairing code with **New code**, and switch **Allow another PC on
+    the network**.
   - **Use input** — use another PC's mouse, keyboard and copied text and get windows sent
-    over: address field with **Find**, pairing code field and **Connect** / **Stop**.
+    over: address field with **Find**, pairing code field and **Connect** / **Stop**. While
+    it waits for approval the status line shows the code; the sharing PC approves the
+    connection when the codes match.
   - **Settings** — two tabs: **Remote desktop** (port, Allow other PCs, Remote control, Show
     cursor, Software encoder, **Start with Windows** with the sign-in summary and pairing
     code, frame rate 15/24/30/60, bitrate 2–32 Mbit/s, maximum size 720p to 4K, and viewer
@@ -73,6 +85,15 @@ window, input injection, the app window and Windows autostart.
   lines and do not stop each other. Share the screen and share input, or share the screen
   and use another PC's input, at the same time. One mouse & keyboard task runs at a time on
   a PC; the other mouse & keyboard page says to stop the running task first.
+- **Approve each connection with a matching code:** after **Connect** or **Use input →
+  Connect** the sharing PC shows a prompt with the other PC's name and a six-digit code (for
+  example `482 913`), and the connecting PC shows the same code (in the viewer window's
+  title bar for **Connect**, in the **Use input** status line for mouse & keyboard). Click
+  **Approve** on the sharing PC when the codes match; **Deny** or `Esc` rejects the
+  connection and the connecting PC stops instead of retrying. The prompt opens over any
+  page and brings the app window forward, also from the notification area. The pairing code
+  is still required for the encrypted handshake. The command-line `host` and `desk share`
+  accept connections without asking.
 - **Mouse & keyboard sharing (desk mode, software KVM):** the PC with the physical mouse and
   keyboard (**Share input**) listens on TCP port 4260 (encrypted with the same Noise handshake
   and pairing code). Move the pointer out
@@ -100,7 +121,10 @@ window, input injection, the app window and Windows autostart.
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
   frames with the aspect ratio kept, mouse and keyboard forwarding, wheel, extended keys,
-  window dragging and drag clamping at the video edge.
+  window dragging and drag clamping at the video edge. A remote click or wheel event on a
+  shared window first brings that window to the front on the host (with a short wait and one
+  Alt-tap retry if Windows keeps another window in front), and the pointer move and the click
+  go in one `SendInput` call, so it also works when another window covers it there.
 - **Encrypted connection:** Noise `NNpsk0_25519_ChaChaPoly_BLAKE2s` over TCP (default port
   4252), authenticated by an 80-bit pairing code (16 characters; older 24-character codes
   are accepted too). The host keeps its code in `host-code.txt` and the viewer remembers
@@ -117,7 +141,8 @@ window, input injection, the app window and Windows autostart.
   started automatically. `autostart on -- <host options>` still stores the old hidden host
   command for custom command-line options.
 - **CLI for scripts:** `list`, `host`, `view`, `desk share|connect`, `discover`, `demo`,
-  `settings` and `autostart status|on|off`.
+  `settings` and `autostart status|on|off`. The command-line `host` and `desk share` accept
+  connections without the approval prompt; the app window asks.
   The binary is a GUI program, so double-clicking it never opens a console; command-line runs
   from `cmd.exe`, PowerShell, Git Bash or scripts still print their output. In an interactive
   `cmd.exe` window the prompt returns at once while the output still prints; PowerShell, Git
@@ -125,7 +150,7 @@ window, input injection, the app window and Windows autostart.
 
 ## Download and install
 
-1. Download `rustunion-2026.12.5-windows-x64-setup.exe` from the
+1. Download `rustunion-2027.1.0-windows-x64-setup.exe` from the
    [latest release](https://github.com/cronner/RustUnion/releases/latest) and run it. The
    installer is per-user and needs no administrator rights. It installs to
    `%LOCALAPPDATA%\Programs\RustUnion`, creates a Start menu shortcut and offers an optional
@@ -152,11 +177,14 @@ window, input injection, the app window and Windows autostart.
    address and the pairing code; copy them with the buttons next to each field.
 3. On the other PC, open **Connect**, click **Find** to fill in a host on your local network
    (or type the address), enter the pairing code, and click **Connect**. The viewer opens in
-   its own window and reconnects by itself if the connection drops.
+   its own window with the approval code in its title bar; on the sharing PC, click
+   **Approve** when the code in the prompt matches. The viewer reconnects by itself if the
+   connection drops.
 4. For mouse & keyboard sharing, open **Share input** on the PC with the physical mouse and
    keyboard, choose the edge where the other PC sits and click **Share**. On the other PC,
-   open **Use input**, click **Find**, enter the pairing code and click **Connect**. Remote
-   desktop sharing and viewing keep running on both PCs at the same time.
+   open **Use input**, click **Find**, enter the pairing code and click **Connect**. When the
+   sharing PC shows the prompt with the same code as the Use input page, click **Approve**.
+   Remote desktop sharing and viewing keep running on both PCs at the same time.
 
 ### Try it on one PC (loopback, command line)
 
@@ -203,9 +231,10 @@ disconnect instead of retrying.
 
 ### Share one mouse and keyboard and move windows (Share input / Use input)
 
-1. On the PC with the physical mouse and keyboard, open **Share input**, choose the screen
-   edge where the other PC sits and click **Share** (or run `rustunion.exe desk share --edge
-   right`). It shows the listening address and the pairing code from `host-code.txt`.
+1. On the PC with the physical mouse and keyboard, open **Share input**, drag the **Other
+   PC** screen in the layout to the side where it sits (or pick **Left**, **Right**, **Top**
+   or **Bottom**) and click **Share** (or run `rustunion.exe desk share --edge right`). It
+   shows the listening address and the pairing code from `host-code.txt`.
 2. On the other PC, open **Use input**, click **Find** to fill in the sharing PC's address
    (or type it), enter the same pairing code and click **Connect** (or run `rustunion.exe
    desk connect --code CODE`, which finds the only sharing PC on the local network, or
@@ -300,7 +329,7 @@ cargo build --release
 
 To build the installer, install Inno Setup 6.3 or newer and run `ISCC.exe installer\rustunion.iss`
 from the repository root after the release build. It writes
-`dist\rustunion-2026.12.5-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.0-windows-x64-setup.exe`.
 
 Checks used for changes:
 
@@ -339,18 +368,27 @@ and discovery checks), unless a bullet says it was run on two real PCs:
   because another RustUnion instance was already running and the project rules forbid real
   desktop interaction; the app window was not inspected visually for this change. Real
   two-PC checks are still open.
-- `cargo test` — 122 unit tests: pairing, protocol, chunking, Noise handshake over loopback
+- `cargo test` — 151 unit tests: pairing (including six-digit confirmation codes), protocol
+  (including `ConnectRequest`, `ApproveCode` and `ApprovalDenied`), chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
-  mapping, pointer clamping, record mode, autostart quoting and private-key registry round
+  mapping, pointer clamping, window activation before remote clicks (including the Alt-tap
+  input builder), batched pointer move + button/wheel input builders, record mode, autostart
+  quoting and private-key registry round
   trips, settings file parsing and login arguments, display layout fitting, text-field
   editing and filters, the embedded app icon PNG, the frame gate, plus desk mode: message
-  encode/decode and limits, edge-crossing geometry, cursor parking/return/warp points, window
-  placement and return position, address parsing, title sanitizing, clipboard message
-  encode/decode/size rules, the clipboard echo-suppression tracker, simulated clipboard sync
+  encode/decode and limits, edge-crossing geometry, cursor parking/return/warp points, the
+  handover grace after control returns, the approval queue (approve, deny, stop, arrival
+  order), the desk screen layout diagram and drag-to-edge side
+  picking, window placement and return position, address parsing, title sanitizing,
+  clipboard message encode/decode/size rules, the clipboard echo-suppression tracker,
+  simulated clipboard sync
   between two endpoints (both directions, no echo, busy clipboard, non-text copies), a
-  maximum-size clipboard message through a real encrypted connection pair, two real
+  maximum-size clipboard message through a real encrypted connection pair, three real
   encrypted desk links over loopback (greeting, clean stop, wrong pairing code rejected;
-  clipboard text both ways with echo suppression and keepalive over a simulated clipboard),
+  approval code with Deny and Approve; clipboard text both ways with echo suppression and
+  keepalive over a simulated clipboard), the viewer's wait for approval and stop on Deny
+  over a real encrypted loopback pair, and the app's modal prompt blocking the page and
+  answering the host,
   and LAN discovery: reply encode/decode limits, malformed, truncated and trailing-byte
   datagrams rejected, a real responder over loopback (answer, wrong kind ignored, non-request
   datagrams ignored, port closed on drop), two services found in one search, an empty search,
@@ -361,7 +399,9 @@ and discovery checks), unless a bullet says it was run on two real PCs:
   `desk_allow_lan` keeping desk sharing on loopback when `allow_lan=0`, six-page index
   round-trip, the two sidebar status summaries (and that the widest row fits its column at
   96 and 150% DPI), the bind address following each host's own LAN switch, and separate
-  controls on Share input, Use input and Settings.
+  controls on Share input, Use input and Settings. The approval prompt was painted
+  off-screen for both questions and checked at 96 DPI; clicking Approve/Deny in the real
+  app window and the two-PC flow have not been tried yet.
 - `cargo clippy --all-targets -- -D warnings` and the release build pass. The exe uses the
   Windows GUI subsystem, `--help` from Git Bash and `cmd /c "rustunion.exe --version"` both
   print output, and `rustunion 2026.12.4` is printed.
@@ -510,7 +550,14 @@ Not verified:
 - Real physical mouse and keyboard input into the host desktop (viewer or desk mode), and
   closing the viewer from the app flow with the title-bar X or `Ctrl+Alt+Q` (a standalone
   viewer closed cleanly on `WM_CLOSE`; the viewer was also closed with `WM_CLOSE` and
-  reopened from **Connect** on two real PCs on 2026-12-29).
+  reopened from **Connect** on two real PCs on 2026-12-29). A user reported on 2026-12-31
+  that, in the viewer, the shared app window or screen was shown but clicks did nothing and
+  the pointer in the viewer window jumped around. Clicking a shared window now brings it to
+  the front on the host first, sends the pointer move and the click in one `SendInput` call,
+  and retries once with an Alt tap and logs a warning if Windows keeps another window in
+  front. The decision and the input builders are unit-tested; `force_foreground`, the Alt-tap
+  fallback, the batch and the warning log were not exercised with a real covered window, and
+  this has not been re-tested on two PCs.
 - Desk mode on two separate PCs with real physical mouse and keyboard: edge crossing,
   `SendInput` injection on the other PC, `Ctrl+Alt+Q`, and teleporting the cursor back. The
   hooks and injection are Windows APIs, the protocol and geometry are unit-tested over

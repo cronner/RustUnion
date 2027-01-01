@@ -25,10 +25,13 @@ use kessel_video::{
 };
 use log::{debug, info, warn};
 
+use crate::approval::{ApprovalCenter, ApprovalKind, ApprovalOutcome, drain_after_denial};
 use crate::config;
 use crate::discovery;
 use crate::input::{InputHandler, InputMode, InputTarget};
-use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
+use crate::pairing::{
+    confirmation_code, display_code, normalize_code, psk_from_code, psk_from_normalized,
+};
 use crate::protocol::{
     Codec, FrameMeta, Liveness, MAX_TITLE_LEN, Message, StreamInfo, decode_message,
     encode_frame_chunks, encode_message,
@@ -116,6 +119,10 @@ pub struct HostOptions {
     pub once: bool,
     /// Fixed pairing code for automation. `None` generates a fresh random code.
     pub code: Option<String>,
+    /// When set, every viewer must be approved in the app window (the confirmation code must
+    /// match) before the stream starts. `None` accepts viewers after the handshake; the CLI and
+    /// automated tests use that.
+    pub approval: Option<Arc<ApprovalCenter>>,
 }
 
 impl Default for HostOptions {
@@ -133,6 +140,7 @@ impl Default for HostOptions {
             software: false,
             once: false,
             code: None,
+            approval: None,
         }
     }
 }
@@ -292,6 +300,39 @@ pub enum HostEvent {
     SessionError(String),
     /// The host loop has ended.
     Stopped,
+}
+
+/// Result of waiting for the viewer's connect request that starts every session.
+enum RequestOutcome {
+    Request { name: String },
+    Stopped,
+    Error(String),
+}
+
+/// Reads the viewer's [`Message::ConnectRequest`] before the stream starts, so the approval
+/// prompt can show the viewing PC's name.
+fn wait_for_connect_request(
+    conn: &mut SecureConnection,
+    stop: Option<&AtomicBool>,
+) -> RequestOutcome {
+    let started = Instant::now();
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return RequestOutcome::Stopped;
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            return RequestOutcome::Error("no connect request arrived".into());
+        }
+        match conn.poll_recv() {
+            Ok(Some(bytes)) => match decode_message(&bytes) {
+                Ok(Message::ConnectRequest { name }) => return RequestOutcome::Request { name },
+                Ok(_) => return RequestOutcome::Error("expected a connect request".into()),
+                Err(e) => return RequestOutcome::Error(e.to_string()),
+            },
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => return RequestOutcome::Error(format!("connection failed: {e}")),
+        }
+    }
 }
 
 /// Runs the streaming host until the listener fails, a session ends with `--once`, or the process
@@ -489,6 +530,77 @@ fn run_host_loop(
             }
         };
         println!("Encrypted channel established with {peer}");
+        let viewer_name = match wait_for_connect_request(&mut conn, stop.as_deref()) {
+            RequestOutcome::Request { name } => name,
+            RequestOutcome::Stopped => {
+                emit(HostEvent::Stopped);
+                return Ok(());
+            }
+            RequestOutcome::Error(e) => {
+                eprintln!("Viewer connection from {peer} could not start: {e}");
+                emit(HostEvent::SessionError(format!(
+                    "a viewer from {peer} could not start: {e}"
+                )));
+                emit(HostEvent::ViewerDisconnected);
+                continue;
+            }
+        };
+        if let Some(center) = &options.approval {
+            let code = match confirmation_code() {
+                Ok(code) => code,
+                Err(e) => {
+                    let message = format!("could not create a confirmation code: {e}");
+                    eprintln!("{message}");
+                    emit(HostEvent::SessionError(message));
+                    emit(HostEvent::ViewerDisconnected);
+                    continue;
+                }
+            };
+            let request = match encode_message(&Message::ApproveCode { code: code.clone() }) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let message = format!("protocol error: {e}");
+                    eprintln!("{message}");
+                    emit(HostEvent::SessionError(message));
+                    emit(HostEvent::ViewerDisconnected);
+                    continue;
+                }
+            };
+            if let Err(e) = conn.send(&request) {
+                eprintln!("Could not send the approval code to {peer}: {e}");
+                emit(HostEvent::SessionError(format!(
+                    "a viewer from {peer} lost the connection before approval"
+                )));
+                emit(HostEvent::ViewerDisconnected);
+                continue;
+            }
+            println!(
+                "Viewer \"{viewer_name}\" at {peer} asks to connect; confirmation code {code}"
+            );
+            let never_stop = AtomicBool::new(false);
+            let stop_ref = stop.as_deref().unwrap_or(&never_stop);
+            match center.ask(ApprovalKind::Viewer, &viewer_name, &code, stop_ref) {
+                ApprovalOutcome::Approved => {
+                    println!("Viewer \"{viewer_name}\" at {peer} was approved");
+                }
+                ApprovalOutcome::Denied => {
+                    if let Ok(denied) = encode_message(&Message::ApprovalDenied) {
+                        let _ = conn.send(&denied);
+                    }
+                    drain_after_denial(&mut conn);
+                    println!("Viewer \"{viewer_name}\" at {peer} was denied");
+                    emit(HostEvent::SessionError(format!(
+                        "connection from \"{viewer_name}\" was denied"
+                    )));
+                    emit(HostEvent::ViewerDisconnected);
+                    continue;
+                }
+                ApprovalOutcome::Stopped => {
+                    emit(HostEvent::Stopped);
+                    return Ok(());
+                }
+            }
+        }
         emit(HostEvent::ViewerConnected { peer });
         let input = match &input_mode {
             Some(mode) => match InputHandler::new(input_target, mode.clone()) {

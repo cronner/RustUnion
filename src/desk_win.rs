@@ -41,7 +41,7 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
     MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
@@ -55,34 +55,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VK_CONTROL, VK_LBUTTON, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, DispatchMessageW, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HTCAPTION, HTSYSMENU, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
-    IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SM_CXPADDEDBORDER, SM_CXVIRTUALSCREEN, SM_CYCAPTION,
-    SM_CYSIZEFRAME, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
+    CallNextHookEx, DispatchMessageW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION,
+    HTSYSMENU, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
+    LLMHF_LOWER_IL_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SM_CXPADDEDBORDER, SM_CXVIRTUALSCREEN, SM_CYCAPTION, SM_CYSIZEFRAME,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
+use crate::approval::{ApprovalCenter, ApprovalKind, ApprovalOutcome, drain_after_denial};
 use crate::config;
 use crate::desk::{
     ClipboardTracker, DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput,
     DeskMessage, DisplayRect, Edge, MAX_CLIPBOARD_LEN, MAX_NAME_LEN, MAX_TITLE_LEN,
-    at_barrier_edge, clamp_to_display, crossed_edge, logical_motion_step, parking_point,
-    return_point, returned_window_position, scale_to_logical, vertical_fraction, viewer_placement,
-    warp_point,
+    at_barrier_edge, clamp_to_display, crossed_edge, in_handover_grace, logical_motion_step,
+    parking_point, return_point, returned_window_position, scale_to_logical, vertical_fraction,
+    viewer_placement, warp_point,
 };
 use crate::displays;
 use crate::host::{self, HostOptions, SourceChoice};
-use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
+use crate::pairing::{
+    confirmation_code, display_code, normalize_code, psk_from_code, psk_from_normalized,
+};
 use crate::protocol::Liveness;
 use crate::secure::SecureConnection;
 
@@ -102,6 +105,10 @@ pub struct DeskHostOptions {
     pub code: Option<String>,
     /// Computer name shown on the other PC; `None` uses the Windows computer name.
     pub name: Option<String>,
+    /// When set, every connecting PC must be approved in the app window (the confirmation
+    /// code must match) before the session starts. `None` accepts the connection after the
+    /// handshake; the CLI and automated tests use that.
+    pub approval: Option<Arc<ApprovalCenter>>,
 }
 
 impl Default for DeskHostOptions {
@@ -112,6 +119,7 @@ impl Default for DeskHostOptions {
             edge: Edge::Right,
             code: None,
             name: None,
+            approval: None,
         }
     }
 }
@@ -136,6 +144,8 @@ enum ClientOnce {
     Stopped,
     /// The session ran and then ended (disconnect); reconnect may try again.
     Ended,
+    /// The user on the sharing PC denied the connection; do not retry.
+    Denied,
 }
 
 /// Control owner of the sharing PC's session.
@@ -197,7 +207,13 @@ thread_local! {
     static ACTIVE_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(96) };
     /// Fractional logical-pixel remainders for the server's motion conversion.
     static MOTION_REMAINDER: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    /// When control last returned to this PC (server), for the handover grace.
+    static RELEASED_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
+
+/// Set when a hook event could not be queued because the session loop fell behind. The session
+/// then ends remote control instead of continuing with a missing release or entry event.
+static HOOK_EVENTS_LOST: AtomicBool = AtomicBool::new(false);
 
 fn current_displays() -> Vec<DisplayRect> {
     displays::list_displays()
@@ -228,8 +244,9 @@ fn send_hook_event(event: HookEvent) {
     TX.with(|cell| {
         if let Ok(slot) = cell.try_borrow()
             && let Some(tx) = slot.as_ref()
+            && tx.try_send(event).is_err()
         {
-            let _ = tx.try_send(event);
+            HOOK_EVENTS_LOST.store(true, Ordering::Release);
         }
     });
 }
@@ -356,6 +373,7 @@ fn release_active() {
     let entry = ENTRY.with(std::cell::Cell::get);
     let point = with_displays(|displays| return_point(displays, entry, edge));
     PREV.with(|cell| cell.set(Some(point)));
+    RELEASED_AT.with(|cell| cell.set(Some(Instant::now())));
     // SAFETY: SetCursorPos takes screen coordinates and has no pointer preconditions.
     unsafe {
         let _ = SetCursorPos(point.0, point.1);
@@ -407,15 +425,24 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
         let prev = PREV.with(std::cell::Cell::get).unwrap_or(pos);
         let edge = BARRIER_EDGE.with(std::cell::Cell::get);
         let crossed = with_displays(|displays| {
-            crossed_edge(prev, pos, displays)
-                .filter(|&crossed| crossed == edge)
-                .map(|_| {
-                    let entry = clamp_to_display(displays, pos);
-                    let parking = parking_point(displays, prev).unwrap_or(entry);
-                    (entry, parking)
-                })
+            crossed_edge(prev, pos, displays).filter(|&crossed| crossed == edge)
         });
-        if let Some((entry, parking)) = crossed {
+        if crossed.is_some() {
+            // Control just came back to this PC: do not bounce straight over to the other PC
+            // again while pointer motion still goes toward the edge. Keep the previous point
+            // on a display so the next event can cross once the grace period is over.
+            let since_release = RELEASED_AT
+                .with(std::cell::Cell::get)
+                .map(|at| at.elapsed());
+            if in_handover_grace(since_release) {
+                let clamped = with_displays(|displays| clamp_to_display(displays, pos));
+                PREV.with(|cell| cell.set(Some(clamped)));
+                return false;
+            }
+            let (entry, parking) = with_displays(|displays| {
+                let entry = clamp_to_display(displays, pos);
+                (entry, parking_point(displays, prev).unwrap_or(entry))
+            });
             let candidate = if key_down(VK_LBUTTON.0) {
                 dragged_window()
             } else {
@@ -634,6 +661,7 @@ impl HookThread {
     fn start(config: HookConfig) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<HookEvent>(4096);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        HOOK_EVENTS_LOST.store(false, Ordering::Release);
         let thread = thread::Builder::new()
             .name("rustunion-desk-hooks".into())
             .spawn(move || hook_thread_main(config, tx, ready_tx))
@@ -771,7 +799,9 @@ fn hook_thread_main(
         let _ = UnhookWindowsHookEx(keyboard_hook);
         let _ = UnhookWindowsHookEx(mouse_hook);
     }
-    ACTIVE.with(|cell| cell.set(false));
+    // Put the cursor back at the return point when the session ends while the other PC still
+    // has the pointer; otherwise it would stay parked in the middle of the display.
+    release_active();
     TX.with(|cell| *cell.borrow_mut() = None);
 }
 
@@ -1097,41 +1127,7 @@ fn set_handoff_remote(handoff: &mut Handoff, remote: bool) {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
     }
     if remote {
-        force_foreground(hwnd);
-    }
-}
-
-/// Bring `hwnd` to the foreground from a background process, the usual Win32 way.
-fn force_foreground(hwnd: HWND) {
-    // SAFETY: all calls only use valid window handles and thread ids; failures are ignored.
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground == hwnd {
-            return;
-        }
-        let current = GetCurrentThreadId();
-        let foreground_thread = if foreground.0.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(foreground, None)
-        };
-        let target_thread = GetWindowThreadProcessId(hwnd, None);
-        let mut attached_foreground = false;
-        let mut attached_target = false;
-        if foreground_thread != 0 && foreground_thread != current {
-            attached_foreground = AttachThreadInput(current, foreground_thread, true).as_bool();
-        }
-        if target_thread != 0 && target_thread != current && target_thread != foreground_thread {
-            attached_target = AttachThreadInput(current, target_thread, true).as_bool();
-        }
-        let _ = SetForegroundWindow(hwnd);
-        let _ = BringWindowToTop(hwnd);
-        if attached_target {
-            let _ = AttachThreadInput(current, target_thread, false);
-        }
-        if attached_foreground {
-            let _ = AttachThreadInput(current, foreground_thread, false);
-        }
+        let _ = crate::winutil::force_foreground(hwnd);
     }
 }
 
@@ -1633,6 +1629,42 @@ fn run_desk_host_with(
                     on_event(DeskEvent::Error(message));
                     continue;
                 }
+                if let Some(center) = &options.approval {
+                    let code = match confirmation_code() {
+                        Ok(code) => code,
+                        Err(e) => {
+                            let message = format!("could not create a confirmation code: {e}");
+                            eprintln!("{message}");
+                            on_event(DeskEvent::Error(message));
+                            continue;
+                        }
+                    };
+                    if let Err(e) =
+                        send_desk(&mut conn, &DeskMessage::ApproveCode { code: code.clone() })
+                    {
+                        eprintln!("Could not ask \"{name}\" for approval: {e}");
+                        on_event(DeskEvent::Error(e));
+                        continue;
+                    }
+                    println!(
+                        "Desk client \"{name}\" from {peer} asks to connect; confirmation code {code}"
+                    );
+                    match center.ask(ApprovalKind::Desk, &name, &code, &stop) {
+                        ApprovalOutcome::Approved => {
+                            println!("Desk client \"{name}\" from {peer} was approved");
+                        }
+                        ApprovalOutcome::Denied => {
+                            let _ = send_desk(&mut conn, &DeskMessage::ApprovalDenied);
+                            drain_after_denial(&mut conn);
+                            println!("Desk client \"{name}\" from {peer} was denied");
+                            continue;
+                        }
+                        ApprovalOutcome::Stopped => {
+                            on_event(DeskEvent::Stopped);
+                            return Ok(());
+                        }
+                    }
+                }
                 let welcome = DeskMessage::Welcome {
                     version: DESK_PROTOCOL_VERSION,
                     edge: options.edge,
@@ -2044,6 +2076,12 @@ fn run_host_session(
         if let Some(e) = send_failed {
             break Err(e);
         }
+        if HOOK_EVENTS_LOST.swap(false, Ordering::AcqRel) {
+            // A hook event was dropped because this loop fell behind: release the hook so the
+            // cursor cannot stay parked in the middle of the display with control elsewhere.
+            // A new crossing enters the other PC again.
+            hook.release();
+        }
         // Coalesce pointer motion so the link carries at most ~125 move messages per second.
         if (pending.0 != 0 || pending.1 != 0)
             && (last_flush.elapsed() >= Duration::from_millis(8)
@@ -2140,6 +2178,11 @@ pub fn run_desk_client_controlled(
                 }
                 println!("Desk connection to {address_text} ended; retrying...");
             }
+            Ok(ClientOnce::Denied) => {
+                println!("The sharing PC declined the connection.");
+                on_event(DeskEvent::ConnectionDenied);
+                return Ok(());
+            }
             Err(e) => {
                 eprintln!("Desk connection to {address_text} failed: {e}");
                 if !options.reconnect {
@@ -2195,15 +2238,30 @@ fn run_client_once(
         },
     )?;
     let started = Instant::now();
+    // The sharing PC answers with an approval code (and waits for its user) or directly with
+    // Welcome when approval is off. The 8-second limit only runs until that first answer.
+    let mut waiting_approval = false;
     let (server_name, server_edge) = loop {
         if stop.load(Ordering::Acquire) {
             return Ok(ClientOnce::Stopped);
         }
-        if started.elapsed() > Duration::from_secs(8) {
+        if !waiting_approval && started.elapsed() > Duration::from_secs(8) {
             return Err("the sharing PC did not answer".into());
         }
         match conn.poll_recv() {
             Ok(Some(bytes)) => match DeskMessage::decode(&bytes).map_err(|e| e.to_string())? {
+                DeskMessage::ApproveCode { code } => {
+                    if waiting_approval {
+                        return Err("the sharing PC sent two approval codes".into());
+                    }
+                    waiting_approval = true;
+                    println!("Waiting for approval on {host}. Confirmation code: {code}");
+                    emit(DeskEvent::ApprovalCode { code });
+                }
+                DeskMessage::ApprovalDenied => {
+                    println!("The sharing PC declined the connection.");
+                    return Ok(ClientOnce::Denied);
+                }
                 DeskMessage::Welcome {
                     version,
                     edge,
@@ -2222,7 +2280,7 @@ fn run_client_once(
                     ));
                 }
             },
-            Ok(None) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
             Err(e) => return Err(format!("desk link lost during greeting: {e}")),
         }
     };
@@ -2518,6 +2576,17 @@ fn run_client_session(
                 emit(DeskEvent::ControlReturned);
             }
         }
+        if HOOK_EVENTS_LOST.swap(false, Ordering::AcqRel)
+            && input.emulation_active.swap(false, Ordering::AcqRel)
+        {
+            // A hook event was dropped because this loop fell behind (a missed Return): stop
+            // injecting and give control back instead of leaving the pointer locked here.
+            input.emulator.release_all();
+            if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
+                break Err(e);
+            }
+            emit(DeskEvent::ControlReturned);
+        }
         if let Some(child) = viewer.as_mut()
             && child.has_exited()
         {
@@ -2641,6 +2710,7 @@ mod tests {
                     edge: Edge::Right,
                     code: Some(CODE.into()),
                     name: Some("Test PC".into()),
+                    approval: None,
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -2785,6 +2855,7 @@ mod tests {
                     edge: Edge::Left,
                     code: Some(CODE.into()),
                     name: None,
+                    approval: None,
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -2818,6 +2889,134 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, DeskEvent::Connected { .. }))
         );
+    }
+
+    /// With approval on, the host shows a code, waits for the user's answer and greets a
+    /// client with Welcome only after Approve. A Deny reaches the client as ApprovalDenied.
+    #[test]
+    fn loopback_link_waits_for_approval() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        let port = free_port().expect("free port");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let approval = Arc::new(ApprovalCenter::new());
+        let host_events = Arc::clone(&events);
+        let host_stop = Arc::clone(&stop);
+        let host_approval = Arc::clone(&approval);
+        let fake_clip = Arc::new(FakeClipboard::default());
+        let host_clip = Arc::clone(&fake_clip);
+        let host_thread = thread::spawn(move || {
+            run_desk_host_with(
+                DeskHostOptions {
+                    bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    edge: Edge::Right,
+                    code: Some(CODE.into()),
+                    name: Some("Test PC".into()),
+                    approval: Some(host_approval),
+                },
+                host_stop,
+                Box::new(move |event| {
+                    host_events.lock().unwrap().push(event);
+                }),
+                host_clip.as_ref(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Listening { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not start listening");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let psk = psk_from_code(CODE).expect("psk");
+        let connect = |name: &str| -> SecureConnection {
+            let stream = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                .expect("connect");
+            let mut conn = SecureConnection::connect(stream, &psk).expect("handshake");
+            send_desk(
+                &mut conn,
+                &DeskMessage::Hello {
+                    version: DESK_PROTOCOL_VERSION,
+                    name: name.into(),
+                },
+            )
+            .expect("send hello");
+            conn
+        };
+        let recv = |conn: &mut SecureConnection| -> DeskMessage {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match conn.poll_recv().expect("poll") {
+                    Some(bytes) => break DeskMessage::decode(&bytes).expect("decode"),
+                    None => {
+                        assert!(Instant::now() < until, "no message arrived");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        let wait_pending = || -> crate::approval::PendingApproval {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(pending) = approval.pending() {
+                    return pending;
+                }
+                assert!(Instant::now() < until, "no approval prompt appeared");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // First client is denied: the host showed the same code and sends ApprovalDenied.
+        let mut denied = connect("Deny-PC");
+        let DeskMessage::ApproveCode { code } = recv(&mut denied) else {
+            panic!("expected ApproveCode first");
+        };
+        let pending = wait_pending();
+        assert_eq!(pending.kind, ApprovalKind::Desk);
+        assert_eq!(pending.name, "Deny-PC");
+        assert_eq!(pending.code, code);
+        assert!(approval.answer(pending.id, false));
+        assert_eq!(recv(&mut denied), DeskMessage::ApprovalDenied);
+        drop(denied);
+        // Second client is approved: Welcome follows and the session runs as usual.
+        let mut allowed = connect("Allow-PC");
+        let DeskMessage::ApproveCode { code } = recv(&mut allowed) else {
+            panic!("expected ApproveCode first");
+        };
+        let pending = wait_pending();
+        assert_eq!(pending.name, "Allow-PC");
+        assert_eq!(pending.code, code);
+        assert!(approval.answer(pending.id, true));
+        assert_eq!(
+            recv(&mut allowed),
+            DeskMessage::Welcome {
+                version: DESK_PROTOCOL_VERSION,
+                edge: Edge::Right,
+                name: "Test PC".into(),
+            }
+        );
+        send_desk(&mut allowed, &DeskMessage::Leave).expect("leave");
+        stop.store(true, Ordering::Release);
+        drop(allowed);
+        let result = host_thread.join().expect("host thread");
+        assert!(result.is_ok(), "host failed: {result:?}");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DeskEvent::Connected { name, .. } if name == "Allow-PC"
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            DeskEvent::Connected { name, .. } if name == "Deny-PC"
+        )));
     }
 
     /// Simulated clipboard for one "PC" in clipboard sync tests; never touches the real one.

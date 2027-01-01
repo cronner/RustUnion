@@ -83,6 +83,8 @@ pub enum ViewerExit {
     EndOfStream,
     /// The local stop flag was set (viewer window closed).
     Stopped,
+    /// The user on the host denied the connection. The viewer does not retry.
+    Denied,
 }
 
 /// Counters and stream details from one viewer session or from all sessions since start.
@@ -341,6 +343,8 @@ struct ReceiveControl<'a> {
     input: &'a InputQueue,
     on_info: &'a mut dyn FnMut(&StreamInfo),
     on_frame: &'a mut dyn FnMut(&VideoFrame),
+    /// Called with the confirmation code while the user on the host has not approved yet.
+    on_approval: &'a mut dyn FnMut(&str),
 }
 
 fn request_keyframe(
@@ -379,7 +383,16 @@ fn receive_stream(
     let mut waiting_keyframe = true;
     let mut last_keyframe_request: Option<Instant> = None;
     let mut liveness = Liveness::new(started);
+    // True between the host's approval code and its answer; the info deadline does not run
+    // while the user on the other PC is deciding.
+    let mut approval_pending = false;
     let exit;
+    let request = encode_message(&Message::ConnectRequest {
+        name: crate::discovery::computer_name(),
+    })
+    .map_err(|e| format!("protocol: {e}"))?;
+    conn.send(&request)
+        .map_err(|e| format!("send connect request: {e}"))?;
 
     'stream: loop {
         if ctl.stop.load(Ordering::Acquire) {
@@ -407,7 +420,10 @@ fn receive_stream(
             exit = ViewerExit::EndOfStream;
             break;
         }
-        if liveness.keepalive_due(now) {
+        // Keepalives only start once the stream is up; before that (waiting for stream info or
+        // for approval on the other PC) the viewer sends nothing, so the host's decision to
+        // deny reaches an idle, empty receive buffer.
+        if info.is_some() && liveness.keepalive_due(now) {
             let keepalive =
                 encode_message(&Message::KeepAlive).map_err(|e| format!("protocol: {e}"))?;
             match conn.send(&keepalive) {
@@ -441,7 +457,7 @@ fn receive_stream(
                 return Err(format!("send input: {error}"));
             }
         }
-        if info.is_none() && Instant::now() >= info_deadline {
+        if info.is_none() && !approval_pending && Instant::now() >= info_deadline {
             return Err("timed out waiting for stream info from the host".into());
         }
         let bytes = match conn.poll_recv() {
@@ -614,12 +630,24 @@ fn receive_stream(
                 exit = ViewerExit::EndOfStream;
                 break;
             }
+            Message::ApproveCode { code } => {
+                if info.is_some() {
+                    return Err("host sent an approval code after the stream started".into());
+                }
+                approval_pending = true;
+                (ctl.on_approval)(&code);
+            }
+            Message::ApprovalDenied => {
+                exit = ViewerExit::Denied;
+                break;
+            }
             Message::RequestKeyframe
             | Message::PointerMove { .. }
             | Message::PointerButton { .. }
             | Message::PointerScroll { .. }
             | Message::Key { .. }
-            | Message::InputReset => {
+            | Message::InputReset
+            | Message::ConnectRequest { .. } => {
                 return Err("host sent a viewer-only message".into());
             }
         }
@@ -645,6 +673,7 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
     let mut latest: Option<VideoFrame> = None;
     let mut failures: u32 = 0;
     let mut reached_frame_limit = false;
+    let mut denied_by_host = false;
 
     loop {
         if let Some(deadline) = deadline
@@ -680,6 +709,9 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
                     let mut on_frame = |frame: &VideoFrame| {
                         latest = Some(frame.clone());
                     };
+                    let mut on_approval = |code: &str| {
+                        println!("Waiting for approval on the other PC. Confirmation code: {code}");
+                    };
                     let mut ctl = ReceiveControl {
                         stop: &stop,
                         exit_after_frames: remaining,
@@ -688,6 +720,7 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
                         input: &input,
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
+                        on_approval: &mut on_approval,
                     };
                     receive_stream(&mut conn, &mut ctl)
                 };
@@ -704,6 +737,10 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
                             break;
                         }
                         if exit == ViewerExit::Stopped {
+                            break;
+                        }
+                        if exit == ViewerExit::Denied {
+                            denied_by_host = true;
                             break;
                         }
                         if let Some(deadline) = deadline
@@ -765,6 +802,8 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
 
     let exit = if reached_frame_limit {
         ViewerExit::FrameLimit
+    } else if denied_by_host {
+        ViewerExit::Denied
     } else {
         ViewerExit::Stopped
     };
@@ -774,6 +813,9 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
         save_snapshot(path, &frame)?;
     }
     print_viewer_summary(&summary);
+    if denied_by_host {
+        return Err("the other PC denied the connection".into());
+    }
     if let Some(limit) = options.exit_after_frames
         && summary.frames_decoded < limit
     {
@@ -797,6 +839,9 @@ fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), Stri
         let mut on_frame = |frame: &VideoFrame| {
             latest = Some(frame.clone());
         };
+        let mut on_approval = |code: &str| {
+            println!("Waiting for approval on the other PC. Confirmation code: {code}");
+        };
         let mut ctl = ReceiveControl {
             stop: &stop,
             exit_after_frames: options.exit_after_frames,
@@ -805,10 +850,14 @@ fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), Stri
             input: &input,
             on_info: &mut on_info,
             on_frame: &mut on_frame,
+            on_approval: &mut on_approval,
         };
         receive_stream(&mut conn, &mut ctl)?
     };
     print_viewer_summary(&summary);
+    if summary.exit == ViewerExit::Denied {
+        return Err("the other PC denied the connection".into());
+    }
     if let Some(path) = &options.snapshot {
         let frame = latest.ok_or_else(|| "no decoded frame to save with --snapshot".to_string())?;
         save_snapshot(path, &frame)?;
@@ -829,6 +878,10 @@ fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), Stri
 enum ViewerStatus {
     Connecting {
         attempt: u32,
+    },
+    /// The host shows a code and waits for its user to approve this viewer.
+    WaitingApproval {
+        code: String,
     },
     Connected(StreamInfo),
     Retrying {
@@ -889,6 +942,9 @@ fn viewer_title(status: &ViewerStatus) -> String {
             } else {
                 format!("RustUnion — connecting (attempt {attempt}) ... (Ctrl+Alt+S settings)")
             }
+        }
+        ViewerStatus::WaitingApproval { code } => {
+            format!("RustUnion — waiting for approval — code {code} (Ctrl+Alt+Q exits)")
         }
         ViewerStatus::Connected(info) => {
             let mode = if info.input_enabled {
@@ -956,6 +1012,11 @@ fn gui_supervisor(
                         shared.set_status(ViewerStatus::Connected(info.clone()));
                     };
                     let mut on_frame = |frame: &VideoFrame| shared.set_frame(frame);
+                    let mut on_approval = |code: &str| {
+                        shared.set_status(ViewerStatus::WaitingApproval {
+                            code: code.to_owned(),
+                        });
+                    };
                     let mut ctl = ReceiveControl {
                         stop,
                         exit_after_frames: options.exit_after_frames,
@@ -964,6 +1025,7 @@ fn gui_supervisor(
                         input,
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
+                        on_approval: &mut on_approval,
                     };
                     receive_stream(&mut conn, &mut ctl)
                 };
@@ -978,6 +1040,17 @@ fn gui_supervisor(
                     Err(error) => (None, Some(error)),
                 };
                 if stop.load(Ordering::Acquire) || exit == Some(ViewerExit::Stopped) {
+                    break;
+                }
+                if exit == Some(ViewerExit::Denied) {
+                    shared.set_status(ViewerStatus::Ended {
+                        reason: "The other PC declined the connection.".into(),
+                    });
+                    // Keep the window open with the reason in its title until the user closes
+                    // it; the denied connection is never retried.
+                    while !stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     break;
                 }
                 let reason = error.unwrap_or_else(|| match exit {
@@ -1841,5 +1914,75 @@ mod tests {
         assert!(retry.contains("reconnecting in 0.5 s (attempt 2)"));
         assert!(retry.contains("refused"));
         assert!(viewer_title(&ViewerStatus::Connecting { attempt: 1 }).contains("connecting"));
+        let waiting = viewer_title(&ViewerStatus::WaitingApproval {
+            code: "482 913".into(),
+        });
+        assert!(waiting.contains("waiting for approval"), "{waiting}");
+        assert!(waiting.contains("482 913"), "{waiting}");
+    }
+
+    #[test]
+    fn viewer_asks_for_approval_and_stops_when_denied() {
+        use crate::secure::SecureConnection;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let psk = [7u8; 32];
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut conn = SecureConnection::accept(stream, &psk).expect("accept handshake");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let name = loop {
+                match conn.poll_recv().expect("poll") {
+                    Some(bytes) => match decode_message(&bytes).expect("decode") {
+                        Message::ConnectRequest { name } => break name,
+                        other => panic!("expected a connect request, got {other:?}"),
+                    },
+                    None => {
+                        assert!(Instant::now() < deadline, "no connect request arrived");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            };
+            conn.send(
+                &encode_message(&Message::ApproveCode {
+                    code: "482 913".into(),
+                })
+                .expect("encode"),
+            )
+            .expect("send code");
+            // More than one keepalive interval: the viewer must not send anything while it
+            // waits, and the denial must still reach it after the user takes their time.
+            thread::sleep(Duration::from_millis(2500));
+            conn.send(&encode_message(&Message::ApprovalDenied).expect("encode"))
+                .expect("send denied");
+            crate::approval::drain_after_denial(&mut conn);
+            name
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut conn = SecureConnection::connect(stream, &psk).expect("connect handshake");
+        let stop = AtomicBool::new(false);
+        let input = InputQueue::new();
+        let mut seen: Vec<String> = Vec::new();
+        let summary = {
+            let mut on_info = |_info: &StreamInfo| {};
+            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_approval = |code: &str| seen.push(code.to_owned());
+            let mut ctl = ReceiveControl {
+                stop: &stop,
+                exit_after_frames: None,
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+                software_decode: true,
+                input: &input,
+                on_info: &mut on_info,
+                on_frame: &mut on_frame,
+                on_approval: &mut on_approval,
+            };
+            receive_stream(&mut conn, &mut ctl).expect("receive stream")
+        };
+        assert_eq!(summary.exit, ViewerExit::Denied);
+        assert_eq!(seen, vec!["482 913".to_string()]);
+        let name = host.join().expect("host thread");
+        assert!(!name.is_empty());
     }
 }

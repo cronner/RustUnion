@@ -9,8 +9,13 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-/// Version sent in [`StreamInfo`].
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Version sent in [`StreamInfo`]. Version 3 adds the approval messages sent before the
+/// stream starts (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`).
+pub const PROTOCOL_VERSION: u16 = 3;
+/// Largest computer name in a [`Message::ConnectRequest`], in bytes.
+pub const MAX_NAME_LEN: usize = 64;
+/// Largest approval code in a [`Message::ApproveCode`], in bytes.
+pub const MAX_APPROVAL_CODE_LEN: usize = 16;
 /// Largest H.264 payload in one [`VideoChunk`] (fits a Noise message with room to spare).
 pub const MAX_CHUNK_DATA: usize = 60_000;
 /// Largest access unit accepted from or sent to a peer.
@@ -39,6 +44,9 @@ const TAG_POINTER_SCROLL: u8 = 7;
 const TAG_KEY: u8 = 8;
 const TAG_INPUT_RESET: u8 = 9;
 const TAG_KEEP_ALIVE: u8 = 10;
+const TAG_CONNECT_REQUEST: u8 = 11;
+const TAG_APPROVE_CODE: u8 = 12;
+const TAG_APPROVAL_DENIED: u8 = 13;
 const FLAG_KEYFRAME: u8 = 0x01;
 const STREAM_FLAG_INPUT: u8 = 0x01;
 
@@ -329,6 +337,20 @@ pub enum Message {
     InputReset,
     /// Keeps the connection alive when there is no video or input to send.
     KeepAlive,
+    /// Viewer to host, before anything else: the computer name shown on the host's approval
+    /// prompt.
+    ConnectRequest {
+        /// Name of the viewing PC.
+        name: String,
+    },
+    /// Host to viewer while the user on the host has not answered the approval prompt: the
+    /// short code shown on both PCs.
+    ApproveCode {
+        /// Code in display form, for example `482 913`.
+        code: String,
+    },
+    /// Host to viewer: the user on the host denied the connection.
+    ApprovalDenied,
 }
 
 /// True for a set-1 scan code this protocol can carry: a non-zero low byte and a high byte of
@@ -524,6 +546,19 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
         }
         Message::InputReset => out.push(TAG_INPUT_RESET),
         Message::KeepAlive => out.push(TAG_KEEP_ALIVE),
+        Message::ConnectRequest { name } => {
+            valid_name(name)?;
+            out.push(TAG_CONNECT_REQUEST);
+            put_u16(&mut out, name.len() as u16);
+            out.extend_from_slice(name.as_bytes());
+        }
+        Message::ApproveCode { code } => {
+            valid_approval_code(code)?;
+            out.push(TAG_APPROVE_CODE);
+            put_u16(&mut out, code.len() as u16);
+            out.extend_from_slice(code.as_bytes());
+        }
+        Message::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
     }
     if out.len() > MAX_CHUNK_DATA + 64 {
         return Err(ProtocolError::MessageTooLarge(out.len()));
@@ -644,10 +679,62 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
         }
         TAG_INPUT_RESET => Message::InputReset,
         TAG_KEEP_ALIVE => Message::KeepAlive,
+        TAG_CONNECT_REQUEST => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_NAME_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "name is {len} bytes (1 to {MAX_NAME_LEN})"
+                )));
+            }
+            let name = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("name is not UTF-8".into()))?;
+            valid_name(&name)?;
+            Message::ConnectRequest { name }
+        }
+        TAG_APPROVE_CODE => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_APPROVAL_CODE_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "approval code is {len} bytes (1 to {MAX_APPROVAL_CODE_LEN})"
+                )));
+            }
+            let code = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("approval code is not UTF-8".into()))?;
+            valid_approval_code(&code)?;
+            Message::ApproveCode { code }
+        }
+        TAG_APPROVAL_DENIED => Message::ApprovalDenied,
         other => return Err(ProtocolError::UnknownTag(other)),
     };
     reader.finish()?;
     Ok(message)
+}
+
+fn valid_name(name: &str) -> Result<(), ProtocolError> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return Err(ProtocolError::Invalid(format!(
+            "name is {} bytes (1 to {MAX_NAME_LEN})",
+            name.len()
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ProtocolError::Invalid(
+            "name contains control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_approval_code(code: &str) -> Result<(), ProtocolError> {
+    if code.is_empty()
+        || code.len() > MAX_APPROVAL_CODE_LEN
+        || !code.chars().all(|c| c.is_ascii_digit() || c == ' ')
+    {
+        return Err(ProtocolError::Invalid(
+            "approval code must be digits".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_flag(reader: &mut Reader<'_>) -> Result<bool, ProtocolError> {
@@ -1014,16 +1101,68 @@ mod tests {
         assert!(decode_message(&[]).is_err());
         assert!(decode_message(&[TAG_STREAM_INFO]).is_err());
         let mut bad_version = encode_message(&Message::StreamInfo(sample_info())).unwrap();
-        bad_version[1..3].copy_from_slice(&3u16.to_be_bytes());
+        bad_version[1..3].copy_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
         assert_eq!(
             decode_message(&bad_version),
-            Err(ProtocolError::UnsupportedVersion(3))
+            Err(ProtocolError::UnsupportedVersion(PROTOCOL_VERSION + 1))
         );
         assert_eq!(
             decode_message(&[TAG_REQUEST_KEYFRAME, 0]),
             Err(ProtocolError::TrailingBytes(1))
         );
         assert_eq!(decode_message(&[99]), Err(ProtocolError::UnknownTag(99)));
+    }
+
+    #[test]
+    fn approval_messages_roundtrip_and_validate() {
+        for message in [
+            Message::ConnectRequest {
+                name: "cronner-pc".into(),
+            },
+            Message::ConnectRequest {
+                name: "Køkken-PC (æøå)".into(),
+            },
+            Message::ApproveCode {
+                code: "482 913".into(),
+            },
+            Message::ApprovalDenied,
+        ] {
+            let bytes = encode_message(&message).unwrap();
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        // An empty, overlong or control-character name cannot be sent or decoded.
+        for name in [
+            String::new(),
+            "a".repeat(MAX_NAME_LEN + 1),
+            "bad\nname".into(),
+        ] {
+            assert!(
+                encode_message(&Message::ConnectRequest { name }).is_err(),
+                "name should be rejected"
+            );
+        }
+        let mut bad_name = vec![TAG_CONNECT_REQUEST];
+        bad_name.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_message(&bad_name).is_err());
+        let mut long_name = vec![TAG_CONNECT_REQUEST];
+        long_name.extend_from_slice(&u16::try_from(MAX_NAME_LEN + 1).unwrap().to_be_bytes());
+        long_name.extend(std::iter::repeat_n(b'a', MAX_NAME_LEN + 1));
+        assert!(decode_message(&long_name).is_err());
+        // Approval codes are digits with optional spaces only.
+        for code in [
+            String::new(),
+            "12AB".into(),
+            "1".repeat(MAX_APPROVAL_CODE_LEN + 1),
+        ] {
+            assert!(
+                encode_message(&Message::ApproveCode { code }).is_err(),
+                "approval code should be rejected"
+            );
+        }
+        let mut bad_code = vec![TAG_APPROVE_CODE];
+        bad_code.extend_from_slice(&3u16.to_be_bytes());
+        bad_code.extend_from_slice(b"1x3");
+        assert!(decode_message(&bad_code).is_err());
     }
 
     #[test]

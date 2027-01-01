@@ -37,7 +37,7 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2026.12.5`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2027.1.0`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
 | Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt` |
@@ -78,17 +78,18 @@ cargo build --release
 | --- | --- |
 | `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
+| `src/approval.rs` | Cross-platform incoming-connection approval queue (`ApprovalCenter`, `ApprovalKind`, `PendingApproval`): host threads ask, the app window shows the modal prompt and answers |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
-| `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, window placement, `DeskEvent`, tests |
+| `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
 | `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
 | `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
-| `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display and key derivation; older 24-character codes are still accepted |
-| `src/protocol.rs` | Wire messages, chunking, reassembly, frame gate, keepalive timing |
+| `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display, six-digit `confirmation_code` for approval, and key derivation; older 24-character codes are still accepted |
+| `src/protocol.rs` | Wire messages (including the approval messages of protocol version 3), chunking, reassembly, frame gate, keepalive timing |
 | `src/secure.rs` | Noise handshake and encrypted transport over TCP |
 | `src/snapshot.rs` | PNG snapshot writer |
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
-| `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, `--record-input` |
+| `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, window activation before remote clicks/wheel, `--record-input` |
 | `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, optional initial `--position`/`--size`, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
 | `src/settings.rs` | `Settings` struct (`allow_lan` for the remote desktop host, `desk_allow_lan` for the mouse & keyboard host), defaults, `settings.txt` load/save, choice tables |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
@@ -143,6 +144,22 @@ cargo build --release
   are drawn only after keyboard navigation (`show_focus_ring`); mouse clicks keep the UI quiet.
   Custom controls are not exposed to UI Automation and ignore high-contrast/text-size settings;
   do not regress keyboard control.
+  **Share input screen layout diagram:** `app_view::paint_desk_diagram` draws this PC's
+  displays (real arrangement) and the Other PC as tiles from `desk::desk_diagram` inside
+  `DESK_DIAGRAM` (logical `(246, 152, 668, 194)`, pad 18). `Target::DeskOtherScreen` is the
+  Other PC tile (`app_view::desk_other_rect`): a press starts `AppState::desk_drag`
+  (`DeskEdgeDrag { grab, pointer, origin, candidate }`, `start_desk_drag`, `SetCapture`),
+  unless Share input runs (then the stop-first notice shows and no drag starts);
+  `WM_MOUSEMOVE` updates pointer and `candidate` via `app_view::desk_drag_candidate`
+  (`desk::nearest_edge(block, from, pointer)` on this PC's block from the origin layout, so
+  the block stays put; `from` is the resting tile center: bands above/below/left/right of
+  the block pick that side, corners follow the drag direction from `from`), the tile follows
+  the clamped pointer, and `WM_LBUTTONUP` drops it (`finish_desk_drag` → `set_desk_edge`,
+  focus moves to the chosen edge's button). `Esc`, `WM_CAPTURECHANGED` or `WM_DPICHANGED`
+  cancels without a change. The four
+  `Target::SegmentDeskEdge` buttons stay in Tab order and call the same `set_desk_edge`
+  (refused with a notice while Share input runs); they show the drag's candidate while
+  dragging. `displays::fit_layout` delegates to `desk::fit_boxes`.
 - **App controllers:** the host runs in a thread (`run_host_controlled`) with an `Arc<AtomicBool>`
   stop flag and a shared `HostLive` snapshot updated by `HostEvent`s; the UI polls every 150 ms
   with a timer. **New code** calls `config::rotate_host_code` and sets `restart_host` /
@@ -175,6 +192,49 @@ cargo build --release
   the 150 ms poll retries `start_sharing` every 5 s (`AUTO_START_RETRY`) while no host runs
   until `host_phase_active` sees the host listening, and a manual start, Stop or turning
   Start with Windows off clears the pending retry.
+- **Connection approval:** `crate::approval::ApprovalCenter` is the queue between the host
+  threads and the app window. `HostOptions::approval` and `DeskHostOptions::approval` are
+  `Some(Arc<ApprovalCenter>)` in the app (`start_sharing`, `start_desk_host`) and `None` in
+  the CLI and tests (accept after the handshake). The host creates a six-digit code with
+  `pairing::confirmation_code`, sends it to the connecting PC, prints it and blocks in
+  `ApprovalCenter::ask` (checks its stop flag every 50 ms). The app's 150 ms poll mirrors
+  `ApprovalCenter::pending()` into `AppState::pending_approval`, brings the window forward
+  (`restore_from_tray`) and shows a modal prompt (`app_view::paint_approval`: Approve and
+  Deny buttons, `Target::ApprovalApprove` / `Target::ApprovalDeny`). While a prompt is open
+  `targets()` returns only the two buttons and `focus_order` only those two; `Esc` denies,
+  Space/Enter activates the focused Approve button, and `answer_approval` answers the center
+  and moves on to the next pending request. Stream protocol version 3: the viewer first
+  sends `ConnectRequest { name }`; with approval on, the host answers `ApproveCode { code }`
+  and sends `StreamInfo` only after approval, or `ApprovalDenied`. A denied viewer ends with
+  `ViewerExit::Denied` and the GUI and headless loops do not retry. Desk protocol version 4:
+  after `Hello` and the version check the host sends `ApproveCode { code }` and then
+  `Welcome` only after approval, or `ApprovalDenied`; the client emits
+  `DeskEvent::ApprovalCode` (shown as `DeskPhase::WaitingApproval { code }` on **Use input**)
+  and `DeskEvent::ConnectionDenied`, which ends the client (`ClientOnce::Denied`, no
+  reconnect). Handed-off window streams and the CLI leave `approval` as `None`.
+- **Remote input on a window source:** before a remote mouse button press or wheel event
+  (with no button held), `InputHandler::focus_target` calls `winutil::force_foreground`
+  when the shared window is not the foreground window (`activation_needed`, unit-tested).
+  `force_foreground` returns `bool` (is the window foreground afterwards): it joins the
+  foreground and target thread input queues around `SetForegroundWindow` +
+  `BringWindowToTop` (`AttachThreadInput` trick, shared with the desk window handoff;
+  `ShowWindow(SW_RESTORE)` first when the window is iconic), polls `GetForegroundWindow` for
+  up to about 60 ms, and if Windows still keeps another window in front, taps Alt once (Alt
+  down + Alt up in one `SendInput` call, `winutil::alt_key_input`, unit-tested) and raises
+  again (and sends a separate Alt-up if Windows accepted fewer than both events).
+  `focus_target` logs one `warn!` per session (`focus_failed_logged`) if the window still is
+  not in front, and then skips the raise for 1 s (`FOCUS_RETRY_COOLDOWN`) so the wait and Alt
+  tap do not stall the host session loop on every click. `InputMode::Record` never activates and monitor targets are
+  unchanged. Without this, a shared window that another window covers on the host (for
+  example the RustUnion app window that the approval prompt brings forward) shows in the
+  stream but gets no clicks or wheel events. Keyboard input still goes to the host's
+  foreground window.
+- **Batched pointer events:** `InputHandler` sends the absolute pointer move and the button
+  or wheel event in one `SendInput` call (`pointer_event_batch`; pure builders
+  `pointer_mouse_input`, `button_mouse_input`, `wheel_mouse_inputs`, unit-tested), so local
+  mouse movement on the host cannot come between placing the pointer and the click.
+  `release_all` sends all held-button releases in one batch. `send_inputs` counts a call as
+  failed when Windows accepted fewer inputs than sent.
 - **Desk mode:** `desk::DeskMessage` on the existing Noise `SecureConnection` with the saved
   pairing code   (`host-code.txt`; the client falls back to `viewer.txt`). Key injection on
   both the remote desktop host (`input.rs::inject_key`) and the desk host
@@ -201,12 +261,20 @@ cargo build --release
   virtual-desktop bounds and cursor positions are physical pixels. The client's mouse hook
   watches injected moves for the barrier edge (`crossed_edge` or `at_barrier_edge`, because
   absolute placement keeps the cursor inside the desktop) to send `Leave`; `Ctrl+Alt+Q` on
-  the sharing PC does the same. `Enter` warps the cursor `WARP_INSET` px inside the client's
+  the sharing PC does the same. `release_active()` records when control returned
+  (`RELEASED_AT`); the server ignores a new crossing within `desk::HANDOVER_GRACE` (300 ms,
+  as in DeskUnion), lets the event pass and keeps `PREV` clamped on the display. Leaving
+  `hook_thread_main` calls `release_active()` so the cursor is not left parked when the
+  session ends while remote control is active. `send_hook_event` sets the global
+  `HOOK_EVENTS_LOST` when the 4096-slot channel is full; the host session then calls
+  `hook.release()`, and the client session releases all keys/buttons, sends `Leave` and emits
+  `ControlReturned` (if it was injecting), so a dropped `Return`/`Entered` cannot lock the
+  pointer. `Enter` warps the cursor `WARP_INSET` px inside the client's
   entry edge and resets the emulator's tracked cursor; `Leave` and disconnects release all
   held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
   keep hooks and `SendInput` in `desk_win.rs` with `// SAFETY:` comments. Injected events
-  always pass through the hooks untouched. Desk protocol version 3 is required (logical
-  `Move` units).
+  always pass through the hooks untouched. Desk protocol version 4 is required (logical
+  `Move` units and the approval messages).
 - **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
   `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
   `DESK_DISCOVERY_PORT` (4260); a service whose TCP listener is not loopback-only answers
@@ -261,6 +329,8 @@ cargo build --release
   layered windows; only one handoff at a time.
 - **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
   `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
+  Until the host user approves, the viewer title bar shows `waiting for approval — code ...`
+  (`ViewerStatus::WaitingApproval`).
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
   release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
 - **Settings:** the app Settings page shows two tabs (`SettingsTab`): Remote desktop with

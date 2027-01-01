@@ -3,9 +3,9 @@
 //!
 //! The crate is split in two layers:
 //!
-//! - Transport-independent pieces (`config`, `desk`, `discovery`, `pairing`, `protocol`, `secure`,
-//!   `settings`, `snapshot`, `textfield`) compile on every platform and are unit tested
-//!   everywhere.
+//! - Transport-independent pieces (`approval`, `config`, `desk`, `discovery`, `pairing`,
+//!   `protocol`, `secure`, `settings`, `snapshot`, `textfield`) compile on every platform and are
+//!   unit tested everywhere.
 //! - The app window (`app_ui`, `app_view`, `uikit`), display layout (`displays`), autostart and
 //!   the capture, encode, decode, display and input pipeline (`demo`, `host`, `input`, `viewer`)
 //!   use Windows Graphics Capture, Media Foundation, GDI and `SendInput`, plus a `winit` +
@@ -16,6 +16,7 @@
 //! `discovery` lets the app and the CLI find sharing PCs on the local network (UDP 4252 and
 //! 4260) without typing an address. Nothing here depends on another DeskUnion component.
 
+pub mod approval;
 pub mod config;
 pub mod desk;
 pub mod discovery;

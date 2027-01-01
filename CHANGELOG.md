@@ -9,6 +9,78 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2027.1.0] - 2027-01-01
+
+### Added
+
+- **Approve each connection with a matching code.** Pressing **Connect** (remote desktop) or
+  **Use input → Connect** no longer starts the session silently: the sharing PC shows a
+  prompt over its current page (also bringing the window back from the notification area)
+  with the other PC's name and a six-digit code such as `482 913`, and the connecting PC
+  shows the same code (in the viewer window's title bar for **Connect**, and in the
+  **Use input** status line `Waiting for approval on the other PC. Code: ...`). Click
+  **Approve** on the sharing PC when the codes match; **Deny**, `Esc` or closing the app
+  rejects the connection, and the connecting PC stops instead of retrying (the viewer window
+  stays open with `The other PC declined the connection.` in its title until you close it;
+  **Use input** shows `Stopped: The other PC declined the connection.`). While the prompt
+  is open it blocks the rest of the window; Space or Enter activates the focused **Approve**
+  button and Tab moves between **Approve** and **Deny**. The pairing code is still required
+  for the encrypted Noise handshake, so a wrong pairing code never reaches the prompt.
+  Stream protocol version 3 adds `ConnectRequest`, `ApproveCode` and `ApprovalDenied`; desk
+  protocol version 4 adds `ApproveCode` and `ApprovalDenied`. The app window always asks;
+  the command-line `host` and `desk share` accept connections without asking (for scripts
+  and tests). Unit tests cover the approval queue, the six-digit codes, the new messages in
+  both protocols, the viewer's wait and stop on deny over a loopback link, the desk link's
+  deny and approve over loopback and the modal prompt answering the host. The prompt was
+  painted off-screen and checked for both questions; clicking Approve/Deny in the real app
+  window and the two-PC flow have not been tried yet.
+- **Screen layout diagram on the Share input page.** Like Synergy/Deskflow, Barrier and
+  ShareMouse, the sharing PC now shows the screens as a small layout: this PC's monitors as
+  one desktop (from the real Windows arrangement) and the other PC as a screen beside it at
+  the chosen edge. Drag the **Other PC** screen to the side where it sits (left, right, above
+  or below) and the edge follows; the side it will snap to is marked while dragging and the
+  **Left / Right / Top / Bottom** buttons light up with it. `Esc` cancels a drag. The card is
+  taller to fit the layout. Unit tests cover the layout geometry, the drag-to-edge logic and
+  the text widths; the page was painted off-screen and checked, but clicking and dragging
+  it in the real window has not been tried yet.
+
+### Fixed
+
+- **Remote desktop: clicks and wheel events could miss a shared window.** A shared window
+  is captured even when another window covers it on the host desktop, and the approval prompt
+  brings the RustUnion app window to the front on the sharing PC. In that case the injected
+  clicks and wheel events can go to the window in front instead of the shared window. The
+  host now brings a shared window to the foreground (and restores it if it is minimized)
+  before a remote mouse button press or wheel event, so the event lands in the shared window.
+  After the raise the host waits briefly (about 60 ms) and checks `GetForegroundWindow`; if
+  Windows still keeps another window in front, it taps Alt once (Alt down and Alt up in one
+  `SendInput` call, which resets Windows' foreground lock) and raises the window again. The
+  Alt tap goes to whichever window is in front first, so a covering window with a menu bar
+  can briefly enter menu mode. If the window is still not in front, the host logs one warning
+  for the session and waits 1 s before it tries to raise again, so a window that cannot come
+  forward does not stall every click with the full retry. The pointer move
+  and the button or wheel event are now sent in one `SendInput` call, so local mouse movement
+  on the host cannot come between placing the pointer and the click. Monitor shares and
+  keyboard input are unchanged; keyboard keys still go to the host's foreground window. The
+  activation decision, the batched mouse input builders and the Alt-tap input builder are
+  unit-tested; the foreground change itself and the Alt-tap fallback have not been exercised
+  with a real covered window, and this likely cause of the user report of 2026-12-31 has not
+  been re-tested on two PCs.
+- **Desk mode: mouse control can bounce at the screen edge and appear stuck.** When control
+  returned to the PC with the physical mouse, the cursor was placed `2` px inside the edge,
+  so the next physical mouse event that still went toward the edge crossed straight back to
+  the other PC. The same bounce pattern appears in the DeskUnion log, where the client
+  entered this device several times in one second. The sharing PC now ignores a new crossing
+  for `300` ms after control returns, by touching its barrier edge or with `Ctrl+Alt+Q` (the
+  same handover grace as DeskUnion), and keeps the pointer on its own display during that
+  time; keep pushing past the edge after the grace to cross. Two more ways the pointer could
+  stay parked are fixed as well: when the session ends while the other PC still has control
+  (disconnect, **Stop** or `Ctrl+Alt+Q`), the cursor is put back inside the edge instead of
+  staying in the middle of the display, and a hook event that cannot be queued because the
+  session loop fell behind now releases remote control instead of being dropped silently.
+  Unit tests cover the grace and the edge geometry; the two-PC behaviour has not been
+  re-tested yet.
+
 ## [2026.12.5] - 2026-12-30
 
 ### Added

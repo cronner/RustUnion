@@ -67,6 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::approval::{ApprovalCenter, PendingApproval};
 use crate::autostart;
 use crate::config;
 use crate::desk::{DESK_DEFAULT_PORT, DeskEvent, Edge};
@@ -270,9 +271,28 @@ pub(crate) enum Target {
     DisplayShareButton,
     DeskShareToggle,
     DeskConnectToggle,
+    /// Approve the incoming connection shown in the modal prompt.
+    ApprovalApprove,
+    /// Deny the incoming connection shown in the modal prompt.
+    ApprovalDeny,
     SegmentDeskEdge(usize),
+    /// The Other PC screen in the Share input layout diagram (dragged, not clicked).
+    DeskOtherScreen,
     FindDeskHost,
     FindStreamHost,
+}
+
+/// A drag of the Other PC screen in the Share input page's screen layout diagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeskEdgeDrag {
+    /// Where the button went down inside the tile, in client pixels.
+    pub grab: (i32, i32),
+    /// Current pointer position in client pixels.
+    pub pointer: (i32, i32),
+    /// Edge when the drag began: this PC's screens stay in place while dragging.
+    pub origin: Edge,
+    /// Edge the tile snaps to if it is dropped now.
+    pub candidate: Edge,
 }
 
 /// Keyboard focus: a page control, a text field, or nothing.
@@ -443,12 +463,23 @@ pub(crate) enum DeskRole {
 pub(crate) enum DeskPhase {
     Stopped,
     Starting,
-    Listening { address: String },
-    Connected { name: String, peer: String },
+    /// Use input connected; the sharing PC asks its user to approve this PC (same code).
+    WaitingApproval {
+        code: String,
+    },
+    Listening {
+        address: String,
+    },
+    Connected {
+        name: String,
+        peer: String,
+    },
     RemoteControl,
     LocalControl,
     Disconnected,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 /// Shared desk mode state updated by desk events and read by the UI.
@@ -488,6 +519,18 @@ impl DeskLive {
                 self.last_error = None;
                 self.phase = DeskPhase::Connected { name, peer };
             }
+            DeskEvent::ApprovalCode { code } => {
+                self.last_error = None;
+                self.phase = DeskPhase::WaitingApproval { code };
+            }
+            DeskEvent::ConnectionDenied => {
+                let message = "The other PC declined the connection.".to_string();
+                self.last_error = Some(message.clone());
+                self.phase = DeskPhase::Failed {
+                    error: message.clone(),
+                };
+                self.notice = Some(Notice::error(message));
+            }
             DeskEvent::ControlEntered => self.phase = DeskPhase::RemoteControl,
             DeskEvent::ControlReturned => self.phase = DeskPhase::LocalControl,
             DeskEvent::WindowSent { title } => {
@@ -521,6 +564,9 @@ impl DeskLive {
                 DeskRole::Host => "Starting...".into(),
                 DeskRole::Client => "Connecting...".into(),
             },
+            (_, DeskPhase::WaitingApproval { code }) => {
+                format!("Waiting for approval on the other PC. Code: {code}")
+            }
             (_, DeskPhase::Listening { address }) => {
                 format!("Listening on {address}; waiting for the other PC.")
             }
@@ -630,6 +676,12 @@ pub(crate) struct AppState {
     pub displays_error: Option<String>,
     pub host: HostUi,
     pub desk: DeskUi,
+    /// The Other PC screen being dragged in the Share input layout diagram, if any.
+    pub desk_drag: Option<DeskEdgeDrag>,
+    /// Incoming connections waiting for Approve or Deny, shared with the host threads.
+    pub approvals: Arc<ApprovalCenter>,
+    /// The request the modal prompt shows now (mirrors `approvals.pending()`).
+    pub pending_approval: Option<PendingApproval>,
     pub scan: ScanUi,
     /// The viewer runs in its own process (`rustunion view ...`); the viewer window library needs
     /// the main thread of a process.
@@ -1146,6 +1198,7 @@ fn start_sharing(state: &mut AppState) {
         software: settings.software_encoder,
         once: false,
         code: None,
+        approval: Some(Arc::clone(&state.approvals)),
     };
     if let Err(error) = options.validate() {
         state.notice = Some(Notice::error(format!("Could not start sharing: {error}")));
@@ -1263,6 +1316,7 @@ fn start_desk_host(state: &mut AppState) {
         edge,
         code: None,
         name: None,
+        approval: Some(Arc::clone(&state.approvals)),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -1662,6 +1716,66 @@ fn connect_viewer(state: &mut AppState) {
     }
 }
 
+/// Chooses the edge where the other PC sits. While Share input is running, the edge of the
+/// active session is fixed, so the change is refused with a notice.
+fn set_desk_edge(state: &mut AppState, edge: Edge) {
+    if state.desk.edge == edge {
+        return;
+    }
+    if state.desk_running() {
+        state.notice = Some(Notice::info("Stop Share input before changing the edge."));
+    } else {
+        state.desk.edge = edge;
+        state.notice = None;
+    }
+}
+
+/// Starts dragging the Other PC screen with the button down at `(x, y)` in client pixels.
+fn start_desk_drag(state: &mut AppState, x: i32, y: i32) {
+    let l = Layout::new(state.dpi);
+    let tile = crate::app_view::desk_other_rect(state, l);
+    let edge = state.desk.edge;
+    state.desk_drag = Some(DeskEdgeDrag {
+        grab: (x - tile.left, y - tile.top),
+        pointer: (x, y),
+        origin: edge,
+        candidate: edge,
+    });
+}
+
+/// Position of `edge` in `Edge::ALL`, the order of the edge buttons.
+fn desk_edge_index(edge: Edge) -> usize {
+    Edge::ALL.iter().position(|&e| e == edge).unwrap_or(0)
+}
+
+/// Ends a drag of the Other PC screen at `(x, y)` in client pixels and picks the edge under
+/// the pointer.
+fn finish_desk_drag(state: &mut AppState, x: i32, y: i32) {
+    let candidate = crate::app_view::desk_drag_candidate(state, (x, y));
+    state.desk_drag = None;
+    if let Some(edge) = candidate {
+        set_desk_edge(state, edge);
+    }
+    // Keep keyboard focus on the button for the edge that was chosen, so Space or Enter does
+    // not put the edge back to where the drag started.
+    state.focus = Focus::Target(Target::SegmentDeskEdge(desk_edge_index(state.desk.edge)));
+}
+
+/// Answers the approval prompt with Approve or Deny and moves on to the next waiting request.
+fn answer_approval(state: &mut AppState, approve: bool) {
+    if let Some(pending) = state.pending_approval.take() {
+        state.approvals.answer(pending.id, approve);
+    }
+    state.hot = None;
+    state.pressed = None;
+    state.pending_approval = state.approvals.pending();
+    state.focus = if state.pending_approval.is_some() {
+        Focus::Target(Target::ApprovalApprove)
+    } else {
+        Focus::None
+    };
+}
+
 fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
     match target {
         Target::Nav(page) => {
@@ -1712,20 +1826,17 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
         Target::Connect => connect_viewer(state),
         Target::DeskShareToggle => toggle_desk(state, DeskRole::Host),
         Target::DeskConnectToggle => toggle_desk(state, DeskRole::Client),
+        Target::ApprovalApprove => answer_approval(state, true),
+        Target::ApprovalDeny => answer_approval(state, false),
         Target::FindDeskHost => find_pc(state, ServiceKind::Desk),
         Target::FindStreamHost => find_pc(state, ServiceKind::Stream),
         Target::SegmentDeskEdge(index) => {
-            if let Some(&edge) = Edge::ALL.get(index)
-                && state.desk.edge != edge
-            {
-                if state.desk_running() {
-                    state.notice = Some(Notice::info("Stop Share input before changing the edge."));
-                } else {
-                    state.desk.edge = edge;
-                    state.notice = None;
-                }
+            if let Some(&edge) = Edge::ALL.get(index) {
+                set_desk_edge(state, edge);
             }
         }
+        // The Other PC screen is dragged in the diagram; a click or key press there does nothing.
+        Target::DeskOtherScreen => {}
         Target::Field(_) => {}
         Target::Toggle(toggle) => toggle_setting(state, toggle),
         Target::SegmentFps(index) => {
@@ -1818,6 +1929,13 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
 }
 
 fn focus_order(state: &AppState) -> Vec<Focus> {
+    // While an incoming connection waits for approval, only its two buttons have focus.
+    if state.pending_approval.is_some() {
+        return vec![
+            Focus::Target(Target::ApprovalApprove),
+            Focus::Target(Target::ApprovalDeny),
+        ];
+    }
     let mut order = Vec::new();
     match state.page {
         Page::Share => {
@@ -2193,6 +2311,19 @@ fn field_click(hwnd: HWND, state: &mut AppState, id: FieldId, x: i32, shift: boo
 
 fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
     let mut dirty = false;
+    // Bring the window forward when another PC asks to connect and show the prompt.
+    let pending = state.approvals.pending();
+    if pending != state.pending_approval {
+        let appeared = state.pending_approval.is_none() && pending.is_some();
+        state.pending_approval = pending;
+        if appeared {
+            state.focus = Focus::Target(Target::ApprovalApprove);
+            restore_from_tray(hwnd, state);
+        } else if state.pending_approval.is_none() {
+            state.focus = Focus::None;
+        }
+        dirty = true;
+    }
     // Explorer may start a little after the app at Windows login, or restart later; keep trying
     // to register the tray icon while the window is hidden.
     if state.tray_hidden && !state.tray_visible {
@@ -2637,6 +2768,12 @@ unsafe extern "system" fn app_wndproc(
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
                 state.dpi = ((wparam.0 >> 16) & 0xFFFF).max(96) as u32;
+                // A drag of the Other PC screen stores pixel positions at the old DPI; cancel
+                // it so the tile and the snap side are measured with one DPI.
+                if state.desk_drag.take().is_some() {
+                    // SAFETY: releases the mouse capture taken when the drag began, if any.
+                    let _ = unsafe { ReleaseCapture() };
+                }
                 // SAFETY: for WM_DPICHANGED, lparam is a pointer to the suggested window rect
                 // owned by the system for this message; it is copied before use.
                 let suggested = lparam.0 as *const RECT;
@@ -2701,6 +2838,14 @@ unsafe extern "system" fn app_wndproc(
                     }
                     return LRESULT(0);
                 }
+                if let Some(candidate) = crate::app_view::desk_drag_candidate(state, (x, y)) {
+                    if let Some(drag) = state.desk_drag.as_mut() {
+                        drag.pointer = (x, y);
+                        drag.candidate = candidate;
+                    }
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 let hot = hit_test(state, x, y);
                 if state.hot != hot {
                     state.hot = hot;
@@ -2763,6 +2908,28 @@ unsafe extern "system" fn app_wndproc(
                 if state.focus == Focus::Field(FieldId::Port) {
                     apply_port_from_field(state, true);
                 }
+                if let Some(Target::DeskOtherScreen) = target {
+                    if state.desk_running() {
+                        state.notice =
+                            Some(Notice::info("Stop Share input before changing the edge."));
+                        state.pressed = None;
+                        invalidate(hwnd);
+                        return LRESULT(0);
+                    }
+                    start_desk_drag(state, x, y);
+                    state.pressed = None;
+                    state.focus =
+                        Focus::Target(Target::SegmentDeskEdge(desk_edge_index(state.desk.edge)));
+                    state.caret_blink_on = true;
+                    // SAFETY: mouse capture keeps the drag alive when the pointer leaves the
+                    // tile or the window; it is released on button-up, Escape or loss of
+                    // capture.
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 state.pressed = target;
                 if let Some(target) = target {
                     state.focus = Focus::Target(target);
@@ -2782,6 +2949,14 @@ unsafe extern "system" fn app_wndproc(
                     // SAFETY: releases the mouse capture taken in `field_click` for this drag.
                     let _ = unsafe { ReleaseCapture() };
                     state.field_mut(id).collapse_selection();
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                if state.desk_drag.is_some() {
+                    // SAFETY: releases the capture taken in the button-down handler for the
+                    // drag of the Other PC screen.
+                    let _ = unsafe { ReleaseCapture() };
+                    finish_desk_drag(state, x, y);
                     invalidate(hwnd);
                     return LRESULT(0);
                 }
@@ -2805,6 +2980,10 @@ unsafe extern "system" fn app_wndproc(
                 let still_ours = (unsafe { GetCapture() }) == hwnd;
                 if !still_ours && let Some(id) = state.field_drag.take() {
                     state.field_mut(id).collapse_selection();
+                    invalidate(hwnd);
+                }
+                // Losing mouse capture cancels a drag of the Other PC screen; the edge stays.
+                if !still_ours && state.desk_drag.take().is_some() {
                     invalidate(hwnd);
                 }
             }
@@ -2861,6 +3040,20 @@ unsafe extern "system" fn app_wndproc(
                 if matches!(state.focus, Focus::Field(_))
                     && handle_field_key(hwnd, state, key, lparam)
                 {
+                    return LRESULT(0);
+                }
+                // Escape denies the incoming connection in the approval prompt.
+                if state.pending_approval.is_some() && key == VK_ESCAPE.0 {
+                    answer_approval(state, false);
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                // Escape cancels a drag of the Other PC screen; the edge stays as it was.
+                if key == VK_ESCAPE.0 && state.desk_drag.take().is_some() {
+                    // SAFETY: releases the capture taken in the button-down handler for the
+                    // drag of the Other PC screen.
+                    let _ = unsafe { ReleaseCapture() };
+                    invalidate(hwnd);
                     return LRESULT(0);
                 }
                 let repeat = (lparam.0 & 0x4000_0000) != 0;
@@ -3234,6 +3427,9 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
             seen_version: 0,
         },
         desk: DeskUi::new(),
+        desk_drag: None,
+        approvals: Arc::new(ApprovalCenter::new()),
+        pending_approval: None,
         scan: ScanUi::default(),
         viewer_handle: None,
         autostart_active: false,
@@ -3616,6 +3812,19 @@ mod tests {
         assert_eq!(live.phase, DeskPhase::Stopped);
         let mut client = DeskLive::new(DeskRole::Client);
         assert_eq!(client.status_line(), "Not connected.");
+        client.apply(DeskEvent::ApprovalCode {
+            code: "482 913".into(),
+        });
+        assert_eq!(
+            client.status_line(),
+            "Waiting for approval on the other PC. Code: 482 913"
+        );
+        client.apply(DeskEvent::ConnectionDenied);
+        assert_eq!(
+            client.status_line(),
+            "Stopped: The other PC declined the connection."
+        );
+        assert!(client.notice.is_some());
         client.apply(DeskEvent::ControlEntered);
         assert_eq!(
             client.status_line(),
@@ -3674,6 +3883,204 @@ mod tests {
         assert_eq!(state.connect_address(), "127.0.0.1:4252");
     }
 
+    #[test]
+    fn approval_prompt_blocks_the_page_and_answers_the_host() {
+        let mut state = test_state();
+        let center = Arc::clone(&state.approvals);
+        let stop = Arc::new(AtomicBool::new(false));
+        // A host thread asks the user; the app window shows only the prompt and answers it.
+        let host_center = Arc::clone(&center);
+        let host_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            host_center.ask(
+                crate::approval::ApprovalKind::Viewer,
+                "AI-PC",
+                "482 913",
+                &host_stop,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.approvals.pending().is_none() {
+            assert!(Instant::now() < deadline, "no approval request arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+        state.pending_approval = state.approvals.pending();
+        // While the prompt is open, only its two buttons can be clicked or focused, and the
+        // focused Approve button answers with Space or Enter.
+        let names: Vec<Target> = targets(&state).iter().map(|(_, target)| *target).collect();
+        assert_eq!(names, vec![Target::ApprovalApprove, Target::ApprovalDeny]);
+        assert_eq!(
+            focus_order(&state),
+            vec![
+                Focus::Target(Target::ApprovalApprove),
+                Focus::Target(Target::ApprovalDeny)
+            ]
+        );
+        answer_approval(&mut state, true);
+        assert_eq!(
+            handle.join().expect("host thread"),
+            crate::approval::ApprovalOutcome::Approved
+        );
+        assert!(state.pending_approval.is_none());
+        assert_eq!(state.focus, Focus::None);
+        // The normal page targets are back afterwards.
+        assert!(
+            targets(&state)
+                .iter()
+                .any(|(_, target)| *target == Target::Nav(Page::Share))
+        );
+        // Deny reaches a waiting host too.
+        let host_center = Arc::clone(&center);
+        let host_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            host_center.ask(
+                crate::approval::ApprovalKind::Desk,
+                "Stue-PC",
+                "111 222",
+                &host_stop,
+            )
+        });
+        while state.approvals.pending().is_none() {
+            assert!(Instant::now() < deadline, "no approval request arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+        state.pending_approval = state.approvals.pending();
+        answer_approval(&mut state, false);
+        assert_eq!(
+            handle.join().expect("host thread"),
+            crate::approval::ApprovalOutcome::Denied
+        );
+    }
+
+    #[test]
+    fn dragging_the_other_pc_screen_picks_the_side_under_the_pointer() {
+        let mut state = test_state();
+        state.page = Page::ShareInput;
+        state.displays = vec![DisplayInfo {
+            id: "monitor:0".into(),
+            number: 1,
+            title: "Display 1 (main)".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }];
+        state.desk.edge = Edge::Right;
+        let l = Layout::new(state.dpi);
+        let tile = crate::app_view::desk_other_rect(&state, l);
+        // The Other PC screen is drawn and clickable on the Share input page only.
+        assert!(
+            targets(&state)
+                .iter()
+                .any(|(rect, target)| { *target == Target::DeskOtherScreen && *rect == tile })
+        );
+        state.page = Page::UseInput;
+        assert!(
+            !targets(&state)
+                .iter()
+                .any(|(_, target)| *target == Target::DeskOtherScreen)
+        );
+        state.page = Page::ShareInput;
+        let panel = l.rect((246, 152, 668, 194));
+        let mid_y = (panel.top + panel.bottom) / 2;
+        // Press inside the Other PC screen and drag toward each side of the diagram.
+        let (grab_x, grab_y) = ((tile.left + tile.right) / 2, (tile.top + tile.bottom) / 2);
+        start_desk_drag(&mut state, grab_x, grab_y);
+        let drag = state.desk_drag.expect("the Other PC screen starts a drag");
+        assert_eq!(drag.origin, Edge::Right);
+        assert_eq!(drag.candidate, Edge::Right);
+        fn drag_point(state: &mut AppState, x: i32, y: i32) -> Option<Edge> {
+            let candidate = crate::app_view::desk_drag_candidate(state, (x, y));
+            if let (Some(drag), Some(candidate)) = (state.desk_drag.as_mut(), candidate) {
+                drag.pointer = (x, y);
+                drag.candidate = candidate;
+            }
+            state.desk_drag.map(|drag| drag.candidate)
+        }
+        assert_eq!(
+            drag_point(&mut state, panel.left + 2, mid_y),
+            Some(Edge::Left)
+        );
+        assert_eq!(
+            drag_point(&mut state, panel.left + 60, panel.top + 2),
+            Some(Edge::Top)
+        );
+        assert_eq!(
+            drag_point(&mut state, panel.left + 60, panel.bottom - 2),
+            Some(Edge::Bottom)
+        );
+        assert_eq!(
+            drag_point(&mut state, panel.right - 2, mid_y),
+            Some(Edge::Right)
+        );
+        // Dragging the resting screen straight up or down picks Top or Bottom, also though
+        // the pointer is beyond both the top and the right of this PC's screens.
+        let rest_x = (tile.left + tile.right) / 2;
+        assert!(rest_x > panel.left + (panel.right - panel.left) / 2);
+        assert_eq!(
+            drag_point(&mut state, rest_x, panel.top + 2),
+            Some(Edge::Top)
+        );
+        assert_eq!(
+            drag_point(&mut state, rest_x, panel.bottom - 2),
+            Some(Edge::Bottom)
+        );
+        drag_point(&mut state, panel.right - 2, mid_y);
+        // The dragged screen stays inside the diagram panel.
+        let moved = crate::app_view::desk_other_rect(&state, l);
+        assert!(moved.left >= panel.left && moved.right <= panel.right);
+        assert!(moved.top >= panel.top && moved.bottom <= panel.bottom);
+        // Dropping on the left side sets the edge, also when the drag started elsewhere.
+        drag_point(&mut state, panel.left + 2, mid_y);
+        finish_desk_drag(&mut state, panel.left + 2, mid_y);
+        assert_eq!(state.desk.edge, Edge::Left);
+        assert!(state.desk_drag.is_none());
+        // The screen now sits left of this PC, and a click on it without moving keeps the edge.
+        let tile = crate::app_view::desk_other_rect(&state, l);
+        assert!(tile.right < panel.left + (panel.right - panel.left) / 2);
+        let (cx, cy) = ((tile.left + tile.right) / 2, (tile.top + tile.bottom) / 2);
+        start_desk_drag(&mut state, cx, cy);
+        finish_desk_drag(&mut state, cx, cy);
+        assert_eq!(state.desk.edge, Edge::Left);
+        assert!(state.desk_drag.is_none());
+    }
+
+    #[test]
+    fn share_input_diagram_texts_fit_the_card_and_tiles() {
+        // SAFETY: GetDC(None) returns a screen DC that is released at the end of the test.
+        let hdc = unsafe { GetDC(None) };
+        assert!(!hdc.0.is_null());
+        let smallest =
+            crate::desk::desk_diagram((246, 152, 668, 194), &[(0, 0, 1920, 1080)], Edge::Top, 18)
+                .other;
+        for dpi in [96u32, 144] {
+            let l = Layout::new(dpi);
+            for line in [
+                "Drag the Other PC screen to the side of this PC where it sits.",
+                "The pointer leaves at that edge; copied text is shared both ways and windows can be dragged over.",
+            ] {
+                let width = crate::uikit::text_width(hdc, l, line, 12, 400, w!("Segoe UI"));
+                assert!(
+                    width <= l.px(660),
+                    "{line:?} is {width} px but the card line is {} px at {dpi} DPI",
+                    l.px(660)
+                );
+            }
+            // The tile labels fit the smallest Other PC screen (placed above or below).
+            let label = crate::uikit::text_width(hdc, l, "Other PC", 11, 700, w!("Segoe UI"));
+            assert!(
+                label <= l.px(smallest.2) - l.px(8),
+                "the tile label is {label} px but the smallest screen is {} px at {dpi} DPI",
+                l.px(smallest.2)
+            );
+        }
+        // SAFETY: `hdc` came from GetDC(None).
+        unsafe {
+            let _ = ReleaseDC(None, hdc);
+        }
+    }
+
     fn test_state() -> AppState {
         AppState {
             page: Page::Share,
@@ -3716,6 +4123,9 @@ mod tests {
                 seen_version: 0,
             },
             desk: DeskUi::new(),
+            desk_drag: None,
+            approvals: Arc::new(ApprovalCenter::new()),
+            pending_approval: None,
             viewer_handle: None,
             autostart_active: false,
             autostart_error: None,

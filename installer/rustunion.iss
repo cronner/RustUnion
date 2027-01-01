@@ -5,7 +5,7 @@
 ; dist\rustunion-<version>-windows-x64-setup.exe.
 
 #define AppName "RustUnion"
-#define AppVersion "2026.12.5"
+#define AppVersion "2027.1.0"
 #define AppPublisher "Cronner"
 #define AppURL "https://github.com/cronner/RustUnion"
 #define AppExeName "rustunion.exe"

@@ -16,20 +16,26 @@
 //! receives logical-pixel motion at an absolute position, and the cursor is warped slightly
 //! inside the entry edge.
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Default TCP port for desk mode. The streaming host uses 4252, so both can run side by side.
 pub const DESK_DEFAULT_PORT: u16 = 4260;
 
 /// Version of the desk message format. Version 2 adds `Clipboard`; version 3 changes `Move`
-/// to logical (96-DPI) pixels and absolute pointer positioning on the client.
-pub const DESK_PROTOCOL_VERSION: u16 = 3;
+/// to logical (96-DPI) pixels and absolute pointer positioning on the client; version 4 adds
+/// `ApproveCode` and `ApprovalDenied` (the user on the sharing PC approves each connection).
+pub const DESK_PROTOCOL_VERSION: u16 = 4;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 
 /// Maximum window title length in bytes.
 pub const MAX_TITLE_LEN: usize = 256;
+
+/// Maximum approval code length in bytes.
+const MAX_APPROVAL_CODE_LEN: usize = 16;
 
 /// Maximum size of one encoded desk message in bytes (all messages except `Clipboard`).
 pub const MAX_DESK_MESSAGE: usize = 1024;
@@ -51,6 +57,18 @@ pub const WARP_INSET: i32 = 8;
 
 /// How far inside the edge the cursor is placed when control returns to the PC with the mouse.
 pub const RETURN_INSET: i32 = 2;
+
+/// Time after control returns to the PC with the physical mouse in which a new barrier crossing
+/// is ignored. This is the same handover grace as DeskUnion's `HANDOVER_GRACE`: the cursor is
+/// placed just inside the edge on return, so pointer motion that still goes toward the edge
+/// would otherwise cross straight back and bounce control between the two PCs.
+pub const HANDOVER_GRACE: Duration = Duration::from_millis(300);
+
+/// Whether `since_release` (the time since control last returned to this PC, or `None` when
+/// control has not returned) is inside the handover grace.
+pub fn in_handover_grace(since_release: Option<Duration>) -> bool {
+    since_release.is_some_and(|elapsed| elapsed < HANDOVER_GRACE)
+}
 
 /// Margin in pixels between a handed-off window and the screen edge.
 pub const WINDOW_MARGIN: i32 = 16;
@@ -91,6 +109,14 @@ pub enum DeskEvent {
         /// Address of the other PC as seen on the link.
         peer: String,
     },
+    /// The sharing PC waits for its user to approve this connection and shows this code on both
+    /// PCs.
+    ApprovalCode {
+        /// Short code in display form, for example `482 913`.
+        code: String,
+    },
+    /// The user on the sharing PC declined this connection.
+    ConnectionDenied,
     /// The pointer moved onto the other PC; it now receives mouse and keyboard input.
     ControlEntered,
     /// Control came back to the PC with the physical mouse and keyboard.
@@ -271,6 +297,8 @@ const TAG_WINDOW_RETURN: u8 = 6;
 const TAG_PING: u8 = 7;
 const TAG_PONG: u8 = 8;
 const TAG_CLIPBOARD: u8 = 9;
+const TAG_APPROVE_CODE: u8 = 10;
+const TAG_APPROVAL_DENIED: u8 = 11;
 
 /// A message on the encrypted desk link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +319,14 @@ pub enum DeskMessage {
         /// Name of the sharing PC.
         name: String,
     },
+    /// Server to client: a short code shown on both PCs while the user on the server approves
+    /// the connection. Sent after `Hello` and before `Welcome`.
+    ApproveCode {
+        /// Short code in display form, for example `482 913`.
+        code: String,
+    },
+    /// Server to client: the user on the server denied the connection.
+    ApprovalDenied,
     /// Server to client: the pointer moved onto the client's screen.
     Enter {
         /// Edge of the client where the pointer enters.
@@ -326,6 +362,17 @@ pub enum DeskMessage {
         /// The copied text, 1 to [`MAX_CLIPBOARD_LEN`] UTF-8 bytes, without NUL characters.
         text: String,
     },
+}
+
+/// Approval codes are digits and spaces only, like the stream protocol's `ApproveCode`.
+fn valid_approval_code(code: &str) -> Result<(), DeskError> {
+    if code.is_empty()
+        || code.len() > MAX_APPROVAL_CODE_LEN
+        || !code.chars().all(|c| c.is_ascii_digit() || c == ' ')
+    {
+        return Err(DeskError::format("approval code must be digits"));
+    }
+    Ok(())
 }
 
 fn valid_text(text: &str, max: usize, what: &str) -> Result<(), DeskError> {
@@ -457,6 +504,12 @@ impl DeskMessage {
                 out.push(edge.to_byte());
                 put_text(&mut out, name);
             }
+            DeskMessage::ApproveCode { code } => {
+                valid_approval_code(code)?;
+                out.push(TAG_APPROVE_CODE);
+                put_text(&mut out, code);
+            }
+            DeskMessage::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
             DeskMessage::Enter { edge } => {
                 out.push(TAG_ENTER);
                 out.push(edge.to_byte());
@@ -558,6 +611,12 @@ impl DeskMessage {
                     name,
                 }
             }
+            TAG_APPROVE_CODE => {
+                let code = reader.text(MAX_APPROVAL_CODE_LEN, "approval code")?;
+                valid_approval_code(&code)?;
+                DeskMessage::ApproveCode { code }
+            }
+            TAG_APPROVAL_DENIED => DeskMessage::ApprovalDenied,
             TAG_ENTER => DeskMessage::Enter {
                 edge: Edge::from_byte(reader.u8()?)?,
             },
@@ -1073,6 +1132,169 @@ pub fn returned_window_position(
     Some((x, y))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Screen layout diagram (Share input page)
+// ---------------------------------------------------------------------------------------------
+
+/// Fits boxes `(x, y, width, height)` into `area = (left, top, width, height)` with a margin of
+/// `pad`, keeping their real relative positions and proportions. The result is centered inside
+/// the area. Empty input gives an empty result. Used by the Displays page and by the desk-mode
+/// screen layout diagram.
+pub fn fit_boxes(
+    area: (i32, i32, i32, i32),
+    boxes: &[(i32, i32, i32, i32)],
+    pad: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+    let (ax, ay, aw, ah) = area;
+    let inner_w = (aw - 2 * pad).max(1);
+    let inner_h = (ah - 2 * pad).max(1);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &(x, y, w, h) in boxes {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w.max(0));
+        max_y = max_y.max(y + h.max(0));
+    }
+    let bbox_w = (max_x - min_x).max(1);
+    let bbox_h = (max_y - min_y).max(1);
+    let scale =
+        (f64::from(inner_w) / f64::from(bbox_w)).min(f64::from(inner_h) / f64::from(bbox_h));
+    let content_w = (f64::from(bbox_w) * scale).round() as i32;
+    let content_h = (f64::from(bbox_h) * scale).round() as i32;
+    let origin_x = ax + pad + (inner_w - content_w) / 2;
+    let origin_y = ay + pad + (inner_h - content_h) / 2;
+    boxes
+        .iter()
+        .map(|&(x, y, w, h)| {
+            let left = origin_x + ((f64::from(x - min_x) * scale).round() as i32);
+            let top = origin_y + ((f64::from(y - min_y) * scale).round() as i32);
+            let width = ((f64::from(w.max(1)) * scale).round() as i32).max(1);
+            let height = ((f64::from(h.max(1)) * scale).round() as i32).max(1);
+            (left, top, width, height)
+        })
+        .collect()
+}
+
+/// The bounding box `(left, top, width, height)` of `boxes`, or `(0, 0, 0, 0)` when empty.
+pub fn boxes_bounds(boxes: &[(i32, i32, i32, i32)]) -> (i32, i32, i32, i32) {
+    let Some(&(x0, y0, w0, h0)) = boxes.first() else {
+        return (0, 0, 0, 0);
+    };
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0 + w0, y0 + h0);
+    for &(x, y, w, h) in boxes {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w);
+        max_y = max_y.max(y + h);
+    }
+    (min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0))
+}
+
+/// Gap between this PC and the other PC in the diagram, as a divisor of the larger desktop side.
+const DIAGRAM_GAP_DIVISOR: i32 = 18;
+
+/// The desk-mode screen layout diagram: this PC's monitors as one desktop and the other PC as a
+/// screen beside it, like the layout editors in Synergy/Deskflow, Barrier and ShareMouse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeskDiagram {
+    /// This PC's screens, in the same order as the input displays.
+    pub screens: Vec<(i32, i32, i32, i32)>,
+    /// The other PC's screen.
+    pub other: (i32, i32, i32, i32),
+}
+
+/// Lays out the desk-mode screen diagram inside `area = (left, top, width, height)`:
+/// `screens` are this PC's displays in virtual-desktop coordinates (all monitors count as one
+/// desktop, as they do for the barrier). The other PC is one screen the size of the first
+/// display, placed beside the desktop at `edge` and centered on the shared side. Everything is
+/// fitted into `area` with a margin of `pad`, keeping proportions, centered. Without display
+/// information the diagram uses one 1920 x 1080 screen.
+pub fn desk_diagram(
+    area: (i32, i32, i32, i32),
+    screens: &[(i32, i32, i32, i32)],
+    edge: Edge,
+    pad: i32,
+) -> DeskDiagram {
+    let own: Vec<(i32, i32, i32, i32)> = if screens.is_empty() {
+        vec![(0, 0, 1920, 1080)]
+    } else {
+        screens
+            .iter()
+            .map(|&(x, y, w, h)| (x, y, w.max(1), h.max(1)))
+            .collect()
+    };
+    let (min_x, min_y, desktop_w, desktop_h) = boxes_bounds(&own);
+    let desktop_w = desktop_w.max(1);
+    let desktop_h = desktop_h.max(1);
+    let (max_x, max_y) = (min_x + desktop_w, min_y + desktop_h);
+    let (pw, ph) = (own[0].2, own[0].3);
+    let gap = (desktop_w.max(desktop_h) / DIAGRAM_GAP_DIVISOR).max(1);
+    let other = match edge {
+        Edge::Left => (min_x - gap - pw, min_y + (desktop_h - ph) / 2, pw, ph),
+        Edge::Right => (max_x + gap, min_y + (desktop_h - ph) / 2, pw, ph),
+        Edge::Top => (min_x + (desktop_w - pw) / 2, min_y - gap - ph, pw, ph),
+        Edge::Bottom => (min_x + (desktop_w - pw) / 2, max_y + gap, pw, ph),
+    };
+    let mut all = own.clone();
+    all.push(other);
+    let mut fitted = fit_boxes(area, &all, pad);
+    let other = fitted.pop().unwrap_or(other);
+    DeskDiagram {
+        screens: fitted,
+        other,
+    }
+}
+
+/// The edge a dragged Other PC screen snaps to. `block` is this PC's screens in the diagram
+/// (`left, top, width, height`), `from` the center of the Other PC screen where it rested
+/// when the drag began, and `pointer` the mouse position in the same pixels.
+///
+/// A pointer in the band directly above or below this PC's screens picks Top or Bottom, and a
+/// pointer in the band to their left or right picks Left or Right, whatever the size of the
+/// screens. With the pointer in a corner, the direction the screen was dragged from its
+/// resting place decides. With the pointer over this PC's screens, the side with the largest
+/// offset from the center (relative to each half-size) wins.
+pub fn nearest_edge(block: (i32, i32, i32, i32), from: (i32, i32), pointer: (i32, i32)) -> Edge {
+    let (bx, by, bw, bh) = block;
+    let (px, py) = pointer;
+    let inside_x = px >= bx && px < bx + bw;
+    let inside_y = py >= by && py < by + bh;
+    if inside_x && !inside_y {
+        return if py < by { Edge::Top } else { Edge::Bottom };
+    }
+    if inside_y && !inside_x {
+        return if px < bx { Edge::Left } else { Edge::Right };
+    }
+    if !inside_x && !inside_y {
+        let dx = i64::from(px) - i64::from(from.0);
+        let dy = i64::from(py) - i64::from(from.1);
+        return if dx.abs() >= dy.abs() {
+            if dx < 0 { Edge::Left } else { Edge::Right }
+        } else if dy < 0 {
+            Edge::Top
+        } else {
+            Edge::Bottom
+        };
+    }
+    let half_w = f64::from(bw.max(1)) / 2.0;
+    let half_h = f64::from(bh.max(1)) / 2.0;
+    let nx = (f64::from(px) - (f64::from(bx) + half_w)) / half_w;
+    let ny = (f64::from(py) - (f64::from(by) + half_h)) / half_h;
+    if nx.abs() >= ny.abs() {
+        if nx < 0.0 { Edge::Left } else { Edge::Right }
+    } else if ny < 0.0 {
+        Edge::Top
+    } else {
+        Edge::Bottom
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,6 +1515,38 @@ mod tests {
         roundtrip(DeskMessage::WindowReturn { y: 40000 });
         roundtrip(DeskMessage::Ping);
         roundtrip(DeskMessage::Pong);
+        roundtrip(DeskMessage::ApproveCode {
+            code: "482 913".into(),
+        });
+        roundtrip(DeskMessage::ApprovalDenied);
+    }
+
+    #[test]
+    fn approval_codes_are_validated() {
+        for code in [
+            String::new(),
+            "bad\ncode".into(),
+            "ABC 123".into(),
+            "1".repeat(MAX_APPROVAL_CODE_LEN + 1),
+        ] {
+            assert!(
+                DeskMessage::ApproveCode { code }.encode().is_err(),
+                "an invalid approval code must be rejected"
+            );
+        }
+        assert!(
+            DeskMessage::ApproveCode {
+                code: "482 913".into()
+            }
+            .encode()
+            .is_ok()
+        );
+        let mut bytes = vec![TAG_APPROVE_CODE];
+        put_text(&mut bytes, "ABC 123");
+        assert!(
+            DeskMessage::decode(&bytes).is_err(),
+            "a decoded approval code with letters must be rejected"
+        );
     }
 
     #[test]
@@ -1574,6 +1828,171 @@ mod tests {
     }
 
     #[test]
+    fn fit_boxes_fits_and_centers_its_boxes() {
+        let tiles = fit_boxes((0, 0, 704, 336), &[(0, 0, 1920, 1080)], 28);
+        assert_eq!(tiles.len(), 1);
+        let (x, y, w, h) = tiles[0];
+        assert!((w - 498).abs() <= 1 && (h - 280).abs() <= 1, "{w}x{h}");
+        assert!((x - (704 - w) / 2).abs() <= 1);
+        assert!((y - (336 - h) / 2).abs() <= 1);
+        assert!(fit_boxes((0, 0, 100, 100), &[], 10).is_empty());
+    }
+
+    #[test]
+    fn boxes_bounds_covers_every_box() {
+        assert_eq!(boxes_bounds(&[]), (0, 0, 0, 0));
+        assert_eq!(
+            boxes_bounds(&[(10, 20, 30, 40), (-5, 0, 20, 10)]),
+            (-5, 0, 45, 60)
+        );
+    }
+
+    #[test]
+    fn desk_diagram_puts_the_other_pc_beside_the_shared_edge() {
+        let area = (246, 152, 668, 196);
+        let pad = 18;
+        let screens = [(0, 0, 1920, 1080)];
+        let right = desk_diagram(area, &screens, Edge::Right, pad);
+        let left = desk_diagram(area, &screens, Edge::Left, pad);
+        let top = desk_diagram(area, &screens, Edge::Top, pad);
+        let bottom = desk_diagram(area, &screens, Edge::Bottom, pad);
+        let (sx, sy, sw, sh) = right.screens[0];
+        let (ox, oy, _, oh) = right.other;
+        assert!(ox > sx + sw, "the other PC must be to the right of this PC");
+        assert!(
+            (oy + oh / 2 - (sy + sh / 2)).abs() <= 1,
+            "the other PC is centered on the shared side"
+        );
+        assert!(left.other.0 + left.other.2 < left.screens[0].0);
+        assert!(top.other.1 + top.other.3 < top.screens[0].1);
+        assert!(bottom.other.1 > bottom.screens[0].1 + bottom.screens[0].3);
+        assert!(
+            (top.other.0 + top.other.2 / 2 - (top.screens[0].0 + top.screens[0].2 / 2)).abs() <= 1
+        );
+        // Everything stays inside the panel with the pad margin.
+        for diagram in [&right, &left, &top, &bottom] {
+            for &(x, y, w, h) in diagram
+                .screens
+                .iter()
+                .chain(std::iter::once(&diagram.other))
+            {
+                assert!(x >= area.0 + pad - 1 && y >= area.1 + pad - 1, "{x},{y}");
+                assert!(x + w <= area.0 + area.2 - pad + 1, "{x}+{w}");
+                assert!(y + h <= area.1 + area.3 - pad + 1, "{y}+{h}");
+                assert!(w >= 1 && h >= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn desk_diagram_keeps_multiple_monitors_as_one_desktop() {
+        let area = (246, 152, 668, 196);
+        let pad = 18;
+        let screens = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        let diagram = desk_diagram(area, &screens, Edge::Right, pad);
+        assert_eq!(diagram.screens.len(), 2);
+        let (ax, ay, aw, ah) = diagram.screens[0];
+        let (bx, by, bw, bh) = diagram.screens[1];
+        assert!(ax < bx, "monitors keep their left-to-right order");
+        assert_eq!(ay, by);
+        assert_eq!(ah, bh);
+        assert!(bx >= ax + aw - 1);
+        // The other PC sits beside the whole desktop, not beside the first monitor.
+        assert!(diagram.other.0 > bx + bw);
+        // Without display information the diagram still shows one screen and the other PC.
+        let fallback = desk_diagram(area, &[], Edge::Left, pad);
+        assert_eq!(fallback.screens.len(), 1);
+        assert!(fallback.other.0 + fallback.other.2 < fallback.screens[0].0);
+    }
+
+    #[test]
+    fn nearest_edge_follows_the_side_the_pointer_is_on() {
+        // This PC's screens in the diagram, 284 x 160 at (288, 170).
+        let block = (288, 170, 284, 160);
+        let (cx, cy) = (288 + 142, 170 + 80);
+        let right_tile = (cx + 150, cy);
+        let left_tile = (cx - 150, cy);
+        let top_tile = (cx, cy - 150);
+        let bottom_tile = (cx, cy + 150);
+        // A pointer in the band beside or above/below this PC's screens picks that side.
+        assert_eq!(nearest_edge(block, right_tile, (cx + 300, cy)), Edge::Right);
+        assert_eq!(nearest_edge(block, right_tile, (cx - 300, cy)), Edge::Left);
+        assert_eq!(nearest_edge(block, right_tile, (cx, cy - 200)), Edge::Top);
+        assert_eq!(
+            nearest_edge(block, right_tile, (cx, cy + 200)),
+            Edge::Bottom
+        );
+        // Dragging the resting screen straight up, down, left or right picks that side, also
+        // when the screen rests beside this PC and the pointer stays in a corner region.
+        assert_eq!(
+            nearest_edge(block, right_tile, (cx + 150, cy - 140)),
+            Edge::Top
+        );
+        assert_eq!(
+            nearest_edge(block, right_tile, (cx + 150, cy + 140)),
+            Edge::Bottom
+        );
+        assert_eq!(
+            nearest_edge(block, left_tile, (cx - 150, cy - 140)),
+            Edge::Top
+        );
+        assert_eq!(
+            nearest_edge(block, left_tile, (cx - 150, cy + 140)),
+            Edge::Bottom
+        );
+        assert_eq!(
+            nearest_edge(block, top_tile, (cx + 150, cy - 150)),
+            Edge::Right
+        );
+        assert_eq!(
+            nearest_edge(block, top_tile, (cx - 150, cy - 150)),
+            Edge::Left
+        );
+        assert_eq!(
+            nearest_edge(block, bottom_tile, (cx + 150, cy + 150)),
+            Edge::Right
+        );
+        // Dropping the screen at its resting place keeps its side for every edge.
+        assert_eq!(nearest_edge(block, right_tile, right_tile), Edge::Right);
+        assert_eq!(nearest_edge(block, left_tile, left_tile), Edge::Left);
+        assert_eq!(nearest_edge(block, top_tile, top_tile), Edge::Top);
+        assert_eq!(nearest_edge(block, bottom_tile, bottom_tile), Edge::Bottom);
+        // Over this PC's screens the side with the largest offset from the center wins.
+        assert_eq!(nearest_edge(block, right_tile, (cx + 100, cy)), Edge::Right);
+        assert_eq!(nearest_edge(block, right_tile, (cx - 100, cy)), Edge::Left);
+        assert_eq!(nearest_edge(block, right_tile, (cx, cy - 60)), Edge::Top);
+        assert_eq!(nearest_edge(block, right_tile, (cx, cy + 60)), Edge::Bottom);
+        assert_eq!(nearest_edge(block, right_tile, (cx, cy)), Edge::Right);
+        // An empty block still gives a side and never panics.
+        assert_eq!(nearest_edge((0, 0, 0, 0), (0, 0), (0, 0)), Edge::Right);
+    }
+
+    #[test]
+    fn desk_diagram_handles_negative_monitor_coordinates_and_mixed_sizes() {
+        let area = (246, 152, 668, 194);
+        let pad = 18;
+        // A main 1920 x 1080 screen with a smaller 1280 x 1024 screen to its left, as Windows
+        // reports it with negative virtual-desktop coordinates.
+        let screens = [(0, 0, 1920, 1080), (-1280, 0, 1280, 1024)];
+        let diagram = desk_diagram(area, &screens, Edge::Left, pad);
+        assert_eq!(diagram.screens.len(), 2);
+        let (main, side) = (diagram.screens[0], diagram.screens[1]);
+        // The second monitor ends at the left edge of the main one (within rounding) and is
+        // shorter than it, with the tops aligned.
+        assert!(side.0 < main.0);
+        assert!((side.0 + side.2 - main.0).abs() <= 2, "{side:?} {main:?}");
+        assert!(side.3 < main.3);
+        assert_eq!(side.1, main.1);
+        // The other PC sits left of the whole desktop, beside the leftmost monitor edge.
+        assert!(diagram.other.0 + diagram.other.2 < side.0);
+        for tile in [main, side, diagram.other] {
+            assert!(tile.0 >= area.0 + pad - 1 && tile.1 >= area.1 + pad - 1);
+            assert!(tile.0 + tile.2 <= area.0 + area.2 - pad + 1);
+            assert!(tile.1 + tile.3 <= area.1 + area.3 - pad + 1);
+        }
+    }
+
+    #[test]
     fn barrier_edge_is_only_the_outer_pixels() {
         let single = [DisplayRect::new(0, 0, 1920, 1080)];
         assert!(at_barrier_edge(&single, (0, 500), Edge::Left));
@@ -1605,6 +2024,29 @@ mod tests {
         assert!(at_barrier_edge(&stacked, (0, 1500), Edge::Left));
         assert!(!at_barrier_edge(&stacked, (500, 1080), Edge::Top));
         assert!(!at_barrier_edge(&stacked, (500, 1079), Edge::Bottom));
+    }
+
+    #[test]
+    fn handover_grace_ignores_motion_toward_the_edge_right_after_return() {
+        assert!(!in_handover_grace(None));
+        assert!(in_handover_grace(Some(Duration::ZERO)));
+        assert!(in_handover_grace(Some(
+            HANDOVER_GRACE - Duration::from_millis(1)
+        )));
+        assert!(!in_handover_grace(Some(HANDOVER_GRACE)));
+        assert!(!in_handover_grace(Some(Duration::from_secs(1))));
+        // Where the cursor is placed on return and whether a push past that point still crosses
+        // the edge once the grace period is over.
+        let displays = one_display();
+        let point = return_point(&displays, (1920, 400), Edge::Right);
+        assert_eq!(point, (1917, 400));
+        let clamped = clamp_to_display(&displays, (1921, 400));
+        assert_eq!(clamped, (1919, 400));
+        assert_eq!(
+            crossed_edge(clamped, (1922, 400), &displays),
+            Some(Edge::Right),
+            "a push that keeps going past the edge still crosses after the grace"
+        );
     }
 
     /// A maximum-size clipboard message must pass through a real encrypted connection: one

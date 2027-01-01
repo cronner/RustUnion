@@ -12,7 +12,8 @@ use crate::app_ui::{
     AppState, DeskRole, Focus, HostPhase, Page, SettingsTab, Target, ToggleId, VISIBLE_SOURCE_ROWS,
     desk_status_summary, remote_status_summary,
 };
-use crate::desk::Edge;
+use crate::approval::PendingApproval;
+use crate::desk::{Edge, boxes_bounds, desk_diagram, nearest_edge};
 use crate::displays::fit_layout;
 use crate::host::SourceKind;
 use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES};
@@ -78,7 +79,7 @@ fn share_code_refresh_rect(l: Layout) -> RECT {
 }
 
 fn desk_code_refresh_rect(l: Layout) -> RECT {
-    l.rect((806, 272, 108, 26))
+    l.rect((806, 458, 108, 26))
 }
 
 fn settings_tab_rect(l: Layout, index: usize) -> RECT {
@@ -149,23 +150,28 @@ const DESK_EDGE_CHOICES: [(&str, Edge); 4] = [
 ];
 
 fn desk_share_card(l: Layout) -> RECT {
-    l.rect((228, 96, 704, 300))
+    l.rect((228, 96, 704, 478))
 }
 
 fn desk_connect_card(l: Layout) -> RECT {
     l.rect((228, 96, 704, 250))
 }
 
+/// Screen layout diagram on the Share input page: this PC's screens and the Other PC screen.
+const DESK_DIAGRAM: (i32, i32, i32, i32) = (246, 152, 668, 194);
+/// Margin between the diagram panel and the screens inside it.
+const DESK_DIAGRAM_PAD: i32 = 18;
+
 fn desk_edge_rect(l: Layout, index: usize) -> RECT {
-    l.rect((246 + index as i32 * 92, 196, 84, 36))
+    l.rect((246 + index as i32 * 92, 374, 84, 32))
 }
 
 fn desk_share_button_rect(l: Layout) -> RECT {
-    l.rect((778, 196, 136, 36))
+    l.rect((778, 414, 136, 36))
 }
 
 fn desk_allow_row_rect(l: Layout) -> RECT {
-    l.rect((240, 312, 668, 46))
+    l.rect((240, 492, 668, 46))
 }
 
 fn desk_address_field_rect(l: Layout) -> RECT {
@@ -182,6 +188,21 @@ fn desk_code_field_rect(l: Layout) -> RECT {
 
 fn desk_connect_button_rect(l: Layout) -> RECT {
     l.rect((798, 196, 116, 40))
+}
+
+/// Modal prompt for an incoming connection that waits for the user's approval.
+const APPROVAL_CARD: (i32, i32, i32, i32) = (256, 182, 448, 270);
+
+fn approval_card(l: Layout) -> RECT {
+    l.rect(APPROVAL_CARD)
+}
+
+fn approval_deny_rect(l: Layout) -> RECT {
+    l.rect((288, 392, 180, 40))
+}
+
+fn approval_approve_rect(l: Layout) -> RECT {
+    l.rect((492, 392, 180, 40))
 }
 
 fn desk_settings_row_rect(l: Layout) -> RECT {
@@ -212,9 +233,111 @@ fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
     .collect()
 }
 
+/// Fitted physical rectangles of this PC's screens and the Other PC screen for `edge`.
+fn desk_diagram_px(state: &AppState, l: Layout, edge: Edge) -> (Vec<RECT>, RECT) {
+    let screens: Vec<(i32, i32, i32, i32)> = state
+        .displays
+        .iter()
+        .map(|display| (display.x, display.y, display.width, display.height))
+        .collect();
+    let diagram = desk_diagram(DESK_DIAGRAM, &screens, edge, DESK_DIAGRAM_PAD);
+    let tiles = diagram
+        .screens
+        .into_iter()
+        .map(|tile| l.rect(tile))
+        .collect();
+    (tiles, l.rect(diagram.other))
+}
+
+/// A rectangle as `(left, top, width, height)`.
+fn rect_tuple(rect: RECT) -> (i32, i32, i32, i32) {
+    (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
+}
+
+/// A bar `thickness` pixels thick along `edge` of `rect`, inside the rectangle.
+fn edge_bar(rect: RECT, edge: Edge, thickness: i32) -> RECT {
+    match edge {
+        Edge::Left => RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + thickness,
+            bottom: rect.bottom,
+        },
+        Edge::Right => RECT {
+            left: rect.right - thickness,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        Edge::Top => RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + thickness,
+        },
+        Edge::Bottom => RECT {
+            left: rect.left,
+            top: rect.bottom - thickness,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+    }
+}
+
+/// The Other PC screen in the diagram: follows the pointer while it is dragged, otherwise it
+/// sits beside this PC at the chosen edge.
+pub(crate) fn desk_other_rect(state: &AppState, l: Layout) -> RECT {
+    if let Some(drag) = &state.desk_drag {
+        let (_, tile) = desk_diagram_px(state, l, drag.origin);
+        let width = tile.right - tile.left;
+        let height = tile.bottom - tile.top;
+        let panel = l.rect(DESK_DIAGRAM);
+        let left =
+            (drag.pointer.0 - drag.grab.0).clamp(panel.left, (panel.right - width).max(panel.left));
+        let top =
+            (drag.pointer.1 - drag.grab.1).clamp(panel.top, (panel.bottom - height).max(panel.top));
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    } else {
+        desk_diagram_px(state, l, state.desk.edge).1
+    }
+}
+
+/// The edge the dragged Other PC screen snaps to for a pointer at `pointer` in client pixels,
+/// or `None` when no drag is in progress. This PC's screens stay in the layout they had when
+/// the drag began, so the snap side does not move under the pointer; `from` is the center of
+/// the Other PC screen at its resting place in that same layout.
+pub(crate) fn desk_drag_candidate(state: &AppState, pointer: (i32, i32)) -> Option<Edge> {
+    let drag = state.desk_drag?;
+    let l = Layout::new(state.dpi);
+    let (tiles, resting) = desk_diagram_px(state, l, drag.origin);
+    let boxes: Vec<(i32, i32, i32, i32)> = tiles.iter().map(|tile| rect_tuple(*tile)).collect();
+    let from = (
+        (resting.left + resting.right) / 2,
+        (resting.top + resting.bottom) / 2,
+    );
+    Some(nearest_edge(boxes_bounds(&boxes), from, pointer))
+}
+
 /// All clickable rectangles on the current page, in paint order.
 pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
     let l = Layout::new(state.dpi);
+    // The approval prompt is modal: while it is open nothing else on the page can be clicked.
+    if state.pending_approval.is_some() {
+        return vec![
+            (approval_approve_rect(l), Target::ApprovalApprove),
+            (approval_deny_rect(l), Target::ApprovalDeny),
+        ];
+    }
     let mut out = Vec::new();
     for page in Page::ALL {
         out.push((nav_rect(l, page), Target::Nav(page)));
@@ -245,6 +368,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             for index in 0..DESK_EDGE_CHOICES.len() {
                 out.push((desk_edge_rect(l, index), Target::SegmentDeskEdge(index)));
             }
+            out.push((desk_other_rect(state, l), Target::DeskOtherScreen));
             out.push((desk_share_button_rect(l), Target::DeskShareToggle));
             out.push((desk_code_refresh_rect(l), Target::RefreshCode));
             out.push((
@@ -1890,6 +2014,87 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
 
 // ───────────────────────────── Share input page ─────────────────────────────
 
+/// Paints the screen layout diagram: this PC's monitors as one desktop with the Other PC
+/// screen beside it at the chosen edge, or under the pointer while it is dragged.
+fn paint_desk_diagram(hdc: HDC, state: &AppState, l: Layout) {
+    let panel = l.rect(DESK_DIAGRAM);
+    fill_round_border(hdc, panel, l.px(10), INPUT_BG, INPUT_BORDER, l.px(1).max(1));
+    let origin = state
+        .desk_drag
+        .map(|drag| drag.origin)
+        .unwrap_or(state.desk.edge);
+    let (tiles, _) = desk_diagram_px(state, l, origin);
+    let other = desk_other_rect(state, l);
+    let dragging = state.desk_drag.is_some();
+    if let Some(drag) = &state.desk_drag {
+        // The side the Other PC screen snaps to if the button is released now.
+        let boxes: Vec<(i32, i32, i32, i32)> = tiles.iter().map(|tile| rect_tuple(*tile)).collect();
+        let (bx, by, bw, bh) = boxes_bounds(&boxes);
+        let block = RECT {
+            left: bx,
+            top: by,
+            right: bx + bw,
+            bottom: by + bh,
+        };
+        let snap = edge_bar(block, drag.candidate, l.px(4).max(2));
+        fill_round(hdc, snap, l.px(2), ACCENT);
+    }
+    // This PC's monitors; the main display carries the label.
+    let label_index = state
+        .displays
+        .iter()
+        .position(|display| display.primary)
+        .unwrap_or(0)
+        .min(tiles.len().saturating_sub(1));
+    for (index, tile) in tiles.iter().copied().enumerate() {
+        fill_round_border(
+            hdc,
+            tile,
+            l.px(6),
+            rgb(30, 43, 60),
+            CARD_BORDER_HOVER,
+            l.px(1).max(1),
+        );
+        if index == label_index {
+            draw_text(
+                hdc,
+                l,
+                "This PC",
+                11,
+                600,
+                SEGOE,
+                TEXT_SECONDARY,
+                tile,
+                DT_CENTERED,
+            );
+        }
+    }
+    // The Other PC screen, which can be dragged to another side.
+    let hover = state.hot == Some(Target::DeskOtherScreen);
+    let fill = if dragging || hover {
+        ROW_SELECTED
+    } else {
+        rgb(33, 48, 67)
+    };
+    let border = if dragging || hover {
+        ACCENT_HOVER
+    } else {
+        ACCENT
+    };
+    fill_round_border(hdc, other, l.px(6), fill, border, l.px(2).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Other PC",
+        11,
+        700,
+        SEGOE,
+        TEXT_PRIMARY,
+        other,
+        DT_CENTERED,
+    );
+}
+
 fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
     let live = state.desk_snapshot();
     let running = state.desk_running();
@@ -1901,25 +2106,30 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "When the pointer leaves at the chosen edge, the other PC takes over the mouse and keyboard.",
+        "Drag the Other PC screen to the side of this PC where it sits.",
         12,
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 114, 660, 18)),
+        l.rect((246, 110, 660, 18)),
         DT_SINGLE,
     );
     draw_text(
         hdc,
         l,
-        "Copied text is shared both ways; drag a window over the edge to send it.",
+        "The pointer leaves at that edge; copied text is shared both ways and windows can be dragged over.",
         12,
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 134, 660, 18)),
+        l.rect((246, 130, 660, 18)),
         DT_SINGLE,
     );
+    paint_desk_diagram(hdc, state, l);
+    let shown_edge = state
+        .desk_drag
+        .map(|drag| drag.candidate)
+        .unwrap_or(state.desk.edge);
     draw_text(
         hdc,
         l,
@@ -1928,7 +2138,7 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((246, 170, 300, 16)),
+        l.rect((246, 354, 300, 16)),
         DT_SINGLE,
     );
     for (index, (label, edge)) in DESK_EDGE_CHOICES.iter().enumerate() {
@@ -1938,7 +2148,7 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
             l,
             desk_edge_rect(l, index),
             label,
-            state.desk.edge == *edge,
+            shown_edge == *edge,
             Target::SegmentDeskEdge(index),
         );
     }
@@ -1993,7 +2203,7 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         if host_active { ACCENT } else { TEXT_SECONDARY },
-        l.rect((246, 250, 660, 20)),
+        l.rect((246, 420, 520, 20)),
         DT_SINGLE,
     );
     draw_text(
@@ -2004,7 +2214,7 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
         400,
         CONSOLAS,
         TEXT_MUTED,
-        l.rect((246, 276, 550, 18)),
+        l.rect((246, 464, 550, 18)),
         DT_SINGLE,
     );
     let refresh_target = Target::RefreshCode;
@@ -2039,7 +2249,7 @@ fn paint_share_input(hdc: HDC, state: &AppState, l: Layout) {
         400,
         SEGOE,
         TEXT_MUTED,
-        l.rect((246, 368, 660, 18)),
+        l.rect((246, 546, 660, 18)),
         DT_SINGLE,
     );
 }
@@ -2793,6 +3003,88 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
     );
 }
 
+// ───────────────────────────── approval prompt ─────────────────────────────
+
+/// Paints the modal prompt for an incoming viewer or Use input connection over the page.
+fn paint_approval(hdc: HDC, state: &AppState, l: Layout, pending: &PendingApproval) {
+    let card = approval_card(l);
+    fill_round_border(hdc, card, l.px(14), CARD_BG, ACCENT, l.px(2).max(1));
+    let name = crate::winutil::truncate_utf8(&pending.name, 40);
+    draw_text(
+        hdc,
+        l,
+        &pending.kind.question(name),
+        16,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        RECT {
+            left: card.left + l.px(24),
+            top: card.top + l.px(22),
+            right: card.right - l.px(24),
+            bottom: card.top + l.px(76),
+        },
+        DT_WRAP,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Check that this code matches the one on the other PC:",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((280, 264, 400, 18)),
+        DT_SINGLE,
+    );
+    let code_box = l.rect((280, 290, 400, 62));
+    fill_round_border(
+        hdc,
+        code_box,
+        l.px(10),
+        INPUT_BG,
+        INPUT_BORDER,
+        l.px(1).max(1),
+    );
+    draw_text(
+        hdc,
+        l,
+        &pending.code,
+        30,
+        700,
+        CONSOLAS,
+        ACCENT,
+        code_box,
+        DT_CENTERED,
+    );
+    let deny = approval_deny_rect(l);
+    let deny_hover = state.hot == Some(Target::ApprovalDeny);
+    let deny_pressed = deny_hover && state.pressed == Some(Target::ApprovalDeny);
+    paint_button(
+        hdc,
+        l,
+        deny,
+        "Deny",
+        ButtonKind::Secondary,
+        deny_hover,
+        deny_pressed,
+    );
+    paint_focus_ring(hdc, l, state, Target::ApprovalDeny, deny, l.px(8));
+    let approve = approval_approve_rect(l);
+    let approve_hover = state.hot == Some(Target::ApprovalApprove);
+    let approve_pressed = approve_hover && state.pressed == Some(Target::ApprovalApprove);
+    paint_button(
+        hdc,
+        l,
+        approve,
+        "Approve",
+        ButtonKind::Primary,
+        approve_hover,
+        approve_pressed,
+    );
+    paint_focus_ring(hdc, l, state, Target::ApprovalApprove, approve, l.px(8));
+}
+
 /// Paints the whole app window for `state`.
 pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
     let l = Layout::new(state.dpi);
@@ -2819,4 +3111,7 @@ pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
         Page::Settings => paint_settings(hdc, state, l),
     }
     paint_footer(hdc, state, l);
+    if let Some(pending) = &state.pending_approval {
+        paint_approval(hdc, state, l, pending);
+    }
 }

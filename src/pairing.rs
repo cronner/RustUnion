@@ -88,6 +88,15 @@ pub fn generate_code() -> Result<String, PairingError> {
     Ok(display_code(&code))
 }
 
+/// Six random digits in two groups of three (for example `482 913`). The host shows the code
+/// on both PCs while the user there approves an incoming connection when the codes match.
+pub fn confirmation_code() -> Result<String, PairingError> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|e| PairingError::Random(e.to_string()))?;
+    let value = u32::from_be_bytes(bytes) % 1_000_000;
+    Ok(format!("{:03} {:03}", value / 1_000, value % 1_000))
+}
+
 /// Derives the 32-byte Noise pre-shared key from an already normalized code.
 pub fn psk_from_normalized(canonical: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -185,6 +194,21 @@ mod tests {
         let canonical = normalize_code(&a).unwrap();
         assert_eq!(canonical.len(), 16);
         assert_eq!(display_code(&canonical), a);
+    }
+
+    #[test]
+    fn confirmation_codes_are_six_digits_in_two_groups() {
+        for _ in 0..20 {
+            let code = confirmation_code().unwrap();
+            assert_eq!(code.len(), 7, "{code}");
+            assert_eq!(code.as_bytes()[3], b' ', "{code}");
+            assert!(
+                code.chars()
+                    .enumerate()
+                    .all(|(i, c)| i == 3 || c.is_ascii_digit()),
+                "{code}"
+            );
+        }
     }
 
     #[test]

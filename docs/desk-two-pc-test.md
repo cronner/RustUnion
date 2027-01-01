@@ -77,9 +77,27 @@ at 150% scaling, other PC at 100%) edge crossing with the physical mouse worked,
 pointer was much too fast on the other PC. That report is the reason for the protocol-version
 3 pointer fix (logical pixels and absolute placement on the receiving PC).
 
+**User report after 2026.12.5 (not yet re-tested):** the mouse locked on both PCs in desk
+mode. The capture of the DeskUnion log showed control bouncing back and forth at the
+barrier edge. RustUnion now has the same handover grace after a return as DeskUnion (300 ms,
+`desk::HANDOVER_GRACE`) and puts the cursor back inside the edge when the session ends while
+the other PC has control.
+
+**User report after 2026.12.5 (remote desktop, 2026-12-31, not yet re-tested):** the shared
+app window or screen was shown in the viewer on the other PC, but clicks did nothing in the
+shared app and the pointer in the viewer window jumped around. The sharing PC now brings a
+shared window to the foreground before a remote mouse button press or wheel event (the
+approval prompt brings the RustUnion app window forward and may cover it), waits briefly and
+retries once with an Alt tap if Windows keeps another window in front; the pointer move and
+the click go in one `SendInput` call. Check that a covered window receives remote clicks, and
+look in the sharing PC's host log for the warning `could not bring the shared window to the
+foreground` if a click still goes to the wrong window.
+
 **Still not tested by the developer:** cursor parking/warp/pointer motion/buttons/wheel/keys
 and `SendInput` injection with the protocol-version-3 fix, `Ctrl+Alt+Q`, the barrier-edge
-return, and whether the pointer speed matches across different display scaling and mouse
+return and the handover grace after it, no bounce at the edge when pushing toward it just
+after a return, the cursor being back inside the edge when the session ends during remote
+control, and whether the pointer speed matches across different display scaling and mouse
 settings; window handoff; clipboard sync through the real Windows clipboard; keyboard/mouse
 input into the host through the viewer; closing the viewer with the title-bar X or
 `Ctrl+Alt+Q` (it was closed with `WM_CLOSE`); hardware H.264 decoding in the viewer; CLI
@@ -98,6 +116,13 @@ pointer-speed fix (desk protocol version 3: logical pixels and absolute pointer 
 the receiving PC), minimize to the notification area and **Start with Windows** in the
 notification area. The pointer-speed fix is a response to the 2026.12.4 test where the
 pointer was much too fast after crossing from the 150% sharing PC to the 100% PC.
+
+**Changes in 2027.1.0, not yet tested on two PCs:** the approval code shown on both PCs with
+**Approve**/**Deny** (remote desktop and **Use input**), the screen layout diagram on the
+**Share input** page, a covered shared window coming to the front before remote clicks and
+wheel events (with the short wait, the Alt-tap retry, the warning in the host log and the
+pointer move and click in one `SendInput` call), and the desk-mode edge bounce fix (300 ms
+handover grace, cursor put back inside the edge when a session ends during remote control).
 
 ## Before you start
 
@@ -121,16 +146,22 @@ pointer was much too fast after crossing from the 150% sharing PC to the 100% PC
 
 ## Set it up
 
-1. Sharing PC (the one with the physical mouse and keyboard): open **Share input**, choose
-   the edge where the other PC sits (for example **Right** if the other PC is to the right),
-   and click **Share**. The card shows `Listening on 0.0.0.0:4260; waiting for the other PC.`
+1. Sharing PC (the one with the physical mouse and keyboard): open **Share input**. The
+   layout diagram shows **This PC** (your monitors from the real Windows arrangement) and
+   **Other PC**. Drag **Other PC** to the side where it sits (for example to the right of
+   **This PC**), or click **Right**; then click **Share**. While dragging, the tile follows
+   the pointer and the side it will snap to is marked. The card shows `Listening on
+   0.0.0.0:4260; waiting for the other PC.`
    and the 16-character pairing code (four groups, for example `ABCD-EFGH-IJKL-MNOP`).
    Note this PC's address, for example `192.168.1.20`.
    Command line: `rustunion.exe desk share --edge right`.
 2. Other PC: open **Use input** and click **Find** next to the address: the sharing PC's
    address is filled in and the footer shows its name, address and edge (click **Find** again
-   to step through several PCs). Enter the pairing code and click **Connect**. The status
-   shows the connected PC. Command line: `rustunion.exe discover` lists the sharing PC, and
+   to step through several PCs). Enter the pairing code and click **Connect**. The sharing PC
+   now shows a prompt with this PC's name and a six-digit code, and the Use input status
+   line shows `Waiting for approval on the other PC. Code: ...`. Click **Approve** on the
+   sharing PC when the codes match; the status then shows the connected PC. Command line:
+   `rustunion.exe discover` lists the sharing PC, and
    `rustunion.exe desk connect --code CODE` finds the only sharing PC on the local network
    by itself (or pass the address: `rustunion.exe desk connect 192.168.1.20:4260 --code
    CODE`).
@@ -147,7 +178,7 @@ On the sharing PC:
 - [ ] Move the pointer on the other PC at a normal pace and across the screen: the speed
       matches the sharing PC's pointer (also when the PCs have different display scaling, for
       example 150% and 100%, or different Windows pointer-speed settings). Small slow moves
-      are smooth and do not jump. Both PCs must run the same build (desk protocol version 3).
+      are smooth and do not jump. Both PCs must run the same build (desk protocol version 4).
 - [ ] Click, double-click, right-click and drag on the other PC.
 - [ ] Use the wheel (and a tilt wheel or horizontal wheel, if the mouse has one).
 - [ ] Type on the other PC: letters, capital letters, symbols, `Enter`, `Tab`, `Backspace`,
@@ -164,6 +195,19 @@ On the sharing PC:
 - [ ] Press `Caps Lock` once while the other PC has control: both PCs agree on its state after
       control returns, and no key stays held.
 
+## Check the screen layout diagram
+
+- [ ] On the sharing PC, open **Share input** with sharing stopped: **This PC** shows the
+      real monitor arrangement (for two monitors side by side, two tiles as one desktop)
+      and **Other PC** sits beside it at the chosen edge.
+- [ ] Drag **Other PC** toward each side of **This PC**: the tile follows the pointer, the
+      bar on the matching side of **This PC** and the matching **Left** / **Right** / **Top**
+      / **Bottom** button light up, and on release the edge is set and the diagram redraws
+      with the Other PC on that side.
+- [ ] Start a drag and press `Esc`: the drag is cancelled and the edge stays as it was.
+- [ ] Start **Share**, then try to drag **Other PC** or click an edge button: the footer says
+      `Stop Share input before changing the edge.` and the edge stays.
+
 ## Check the pairing code and Settings
 
 - [ ] On the sharing PC, open **Share** (and **Share input**): the pairing code has 16
@@ -179,6 +223,34 @@ On the sharing PC:
       desktop**; the **Mouse & keyboard** tab has only **Allow another PC** and the notes.
 - [ ] An older 24-character code in `host-code.txt` or typed on **Connect** / **Use input**
       still connects (backward compatibility).
+
+## Check connection approval
+
+- [ ] With **Share input** running on the sharing PC, click **Connect** on the other PC's
+      **Use input** page with the right pairing code: the sharing PC's app window comes
+      forward with a prompt `Allow "<name>" to use this PC's mouse and keyboard?` and a
+      six-digit code such as `482 913`. The Use input page shows `Waiting for approval on the
+      other PC. Code: ...` with the same code.
+- [ ] Click **Deny** on the sharing PC: the prompt closes, nothing connects, and Use input
+      shows `Stopped: The other PC declined the connection.` and stops (it does not retry).
+- [ ] Click **Connect** again and click **Approve** when the codes match: Use input shows
+      `Connected to "<name>".` and the session works as before.
+- [ ] Press `Esc` while the prompt is open: the connection is denied, as with **Deny**.
+- [ ] With the prompt open, `Tab` moves between **Approve** and **Deny**, Space or Enter
+      activates the focused button, and the rest of the window cannot be clicked.
+- [ ] Minimize the app to the notification area, then click **Connect** on the other PC: the
+      app window comes back with the prompt.
+- [ ] On the **Connect** page, click **Connect** with the right pairing code: the viewer
+      window's title bar shows `waiting for approval — code ...`, and the sharing PC shows
+      `Allow "<name>" to view and control this PC?` with the same code. **Approve** starts
+      the stream; **Deny** leaves the viewer window open with `The other PC declined the
+      connection.` in its title and it does not reconnect (close the window yourself).
+- [ ] Enter a wrong pairing code on **Connect** or **Use input**: the connection is refused
+      as before and no prompt appears on the sharing PC.
+- [ ] With the viewer connected to a shared **window** that another window covers on the
+      sharing PC (for example the RustUnion app window), click in the viewer on the shared
+      window: the shared window comes to the front on the sharing PC and the click lands in
+      it. The same with the mouse wheel.
 
 ## Check the notification area and Start with Windows
 
@@ -205,14 +277,14 @@ On the sharing PC:
 
 ## Check the installer
 
-- [ ] Run `rustunion-2026.12.5-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.0-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
 - [ ] With the **Start with Windows** task selected, `RustUnionHost` under
       `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
       `rustunion.exe --tray`.
-- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2026.12.5`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.0`.
 - [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
       removed, `RustUnionHost` is removed when it pointed to the installed copy, and
       `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
@@ -258,6 +330,7 @@ While both PCs show connected (control can be on either PC):
 | `waiting for the other PC` never changes | Address and port 4260, the firewall rule on the sharing PC, and that both PCs are on the same network. |
 | **Find** finds no PC, or `desk connect` without an address reports none | UDP 4260 must be allowed on the sharing PC (Windows Firewall, Private network); the sharing PC must be sharing input (**Share input → Share**) with **Allow another PC on the network** on (or `--bind 0.0.0.0`); both PCs must be on the same network and not on guest Wi-Fi or VLAN isolation. Typing the address always works. |
 | Pairing or handshake errors | The pairing code must be identical on both PCs; copy it from the sharing PC. |
+| The other PC waits for approval and no prompt appears | The prompt shows in the app window on the sharing PC, which comes forward when the request arrives. The command-line `host` and `desk share` accept connections without a prompt. |
 | The pointer crosses the edge, but nothing happens | Some security tools block Windows hooks. Close games and overlays and start RustUnion normally. |
 | The pointer is much too fast on the other PC | Both PCs must run the same build with the protocol-version-3 pointer fix; older builds use physical pixels and relative injection. Also check Windows' pointer speed and acceleration settings on the PC with the physical mouse, since the other PC follows the sharing PC's pointer speed. |
 | The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. |

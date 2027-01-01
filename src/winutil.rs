@@ -88,6 +88,128 @@ pub fn system_backend() -> Result<Arc<dyn VideoBackend>, String> {
         .map_err(|e| format!("Windows video backend unavailable: {e}"))
 }
 
+/// How long `force_foreground` waits for Windows to switch the foreground window before it
+/// tries harder, and again after its last try.
+const FOREGROUND_WAIT_STEPS: u32 = 6;
+const FOREGROUND_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Keyboard input for one Alt press or release. Both go in one `SendInput` call so Alt cannot
+/// stay down.
+fn alt_key_input(pressed: bool) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                wScan: 0,
+                dwFlags: if pressed {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_KEYUP
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Joins the input queues of the foreground window's thread and `hwnd`'s thread, raises the
+/// window, and leaves the queues again.
+///
+/// SAFETY: the thread ids come from valid window handles, and the queues are detached again
+/// before returning.
+unsafe fn attach_and_raise(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    // SAFETY: the caller upholds the contract above; failures only leave the window where it
+    // was.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let current = GetCurrentThreadId();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let mut attached_foreground = false;
+        let mut attached_target = false;
+        if foreground_thread != 0 && foreground_thread != current {
+            attached_foreground = AttachThreadInput(current, foreground_thread, true).as_bool();
+        }
+        if target_thread != 0 && target_thread != current && target_thread != foreground_thread {
+            attached_target = AttachThreadInput(current, target_thread, true).as_bool();
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached_target {
+            let _ = AttachThreadInput(current, target_thread, false);
+        }
+        if attached_foreground {
+            let _ = AttachThreadInput(current, foreground_thread, false);
+        }
+    }
+}
+
+/// Waits a short while for `hwnd` to be the foreground window.
+fn wait_for_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    for _ in 0..FOREGROUND_WAIT_STEPS {
+        // SAFETY: GetForegroundWindow only reads the current foreground window.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        std::thread::sleep(FOREGROUND_WAIT_STEP);
+    }
+    // SAFETY: same read as above.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+}
+
+/// Brings `hwnd` to the foreground from a background process and returns whether `hwnd` is the
+/// foreground window afterwards.
+///
+/// The first try joins the input queues of the foreground and target threads around
+/// `SetForegroundWindow` (the usual workaround for Windows' foreground lock). If Windows still
+/// keeps another window in front, the function taps Alt once, which resets that lock, and
+/// tries again. The Alt tap is sent with `SendInput`, so RustUnion's own low-level hooks
+/// ignore it like all injected input.
+pub(crate) fn force_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: all calls only use valid window handles and thread ids; the Alt tap is a
+    // harmless pair of an Alt-down and an Alt-up event in one call, and the join is undone.
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        attach_and_raise(hwnd);
+        if wait_for_foreground(hwnd) {
+            return true;
+        }
+        let alt_tap = [alt_key_input(true), alt_key_input(false)];
+        let sent = SendInput(
+            &alt_tap,
+            std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+        );
+        if sent != alt_tap.len() as u32 {
+            // Windows may have inserted only the Alt-down. Send a separate Alt-up so Alt
+            // cannot stay down.
+            let alt_up = [alt_key_input(false)];
+            let _ = SendInput(
+                &alt_up,
+                std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+            );
+        }
+        attach_and_raise(hwnd);
+        wait_for_foreground(hwnd)
+    }
+}
+
 /// Error kinds that mean the TCP peer went away (used to end a session quietly).
 pub fn is_disconnect_kind(kind: ErrorKind) -> bool {
     matches!(
@@ -241,6 +363,23 @@ mod tests {
         assert_eq!(fit_rect(16, 9, 1280, 720), (0, 0, 1280, 720));
         assert_eq!(fit_rect(16, 9, 1280, 1024), (0, 152, 1280, 720));
         assert_eq!(fit_rect(0, 9, 100, 50), (0, 0, 100, 50));
+    }
+
+    #[test]
+    fn alt_tap_is_alt_down_then_alt_up() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU,
+        };
+        let down = alt_key_input(true);
+        // SAFETY: reading the union field that the function just initialized.
+        let down = unsafe { down.Anonymous.ki };
+        assert_eq!(down.wVk, VK_MENU);
+        assert_eq!(down.dwFlags, KEYBD_EVENT_FLAGS(0));
+        let up = alt_key_input(false);
+        // SAFETY: same field as above.
+        let up = unsafe { up.Anonymous.ki };
+        assert_eq!(up.wVk, VK_MENU);
+        assert_eq!(up.dwFlags, KEYEVENTF_KEYUP);
     }
 
     #[test]

@@ -50,7 +50,8 @@ flowchart LR
   80-bit pairing code (16 characters; older 24-character codes are still accepted). Every
   later message is encrypted and authenticated. H.264 access units
   are split into chunks of at most 60,000 bytes so each fits one Noise message (65,535 bytes).
-  Protocol version 2 adds remote input messages and keepalives.
+  Protocol version 2 adds remote input messages and keepalives; version 3 adds the approval
+  messages (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`) sent before `StreamInfo`.
 - **Backpressure**: a bounded queue holds two encoded frames between the capture thread and the
   network thread. When it is full, whole frames are dropped and a fresh IDR is requested; the
   viewer never receives a frame that references a dropped one. Keyframes are sent at the
@@ -61,14 +62,18 @@ flowchart LR
 - **Viewer display** uses `winit` 0.30 and `softbuffer` 0.4. The decoded BGRA frame is scaled to
   fill the window with its aspect ratio kept. While disconnected, the last frame stays visible
   dimmed with an amber bar across the top and the title bar shows the retry state.
-- **Keepalive and timeout**: both sides send `KeepAlive` every 2 seconds and treat 8 seconds
-  without any message from the peer as a dead connection. A connection that dies silently is
-  therefore noticed in about 8 seconds; a refused connection is noticed at once.
+- **Keepalive and timeout**: once the stream is up, both sides send `KeepAlive` every 2
+  seconds and treat 8 seconds without any message from the peer as a dead connection. A
+  connection that dies silently is therefore noticed in about 8 seconds; a refused connection
+  is noticed at once. Before `StreamInfo` arrives (including while the other PC decides on
+  approval) the viewer sends nothing and the 8-second info deadline does not run; only the
+  host's approval decision ends the wait.
 - **Automatic reconnect**: the windowed viewer retries forever (default) with delays of 0.25,
   0.5, 1, 2, 4 and then 5 seconds. The host keeps the same pairing code across restarts
   (until **New code** is used), so a viewer reconnects by itself after the host PC has been
   turned off and on again. The viewer window stays open, shows the dimmed last frame and
-  reconnects when the host returns.
+  reconnects when the host returns. A denied connection is not retried: the viewer window
+  stays open with `The other PC declined the connection.` in its title until it is closed.
 
 ## Desk mode: shared mouse and keyboard and window handoff
 
@@ -82,7 +87,9 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   (`desk share`, or **Share input → Share** in the app) listens on TCP 4260 with the same Noise
   handshake and pairing code as the streaming host (`host-code.txt`). The other PC connects
   (`desk connect HOST:PORT`, or **Use input → Connect**) and learns from the greeting which
-  edge of the sharing PC the client sits at; its own barrier is the opposite edge. **New
+  edge of the sharing PC the client sits at; its own barrier is the opposite edge. The
+  sharing PC first asks its user to approve the session with a six-digit code (see
+  **Approving an incoming connection** above). **New
   code** on **Share** or **Share input** saves a fresh 16-character code in `host-code.txt`
   and makes both the remote desktop host and a running **Share input** restart with it; enter
   the new code on the other PC. A running **Use input** keeps its session until it stops.
@@ -105,10 +112,17 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   including the outermost inside pixel of the edge (absolute placement keeps the pointer on
   the desktop). When the pointer touches it, the client releases all held keys and buttons,
   sends `Leave` and stops injecting; the sharing PC moves the cursor `2` px back inside the edge where it
-  left. `Ctrl+Alt+Q` on the sharing PC does the same from that side (the Q key is recognised
-  by scan code, so it works on any layout). `Leave` is also sent when `SendInput` is blocked
-  (for example by a higher-privilege window) or when the session ends, and both sides release
-  every key and button they still hold.
+  left. For `300` ms after that, the sharing PC ignores a new crossing (the same handover
+  grace as DeskUnion), so pointer motion that still goes toward the edge does not bounce
+  control straight back to the client. Keep pushing past the edge after the grace to cross.
+  `Ctrl+Alt+Q` on the sharing PC does the same from that side (the Q key is recognised
+  by scan code, so it works on any layout) and starts the same `300` ms grace. `Leave` is
+  also sent when `SendInput` is blocked (for example by a higher-privilege window) or when
+  the session ends, and both sides release every key and button they still hold. When the
+  session ends while the client has control (disconnect, **Stop** or `Ctrl+Alt+Q`), the
+  sharing PC also puts the cursor back `2` px inside the edge instead of leaving it parked
+  in the middle of the display. If the session loop falls behind and a hook event cannot be
+  queued, remote control is released instead of continuing with a missing event.
 - **Copy and paste.** Both PCs share plain text through the desk link while it is connected,
   in both directions and whatever PC has control. Each side remembers the Windows clipboard
   sequence number (`GetClipboardSequenceNumber`) when the session starts, so existing
@@ -222,7 +236,7 @@ A PC that shares does not have to be looked up by IP address:
 
 ## Install on Windows
 
-Download `rustunion-2026.12.5-windows-x64-setup.exe` from the GitHub releases page and run
+Download `rustunion-2027.1.0-windows-x64-setup.exe` from the GitHub releases page and run
 it as a normal user. The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\RustUnion`. It creates a Start menu shortcut and offers two
 unchecked options: a desktop shortcut and **Start RustUnion with Windows in the notification
@@ -235,9 +249,9 @@ The installer is not code-signed, so Windows SmartScreen may show a warning; cho
 **More info → Run anyway**. To install without the wizard:
 
 ```sh
-.\rustunion-2026.12.5-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\rustunion-2027.1.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # Also turn on Start with Windows:
-.\rustunion-2026.12.5-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
+.\rustunion-2027.1.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
 ```
 
 Uninstall **RustUnion** from Windows Settings → Apps (or run `unins000.exe` in the install
@@ -272,7 +286,7 @@ ISCC.exe installer\rustunion.iss
 ```
 
 It reads `target\release\rustunion.exe` and writes
-`dist\rustunion-2026.12.5-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.0-windows-x64-setup.exe`.
 
 ## Saved pairing code, viewer profile and app settings
 
@@ -398,8 +412,13 @@ and demo windows carry the same icon:
   separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
   while it is open.
 - **Share input** (under **MOUSE & KEYBOARD**) — share this PC's mouse, keyboard and copied
-  text: choose the edge where the other PC sits (**Left**, **Right**, **Top**, **Bottom**)
-  and click **Share**; the card shows the desk status (`Listening on 0.0.0.0:4260; waiting
+  text: a screen layout diagram shows this PC's monitors as one desktop (from the real
+  Windows arrangement) with the other PC as a screen tile beside them. Drag the **Other PC**
+  tile to the side of this PC where it sits: **left**, **right**, **above** or **below**.
+  The side it snaps to is marked on the diagram while dragging, **Esc** cancels the drag,
+  and the **Left**, **Right**, **Top**, **Bottom** buttons below the diagram do the same and
+  follow the drag. The edge cannot be changed while **Share input** runs. Click **Share**;
+  the card shows the desk status (`Listening on 0.0.0.0:4260; waiting
   for the other PC.`, connected PC, which PC has control, window handed off/returned), the
   pairing code from `host-code.txt` with **New code**, and **Allow another PC on the
   network** (on:
@@ -411,8 +430,9 @@ and demo windows carry the same icon:
 - **Use input** (under **MOUSE & KEYBOARD**) — use another PC's mouse, keyboard and copied
   text: address field with a **Find** button that fills in a sharing PC found on the local
   network, pairing code field (empty uses the saved code) and **Connect** / **Stop**; the
-  status line shows connecting, connected, control on either PC, or retrying. While
-  connected, the Share input page says to stop it first.
+  status line shows connecting, waiting for approval with the code, connected, control on
+  either PC, stopped after a denial, or retrying. While connected, the Share input page
+  says to stop it first.
 - **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
   sizes, main display marked). Click a display tile to make it the shared source, then use
   **Share this display** / **Stop sharing**.
@@ -431,6 +451,20 @@ and demo windows carry the same icon:
     with Windows, and that **New code** is on **Share** or **Share input**. The same switch
     is on **Share input**. A settings file without `desk_allow_lan` starts it equal to
     `allow_lan`, so LAN-off installs keep desk sharing on loopback.
+
+**Approving an incoming connection:** when another PC presses **Connect** (remote desktop)
+or **Use input → Connect**, the app window comes forward (also from the notification area)
+and shows a prompt over the current page: the other PC's name, the question and a six-digit
+code such as `482 913`. The connecting PC shows the same code (in the viewer window's title
+bar for **Connect**, in the Use input status line `Waiting for approval on the other PC.
+Code: ...` for **Use input**). Click **Approve** when the codes match; **Deny**, `Esc` or
+closing the app rejects the connection, and the connecting PC stops instead of retrying (the
+viewer window stays open with `The other PC declined the connection.` in its title until it
+is closed; **Use input** shows `Stopped: The other PC declined the connection.`).
+While the prompt is open it blocks the rest of the window; Space or Enter activates the
+focused **Approve** button and Tab moves between **Approve** and **Deny**. The pairing code
+is still required for the encrypted handshake, so a wrong code never reaches the prompt.
+The command-line `host` and `desk share` accept connections without asking.
 
 The remote desktop pages (**Share**, **Connect**, **Displays**) and the mouse & keyboard
 pages (**Share input**, **Use input**) are separate tasks. Starting or stopping the screen
@@ -497,6 +531,21 @@ released, so dragging the captured window itself does not shift the coordinate m
 the pointer. A monitor target uses the monitor rectangle from the start of the session, so a
 window dragged to the edge of the captured monitor stops at that edge.
 
+For a window target, a remote mouse button press or wheel event first brings the shared
+window to the foreground (and restores it if it is minimized) when another window is in front
+of it on the host. A window is captured even while another window covers it, and the
+approval prompt brings the RustUnion app window forward on the sharing PC, so without this
+step the pointer can move over the shared window in the stream while the click goes to the
+window in front. After the raise the host waits briefly for Windows to switch the foreground
+window; if another window stays in front, the host taps Alt once (which resets Windows'
+foreground lock) and raises the shared window again. The Alt tap goes to whichever window is
+in front first, so a covering window with a menu bar can briefly enter menu mode. If that
+also fails, the host log shows one warning for the session and waits 1 s before it tries to
+raise again. The pointer move and the button or wheel event go in one
+`SendInput` call, so local mouse movement on the host cannot come between placing the pointer
+and the click. A monitor target does not change the host's windows. Keyboard input goes to
+the host's foreground window, so click the shared window once if it is behind another window.
+
 When the viewer window loses focus it sends `InputReset`, and the host releases every key and
 button it believes is held. The host also releases everything when a session ends or the viewer
 vanishes, so a disconnect cannot leave a modifier stuck on the host.
@@ -545,7 +594,9 @@ Input mapping details and limits:
 | `--code <code>` | saved code | Use this pairing code for this run without changing the saved code |
 
 Without `--window` and `--id`, the host shares the primary display (`monitor:0`). Without
-`--code`, it loads or creates the pairing code in `host-code.txt`.
+`--code`, it loads or creates the pairing code in `host-code.txt`. The command-line host
+accepts viewers after the encrypted handshake without the six-digit approval prompt; the
+app window asks.
 
 ### Viewer
 
@@ -582,7 +633,8 @@ total frames across all sessions and the number of reconnects.
 | `--name <name>` | Windows computer name | Name shown on the other PC |
 
 Desk mode keeps the pairing code from `host-code.txt` across restarts, like the streaming
-host. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep TCP port 4260
+host. The command-line `desk share` accepts clients without the approval prompt; the app
+window asks. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep TCP port 4260
 open in Windows Firewall on the sharing PC, and UDP 4260 (desk sharing) and UDP 4252
 (streaming host) for discovery. `desk share` and `host` print `Findable on the local network
 ... (UDP 4260)` / `(UDP 4252)` while they answer discovery, and `LAN discovery is off: ...`
@@ -668,6 +720,9 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
 - The pairing code is 80 random bits shown as 16 base32 characters in four groups (older
   24-character codes are still accepted). Anyone who knows it can
   connect, view and control the host while the host runs, so share it over a trusted channel.
+  In the app window the user on the host must also approve each incoming connection when the
+  shown six-digit code matches the one on the connecting PC; the command-line `host` and
+  `desk share` do not ask.
   The host code and the viewer profile are saved in plain text under
   `%LOCALAPPDATA%\RustUnion`; delete those files to reset them. There are no long-term
   identities, certificate pairing or per-client authorisation list.
@@ -697,7 +752,8 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
   the address if you need certainty, and allow UDP 4252/4260 in Windows Firewall on the
   sharing PC.
 - Desk mode uses global low-level hooks and `SendInput`. Anyone with the pairing code can take
-  over the mouse, keyboard and the desk link while it runs; there is no extra permission
+  over the mouse, keyboard and the desk link while it runs; the app window asks for approval
+  with the matching six-digit code, but the command-line `desk share` accepts without a
   prompt. The client can send input and open handed-off viewer windows, and a handed-off
   window keeps streaming until it is returned, closed, the control chord is pressed, or the
   link closes. Elevated windows ignore synthetic input from a non-elevated RustUnion (UIPI),
@@ -758,10 +814,12 @@ pairing code; the idea follows the discovery in DeskUnion and similar KVM tools,
 format is RustUnion's own.
 
 Desk mode reuses the same encrypted connection and pairing code on a second TCP port (4260)
-with a small message format (`src/desk.rs`, protocol version 3: `Hello`, `Welcome`, `Enter`,
-`Leave`, `Input`, `WindowEnter`, `WindowReturn`, `Ping`, `Pong`, `Clipboard`). Version 2
-added `Clipboard`; version 3 changed `Move` to logical (96-DPI) pixels and absolute pointer
-placement on the client. Both PCs must run the same RustUnion build for desk mode. The low-level
+with a small message format (`src/desk.rs`, protocol version 4: `Hello`, `Welcome`, `Enter`,
+`Leave`, `Input`, `WindowEnter`, `WindowReturn`, `Ping`, `Pong`, `Clipboard`, `ApproveCode`,
+`ApprovalDenied`). Version 2 added `Clipboard`; version 3 changed `Move` to logical (96-DPI)
+pixels and absolute pointer placement on the client; version 4 adds the approval messages,
+sent after `Hello` and before `Welcome`. Both PCs must run the same RustUnion build for desk
+mode. The low-level
 hook flow (edge crossing,
 cursor parking in the display center, entry warp inside the edge, release on disconnect) is
 adapted from DeskUnion (GPL-3.0-or-later), a hard fork of lan-mouse; `src/desk.rs` and
@@ -814,6 +872,23 @@ loopback, release build 2026.12.4 for the split, desk and discovery checks and 2
 for the installer check, 2026.12.2 for the earlier desk checks), unless a bullet says it was
 run on two real PCs:
 
+- **Approval code (2027.1.0):** `cargo test` — 151 unit tests, adding:
+  the six-digit `confirmation_code` format, the approval queue (approve, deny, stop, arrival
+  order, stale answers ignored), `ConnectRequest`/`ApproveCode`/`ApprovalDenied`
+  encode/decode and validation in the stream protocol and `ApproveCode`/`ApprovalDenied` in
+  the desk protocol, the viewer sending its connect request and ending with `Denied`
+  without retry over a real encrypted loopback pair after a 2.5 s wait (no keepalive is sent
+  while it waits, and the host drains after the denial), a desk host with approval on over
+  loopback (Deny reaches the client as `ApprovalDenied`; Approve leads to `Welcome` and the
+  session),
+  the `DeskLive` waiting and denied phases and status lines, the viewer's waiting title, and
+  the app's modal prompt (only Approve/Deny clickable and focusable while open; both answers
+  reach the waiting host). The approval prompt was painted off-screen at 96 DPI for both the
+  viewer and Use input questions and inspected (question, code and buttons fit inside the
+  card). Not yet verified: clicking Approve/Deny or pressing Esc/Space/Enter in the real app
+  window, the window coming forward from the notification area, the viewer title bar and Use
+  input status line on two PCs, the viewer window staying open after a denial, and the full
+  two-PC flow with the real host and viewer.
 - **Changes in 2026.12.5:** unit tests cover 16-character and older
   24-character pairing codes and key derivation, `rotate_host_code`, code-field grouping for
   both lengths, **New code** saving and showing the new code, the Settings tab targets, the
@@ -1077,7 +1152,18 @@ Not verified:
 - Real physical mouse and keyboard input from the viewer into the host desktop, including
   actually dragging a window with `SendInput`. Input mapping, record mode and release-on-reset
   are covered by unit tests; UIPI/elevated windows and physical input from the viewer into a
-  real second PC were not tested.
+  real second PC were not tested. **User report on 2026-12-31 (not yet re-tested):** in the
+  viewer the shared app window or screen was shown, but clicks did nothing in the shared app
+  and the pointer in the viewer window jumped around. The host now brings a shared window to
+  the foreground before a remote button press or wheel event (it may have been covered by the
+  RustUnion app window that the approval prompt brings forward); this cause is a hypothesis.
+  A loopback run with a recording host confirmed that the viewer forwards moves and keys; a
+  probe confirmed that the host's window rectangle and the captured frame size match. Button
+  forwarding was not confirmed with posted window messages (Windows sent `CursorLeft` first).
+  The activation decision (`activation_needed`), the batched mouse input builders and the
+  Alt-tap input builder are unit-tested; `winutil::force_foreground`, the Alt-tap fallback and
+  the foreground change itself were not exercised with a real covered window, and the warning
+  log was not seen.
 - Closing the viewer from the app flow with the title-bar X or `Ctrl+Alt+Q`, and the
   `Ctrl+Alt+S` chord from a physical keyboard (the viewer was closed with `WM_CLOSE` and
   reopened from **Connect** on two real PCs on 2026-12-29; the title-bar X click and
