@@ -146,6 +146,19 @@ jumps or dances behind the viewer's own cursor. The viewer scales frames bilinea
 viewer window larger or smaller than the stream stays smooth; for a browser playing video
 such as Twitch, choose 60 fps and 16 Mbit/s in **Settings**.
 
+**Changes in 2027.1.4, not yet tested on two PCs:** remote desktop adds optional system audio
+(WASAPI loopback), clipboard text sync both ways, drag-drop file upload from the viewer to
+`Downloads\RustUnion` on the host, adaptive bitrate and Auto/Text/Video presets, a version
+mismatch hint in the viewer title, and a 5-failures/60 s → 60 s failed-handshake rate limit
+per IP (host and desk host). Desk mode adds the `Version` message (protocol version 6,
+mismatch only logged) and optional **Share input at sign-in** (`desk_autostart`). A handed-off
+window has audio and clipboard sync off and its viewer shows `Ctrl+Shift+B: send back`. The
+app adds a **Tools** settings tab (update check, administrator restart, self-test, in-memory
+log), dynamic tray entry **Start/Stop Share input** / **Stop Use input**, Recent PCs with
+Wake-on-LAN on **Connect** and **Use input**, and viewer shortcuts F11, `Ctrl+Shift+P`,
+`Ctrl+Shift+B`, `Ctrl+Shift+Q`. None of these has run on two real PCs yet; the steps below
+are the manual checklist for them.
+
 ## Before you start
 
 - Both PCs: Windows 10 version 1903 or newer and the same RustUnion release
@@ -202,10 +215,15 @@ On the sharing PC:
 
 - [ ] Move the pointer to the chosen edge and keep moving. It leaves the sharing PC and moves
       on the other PC.
+- [ ] Choose **Top** on the sharing PC, move the pointer into its top edge and keep moving
+      upward: the pointer enters at the top of the other PC, `8` px inside, and stays on the
+      other PC instead of bouncing back. Move it `8` px further inward (`16` px from the top
+      edge, down the screen), then back to the top edge: control returns just inside the
+      sharing PC's top edge.
 - [ ] Move the pointer on the other PC at a normal pace and across the screen: the speed
       matches the sharing PC's pointer (also when the PCs have different display scaling, for
       example 150% and 100%, or different Windows pointer-speed settings). Small slow moves
-      are smooth and do not jump. Both PCs must run the same build (desk protocol version 5).
+      are smooth and do not jump. Both PCs must run the same build (desk protocol version 6).
 - [ ] Click, double-click, right-click and drag on the other PC.
 - [ ] Use the wheel (and a tilt wheel or horizontal wheel, if the mouse has one).
 - [ ] Type on the other PC: letters, capital letters, symbols, `Enter`, `Tab`, `Backspace`,
@@ -214,9 +232,8 @@ On the sharing PC:
       AltGr characters such as `@`: the characters follow the receiving PC's keyboard layout.
 - [ ] Hold `Shift` while moving to select text, then release it: selection works and the key
       is not stuck.
-- [ ] Move the pointer back to the other PC's edge on the side facing the sharing PC (the
-      opposite edge). Control returns to the sharing PC with the pointer just inside the
-      chosen edge.
+- [ ] Move the pointer back to the other PC's barrier edge (the same edge where it entered).
+      Control returns to the sharing PC with the pointer just inside the chosen edge.
 - [ ] Enter the other PC again and press `Ctrl+Alt+Q` on the sharing PC's physical keyboard.
       Control returns at once.
 - [ ] Press `Caps Lock` once while the other PC has control: both PCs agree on its state after
@@ -245,9 +262,10 @@ On the sharing PC:
       the other PC connects again.
 - [ ] The new code is the same on **Share** and **Share input**, and a restart of RustUnion
       keeps it (it is saved in `host-code.txt`).
-- [ ] Open **Settings**: the tabs **Remote desktop** and **Mouse & keyboard** show separate
-      cards. The remote desktop, startup, video and viewer options are only on **Remote
-      desktop**; the **Mouse & keyboard** tab has only **Allow another PC** and the notes.
+- [ ] Open **Settings**: the tabs **Remote desktop**, **Mouse & keyboard** and **Tools** show
+      separate cards. The remote desktop, startup, video and viewer options are only on
+      **Remote desktop**; the **Mouse & keyboard** tab has only **Allow another PC** and the
+      notes; **Tools** has Updates, Administrator and Diagnostics cards.
 - [ ] An older 24-character code in `host-code.txt` or typed on **Connect** / **Use input**
       still connects (backward compatibility).
 
@@ -313,18 +331,25 @@ On the sharing PC:
       the saved port, and the other PC connects with the same pairing code. If a display or
       capture service is not ready at login, sharing retries every 5 seconds until it
       listens. Clicking the icon opens the window showing the same code; **Exit** stops
-      sharing. Mouse & keyboard sharing does not start by itself.
+      sharing. Mouse & keyboard sharing starts by itself only when **Share input at sign-in** is
+      on; otherwise start it with **Share input** or the tray entry.
+- [ ] With the app in the notification area, right-click the icon: the Share input entry
+      reads **Start Share input** while idle, **Stop Share input** while sharing input, and
+      **Stop Use input** while using input.
+- [ ] Turn on **Settings → Remote desktop → Startup → Share input at sign-in** (`desk_autostart`)
+      and restart the app with `--tray` (or sign in again on a test PC): **Share input**
+      starts with remote desktop sharing; turning it off stops auto-starting it.
 
 ## Check the installer
 
-- [ ] Run `rustunion-2027.1.3-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.4-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
 - [ ] With the **Start with Windows** task selected, `RustUnionHost` under
       `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
       `rustunion.exe --tray`.
-- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.3`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.4`.
 - [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
       removed, `RustUnionHost` is removed when it pointed to the installed copy, and
       `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
@@ -361,9 +386,9 @@ While both PCs show connected (control can be on either PC):
       pixel edges) and keeps its proportions with black bars where the shapes differ.
 - [ ] Copy text inside the handed-off window and paste it in a program on the other PC, and
       the other way around.
-- [ ] Drag the viewer window by its title bar to the other PC's barrier edge (the side facing
-      the sharing PC). The viewer closes, and the original window appears again on the sharing
-      PC near that edge, at the height where the viewer was released.
+- [ ] Drag the viewer window by its title bar to the other PC's barrier edge (the same edge
+      where the pointer enters). The viewer closes, and the original window appears again on
+      the sharing PC near that edge, at the height where the viewer was released.
 - [ ] Hand a window over again and close the viewer window with its X instead: the window
       returns to the sharing PC too.
 - [ ] With a window handed off, press `Ctrl+Alt+Q` on the sharing PC: the viewer closes and
@@ -371,6 +396,60 @@ While both PCs show connected (control can be on either PC):
 - [ ] Click **Stop** on either PC (or close the app window): held keys are released and a
       handed-off window comes back. Killing the process in Task Manager, or pressing `Ctrl+C`
       in a terminal, cannot restore it.
+
+## Check the 2027.1.4 remote desktop features
+
+On both PCs, start remote desktop sharing with **Settings → Remote desktop** defaults
+(**System audio** and **Clipboard sync** on in the Viewer card, **Adaptive quality** on):
+
+- [ ] **Clipboard:** copy text on the host, paste on the viewer PC within about a second;
+      copy text on the viewer PC, paste on the host. With **Clipboard sync** off on the viewer
+      (or `--no-clipboard`), copying does not transfer. Pre-existing text is not sent at
+      connect. Images and files are not transferred.
+- [ ] **System audio:** play sound on the host (for example a voice recording); it plays on
+      the viewer PC's default output. With **System audio** off (or `--no-audio` on either
+      side), the host's sound stays local. If the host has no playback device, video still
+      works and the host log has a warning.
+- [ ] **File upload:** drag a file from Explorer onto the viewer window. It lands in
+      `%USERPROFILE%\Downloads\RustUnion` on the host (or
+      `%LOCALAPPDATA%\RustUnion\received` when the Downloads folder is missing), is renamed
+      `name (1).ext` on a name clash, and `.part` disappears when done. Drag a folder or a
+      file over 8 GiB: it is rejected. Drag two files: they arrive one at a time.
+- [ ] **Title, version and stats:** the viewer title shows `NN fps · drops N · H264 <codec>
+      · host <version>`. With two different builds on the PCs, the title also shows `update
+      one PC`; with equal builds it does not.
+- [ ] **Presets and adaptive:** pick **Auto**, **Text** and **Video** in the host's Video card
+      and restart sharing; frame rate/bitrate change as shown. With **Adaptive quality** off
+      the title/stream stays fixed; with it on and a congested link the host lowers and then
+      raises the bitrate (watch the host log).
+- [ ] **Rate limit:** enter a wrong pairing code 5 times within a minute from the same PC:
+      the next attempt is refused for 60 seconds (`too many failed attempts`), then works
+      again. Also check the desk link does the same on port 4260.
+- [ ] **Viewer shortcuts:** F11 toggles full screen; `Ctrl+Shift+P` pauses and resumes input
+      forwarding; `Ctrl+Shift+Q` releases held keys and buttons; `Ctrl+Shift+B` sends a
+      handed-off window back (or closes a normal viewer).
+- [ ] **Recent PCs and Wake-on-LAN:** connect to a host once, close the viewer, return to
+      **Connect** (and **Use input**): the host is listed under Recent PCs with its name and
+      address; click it to fill the address. **Wake** sends a magic packet (`255.255.255.255:9`,
+      three copies) for a saved or ARP-resolved MAC; a PC with Wake-on-LAN enabled in firmware
+      and Windows wakes up. **Connect** also wakes a saved MAC automatically. After 8 hosts,
+      the oldest leaves the list. On two PCs, `recent_pcs.tsv` in `%LOCALAPPDATA%\RustUnion`
+      on the PC that connected holds the entries.
+- [ ] **Tools → Diagnostics:** **Run self-test** opens a modal with 10 checks; **View log**
+      shows the last 300 log lines (mouse wheel scrolls), **Copy log** / **Clear log** work,
+      and the log is not saved to disk.
+- [ ] **Tools → Updates:** at startup and with **Check for updates**, the status shows
+      `Checking...`, then `up to date` or `Version ... is available` with **Download page**
+      (opens the GitHub release page in the default browser). Disconnect the network: it
+      shows `Could not check for updates: ...` and the rest of the app keeps working. The
+      app never downloads or installs an update.
+- [ ] **Tools → Administrator:** when not elevated, **Restart as administrator** shows the
+      Windows UAC prompt; canceling shows `Could not restart as administrator. UAC was
+      cancelled or access was denied.` and leaves the app open; approving restarts the app
+      elevated and the card shows the elevated status.
+- [ ] **Desk link:** with two builds, the **Use input** / **Share input** log shows a version
+      mismatch note; the link still works. Handoff: the handed-off viewer title shows
+      `Ctrl+Shift+B: send back` and the chord returns the window.
 
 ## If something does not work
 
@@ -388,6 +467,12 @@ While both PCs show connected (control can be on either PC):
 | A handed-off window looks frozen | Its program may be busy or showing a UAC prompt. The window still lives on the sharing PC; only its picture is streamed. |
 | A second cursor jumps or dances inside a handed-off window | Use version 2027.1.3 or newer, where the handed-off stream does not capture the sharing PC's pointer; the viewer draws its own cursor. |
 | Video in a handed-off window stutters or looks blocky | Choose 60 fps and 16 Mbit/s in **Settings** on the sharing PC and hand the window off again; the stream reads the video settings each time a window is handed off, without restarting **Share input**. |
+| No sound on the viewer PC | Check **System audio** in the viewer's **Viewer** card (or omit `--no-audio`), the host's `audio` option/`--no-audio`, and that both PCs have a default playback device. Only the host's default output is captured; video continues without sound. |
+| Clipboard text does not sync | Both sides need clipboard on (host `clipboard`, viewer **Clipboard sync**), and text must be plain Unicode text of at most 65 000 bytes. Images/files are never sent. The viewer's own clipboard write is not echoed back. |
+| A dropped file never arrives | Only a file (not a folder) of at most 8 GiB, viewer → host only. The host saves to `Downloads\RustUnion` (or `received`), and the viewer console shows offer/progress/errors. |
+| `update one PC` in the viewer title | The two builds differ. Update both PCs to the same version; the stream still works. |
+| Check for updates fails | The PC needs HTTPS access to `api.github.com` and the check times out after 5 seconds. Use **Download page** or the GitHub releases page manually; the app never auto-installs. |
+| Self-test shows a failed check | Read the detail line: port in use, encoder/decoder init failure or missing data folder are the usual causes. |
 | Typing goes to the wrong place after a handoff | Click once inside the viewer window, then type. |
 | Use input still says `Connected to ...` after the other PC stopped **Share input** | On 2026.12.4 and older this was a known status bug. Newer builds show `Connection lost. Retrying...`; if not, click **Stop**, then **Connect** again, or wait for the other PC to share input again. Remote desktop keeps working. |
 | The other PC rejects the code after **New code** | Enter the new 16-character code on the other PC (or copy it again). **New code** replaces the saved host code, so the old code no longer works. |
@@ -402,7 +487,10 @@ While both PCs show connected (control can be on either PC):
   shared, plus the one window you hand over (shown as a live stream in a viewer window).
 - A handed-off window is still running on the sharing PC. Only one window can be handed off
   at a time, and it cannot be used on both PCs at once.
-- Sound, printers, drives, files and images are not shared.
+- For remote desktop, optional system audio (host default playback device), clipboard text in
+  both directions and files dropped on the viewer (viewer → host only) are supported when
+  enabled. Printer, drive and image sharing are not supported. Desk mode shares only copied
+  text, not audio or files.
 - `Ctrl+Alt+Del` and the secure desktop are never sent.
 
 If something fails, note the two Windows versions, the RustUnion version and the checklist

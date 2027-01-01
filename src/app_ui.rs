@@ -25,8 +25,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -37,8 +37,9 @@ use windows::Win32::Graphics::Gdi::{
     EndPaint, GetDC, GetDeviceCaps, HDC, HGDIOBJ, InvalidateRect, LOGPIXELSX, PAINTSTRUCT,
     ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
@@ -49,7 +50,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -72,13 +74,20 @@ use crate::autostart;
 use crate::config;
 use crate::desk::{DESK_DEFAULT_PORT, DeskEvent, Edge};
 use crate::desk_win::{DeskClientOptions, DeskHostOptions, DeskVideo};
+use crate::diagnostics::{self, Check};
 use crate::discovery::{self, Found, Service, ServiceKind};
 use crate::displays::{DisplayInfo, list_displays};
 use crate::host::{self, HostEvent, HostOptions, SourceChoice, SourceKind, SourceRow};
+use crate::logbuf;
 use crate::pairing::{display_code, normalize_code};
-use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES, MIN_PORT, Settings};
+use crate::recent::{self, RecentPc};
+use crate::settings::{
+    BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES, MIN_PORT, QualityPreset, Settings,
+};
 use crate::textfield::{FieldId, TextField};
 use crate::uikit::{Layout, wide};
+use crate::update_check::{self, UpdateStatus};
+use crate::wol;
 
 /// Window class name of the app window.
 pub(crate) const WINDOW_CLASS: &str = "RustUnionMain";
@@ -132,6 +141,11 @@ const TIMER_POLL: usize = 1;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_MENU_OPEN: usize = 1;
 const TRAY_MENU_EXIT: usize = 2;
+const TRAY_MENU_TOGGLE_DESK: usize = 3;
+/// How long the elevated instance waits for the old instance to release the single-instance
+/// lock after "Restart as administrator".
+const RESTART_MUTEX_RETRY: Duration = Duration::from_millis(160);
+const RESTART_MUTEX_ATTEMPTS: usize = 50;
 const SC_MINIMIZE: usize = 0xF020;
 const SIZE_MINIMIZED: usize = 1;
 
@@ -225,6 +239,10 @@ pub(crate) enum ToggleId {
     SoftwareDecoder,
     ViewerFullscreen,
     Autostart,
+    DeskAutostart,
+    Audio,
+    Clipboard,
+    Adaptive,
 }
 
 /// Tabs on the Settings page: remote desktop options and mouse & keyboard options are kept
@@ -235,17 +253,24 @@ pub(crate) enum SettingsTab {
     RemoteDesktop = 0,
     /// Mouse & keyboard (Share input / Use input) options.
     MouseKeyboard = 1,
+    /// Updates, administrator restart, self-test and log view.
+    Tools = 2,
 }
 
 impl SettingsTab {
-    /// Both tabs in display order.
-    pub const ALL: [SettingsTab; 2] = [SettingsTab::RemoteDesktop, SettingsTab::MouseKeyboard];
+    /// All tabs in display order.
+    pub const ALL: [SettingsTab; 3] = [
+        SettingsTab::RemoteDesktop,
+        SettingsTab::MouseKeyboard,
+        SettingsTab::Tools,
+    ];
 
     /// Tab label.
     pub fn title(self) -> &'static str {
         match self {
             SettingsTab::RemoteDesktop => "Remote desktop",
             SettingsTab::MouseKeyboard => "Mouse & keyboard",
+            SettingsTab::Tools => "Tools",
         }
     }
 }
@@ -280,6 +305,22 @@ pub(crate) enum Target {
     DeskOtherScreen,
     FindDeskHost,
     FindStreamHost,
+    /// Quality preset button on the Settings page (`0..3`).
+    SegmentPreset(usize),
+    /// Check GitHub for a newer release.
+    CheckUpdates,
+    /// Open the release page of the newer version.
+    OpenDownload,
+    RunSelfTest,
+    ViewLog,
+    CopyLog,
+    ClearLog,
+    CloseModal,
+    RestartAdmin,
+    /// A remembered PC in the Recent PCs list (fills the address field).
+    RecentPc(usize),
+    /// Send a Wake-on-LAN packet to a remembered PC.
+    WakeRecent(usize),
 }
 
 /// A drag of the Other PC screen in the Share input page's screen layout diagram.
@@ -657,6 +698,37 @@ pub(crate) enum FindDecision {
     Step(usize),
 }
 
+/// State of the background update check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdatePhase {
+    Idle,
+    Checking,
+    Done(UpdateStatus),
+}
+
+/// Shared update-check result updated by a background thread and read by the UI.
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateUi {
+    pub phase: UpdatePhase,
+    pub version: u64,
+}
+
+impl UpdateUi {
+    fn new() -> Self {
+        UpdateUi {
+            phase: UpdatePhase::Idle,
+            version: 0,
+        }
+    }
+}
+
+/// The open log view modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogModal {
+    /// How many lines to scroll up from the newest line; 0 shows the end of the log.
+    pub scroll_from_bottom: usize,
+}
+
 /// Everything the app window knows and draws.
 pub(crate) struct AppState {
     pub page: Page,
@@ -712,6 +784,21 @@ pub(crate) struct AppState {
     pub auto_start_retry_at: Option<Instant>,
     pub port_invalid: bool,
     pub timer_ticks: u32,
+    /// Remembered PCs on the Connect and Use input pages.
+    pub recent: Vec<RecentPc>,
+    /// Address of the running Use input connection, so its name can be saved in Recent PCs.
+    pub desk_client_address: Option<String>,
+    /// True when this process runs with an elevated administrator token.
+    pub elevated: bool,
+    /// Shared update-check result and the last version the UI saw.
+    pub update_live: Arc<Mutex<UpdateUi>>,
+    pub update_seen: u64,
+    /// Self-test result modal; `None` when closed.
+    pub diag_modal: Option<Vec<Check>>,
+    /// Log view modal; `None` when closed.
+    pub log_modal: Option<LogModal>,
+    /// Last tooltip text sent to the tray icon.
+    pub last_tray_tip: String,
 }
 
 impl AppState {
@@ -758,6 +845,18 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn update_snapshot(&self) -> UpdateUi {
+        self.update_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// True while a modal view (self-test or log) covers the page.
+    pub(crate) fn modal_open(&self) -> bool {
+        self.log_modal.is_some() || self.diag_modal.is_some()
     }
 
     /// First visible source row and how many rows fit in the list.
@@ -813,11 +912,22 @@ fn tray_icon() -> HICON {
     icon
 }
 
+/// Tooltip for the notification-area icon: both features' current states.
+fn tray_tip(state: &AppState) -> String {
+    let live = state.desk_snapshot();
+    format!(
+        "RustUnion - Remote desktop: {} - Mouse & keyboard: {}",
+        remote_status_summary(state.host_running(), state.viewer_running()),
+        desk_status_summary(state.desk_running(), live.role)
+    )
+}
+
 /// Registers the notification-area icon so the hidden window stays reachable near the clock.
 fn add_tray_icon(hwnd: HWND, state: &mut AppState) {
     if state.tray_visible {
         return;
     }
+    let tip = tray_tip(state);
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -827,12 +937,38 @@ fn add_tray_icon(hwnd: HWND, state: &mut AppState) {
         hIcon: tray_icon(),
         ..Default::default()
     };
-    for (slot, unit) in data.szTip.iter_mut().zip(WINDOW_TITLE.encode_utf16()) {
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
         *slot = unit;
     }
     // SAFETY: `data` is initialized for this window and the icon handle outlives the call.
     if unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
         state.tray_visible = true;
+        state.last_tray_tip = tip;
+    }
+}
+
+/// Updates the tray tooltip when the sharing state changes.
+fn update_tray_tip(hwnd: HWND, state: &mut AppState) {
+    if !state.tray_visible {
+        return;
+    }
+    let tip = tray_tip(state);
+    if tip == state.last_tray_tip {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *slot = unit;
+    }
+    // SAFETY: `data` identifies the registered icon and contains a NUL-terminated tooltip.
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        state.last_tray_tip = tip;
     }
 }
 
@@ -886,8 +1022,22 @@ fn restore_from_tray(hwnd: HWND, state: &mut AppState) {
     invalidate(hwnd);
 }
 
-/// Right-click menu for the notification-area icon: open the window or exit RustUnion.
-fn show_tray_menu(hwnd: HWND) {
+/// Right-click menu for the notification-area icon: open the window, toggle Share input or exit
+/// RustUnion.
+fn show_tray_menu(hwnd: HWND, state: &AppState) {
+    let desk_running = state.desk_running();
+    let desk_role = state.desk_snapshot().role;
+    let desk_label = if desk_running {
+        match desk_role {
+            DeskRole::Host => "Stop Share input",
+            DeskRole::Client => "Stop Use input",
+        }
+    } else {
+        "Start Share input"
+    };
+    let open = wide("Open RustUnion");
+    let desk = wide(desk_label);
+    let exit = wide("Exit");
     // SAFETY: `hwnd` is our window; the menu and point are local values and the menu is destroyed
     // after the call. SetForegroundWindow lets the menu close when the user clicks elsewhere.
     unsafe {
@@ -895,8 +1045,14 @@ fn show_tray_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_OPEN, w!("Open RustUnion"));
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_EXIT, w!("Exit"));
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_OPEN, PCWSTR(open.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_MENU_TOGGLE_DESK,
+            PCWSTR(desk.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_MENU_EXIT, PCWSTR(exit.as_ptr()));
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
         let _ = TrackPopupMenu(
@@ -1155,6 +1311,35 @@ fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
                 enable_autostart(state);
             }
         }
+        ToggleId::DeskAutostart => {
+            state.settings.desk_autostart = !state.settings.desk_autostart;
+            save_settings(state);
+            sync_login_entry(state);
+            state.notice = Some(Notice::info(if state.settings.desk_autostart {
+                if state.autostart_active {
+                    "Share input will start when RustUnion starts at sign-in."
+                } else {
+                    "Saved. Turn on Start with Windows to run Share input at sign-in."
+                }
+            } else {
+                "Share input will not start at sign-in."
+            }));
+        }
+        ToggleId::Audio => {
+            state.settings.audio = !state.settings.audio;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::Clipboard => {
+            state.settings.clipboard = !state.settings.clipboard;
+            save_settings(state);
+            sync_login_entry(state);
+        }
+        ToggleId::Adaptive => {
+            state.settings.adaptive = !state.settings.adaptive;
+            save_settings(state);
+            sync_login_entry(state);
+        }
     }
     if matches!(
         toggle,
@@ -1162,6 +1347,9 @@ fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
             | ToggleId::RemoteInput
             | ToggleId::ShowCursor
             | ToggleId::SoftwareEncoder
+            | ToggleId::Audio
+            | ToggleId::Clipboard
+            | ToggleId::Adaptive
     ) && state.host_running()
     {
         state.notice = Some(Notice::info(
@@ -1224,6 +1412,9 @@ fn start_sharing(state: &mut AppState) {
         input: settings.remote_input,
         record_input: None,
         software: settings.software_encoder,
+        audio: settings.audio,
+        clipboard: settings.clipboard,
+        adaptive: settings.adaptive,
         once: false,
         code: None,
         approval: Some(Arc::clone(&state.approvals)),
@@ -1427,6 +1618,14 @@ fn start_desk_client(state: &mut AppState) {
             }
         }
     };
+    let raw_address = if raw_address.contains(':') {
+        raw_address
+    } else {
+        format!("{raw_address}:{DESK_DEFAULT_PORT}")
+    };
+    wake_if_recent(state, &raw_address);
+    remember_recent(state, "", &raw_address);
+    state.desk_client_address = Some(raw_address.clone());
     let options = DeskClientOptions {
         address: raw_address,
         code,
@@ -1715,6 +1914,406 @@ fn copy_to_clipboard(hwnd: HWND, state: &mut AppState, text: &str, what: &str) {
     }
 }
 
+/// Human-readable text for the update card.
+pub(crate) fn update_status_text(phase: &UpdatePhase) -> String {
+    match phase {
+        UpdatePhase::Idle => "Not checked yet.".into(),
+        UpdatePhase::Checking => "Checking GitHub for the newest release...".into(),
+        UpdatePhase::Done(UpdateStatus::UpToDate) => {
+            format!(
+                "RustUnion {} is up to date.",
+                update_check::current_version()
+            )
+        }
+        UpdatePhase::Done(UpdateStatus::Newer { version, .. }) => {
+            format!("Version {version} is available on GitHub.")
+        }
+        UpdatePhase::Done(UpdateStatus::Failed(error)) => {
+            format!("Could not check for updates: {error}")
+        }
+    }
+}
+
+/// Starts a GitHub release check on a background thread; the poll timer repaints the result.
+fn start_update_check(state: &mut AppState) {
+    let live = Arc::clone(&state.update_live);
+    {
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.phase == UpdatePhase::Checking {
+            return;
+        }
+        guard.phase = UpdatePhase::Checking;
+        guard.version = guard.version.wrapping_add(1);
+    }
+    let spawned = thread::Builder::new()
+        .name("rustunion-update".into())
+        .spawn(move || {
+            let status =
+                update_check::check_status(update_check::current_version(), Duration::from_secs(5));
+            let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+            guard.phase = UpdatePhase::Done(status);
+            guard.version = guard.version.wrapping_add(1);
+        });
+    if let Err(error) = spawned {
+        let mut guard = state.update_live.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phase = UpdatePhase::Done(UpdateStatus::Failed(format!(
+            "could not start the check: {error}"
+        )));
+        guard.version = guard.version.wrapping_add(1);
+    }
+}
+
+fn current_download_url(state: &AppState) -> Option<String> {
+    let live = state.update_live.lock().unwrap_or_else(|e| e.into_inner());
+    match &live.phase {
+        UpdatePhase::Done(UpdateStatus::Newer { url, .. }) => Some(url.clone()),
+        _ => None,
+    }
+}
+
+/// True when `url` is an HTTPS page under the RustUnion GitHub repository.
+fn valid_release_url(url: &str) -> bool {
+    let prefix = "https://github.com/cronner/RustUnion/";
+    url.len() <= 512
+        && url
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn open_url(hwnd: HWND, url: &str) -> bool {
+    if !valid_release_url(url) {
+        return false;
+    }
+    let file = wide(url);
+    // SAFETY: the operation and file strings are live NUL-terminated UTF-16 buffers for the
+    // duration of the call, `hwnd` is our window and the remaining string parameters are null.
+    let result = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    result.0 as isize > 32
+}
+
+/// True when this process has an elevated administrator token.
+fn is_elevated() -> bool {
+    let mut token = HANDLE::default();
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no cleanup; OpenProcessToken
+    // writes an owned token handle that is closed below; the buffer is a live TOKEN_ELEVATION.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        result.is_ok() && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Relaunches RustUnion elevated through UAC and closes this instance once the new one starts.
+fn restart_as_admin(hwnd: HWND, state: &mut AppState) {
+    if state.elevated {
+        state.notice = Some(Notice::info(
+            "RustUnion is already running as administrator.",
+        ));
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        state.notice = Some(Notice::error(
+            "Could not find the RustUnion program to restart.",
+        ));
+        return;
+    };
+    let file = wide(&exe.to_string_lossy());
+    let parameters = wide("--elevated-restart");
+    // SAFETY: the verb, program path and parameter strings are live NUL-terminated UTF-16
+    // buffers for the duration of the call; no window parent or directory is needed.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(parameters.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    if result.0 as isize > 32 {
+        state.notice = Some(Notice::info("Restarting as administrator..."));
+        // SAFETY: `hwnd` is our app window; closing follows the normal stop path.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    } else {
+        state.notice = Some(Notice::error(
+            "Could not restart as administrator. UAC was cancelled or access was denied.",
+        ));
+    }
+}
+
+/// Host part of an address (`HOST:PORT` -> `HOST`); IPv6 literals in brackets keep their host.
+fn recent_host(address: &str) -> &str {
+    let trimmed = address.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(trimmed);
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port))
+            if !host.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => trimmed,
+    }
+}
+
+/// Splits `HOST:PORT` into host and optional numeric port. IPv6 literals keep their host.
+fn recent_parts(address: &str) -> (&str, Option<&str>) {
+    let trimmed = address.trim();
+    let host = recent_host(trimmed);
+    if host.len() == trimmed.len() {
+        return (host, None);
+    }
+    let port = trimmed
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    (host, port)
+}
+
+/// True when the two addresses name the same PC and port. A stored address without a port
+/// (older entries) matches any port for that host.
+fn recent_matches(pc_address: &str, address: &str) -> bool {
+    let (pc_host, pc_port) = recent_parts(pc_address);
+    let (host, port) = recent_parts(address);
+    if !pc_host.eq_ignore_ascii_case(host) {
+        return false;
+    }
+    match (pc_port, port) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// True when the address uses the given port or has no port (older entries are shown on both
+/// pages and connect on the page's default port).
+fn recent_uses_port(address: &str, port: u16) -> bool {
+    match recent_parts(address).1 {
+        Some(stored) => stored == port.to_string(),
+        None => true,
+    }
+}
+
+/// State indices of the Recent PCs entries shown on Connect (stream port, `desk == false`) or
+/// Use input (desk port, `desk == true`).
+pub(crate) fn recent_indices(state: &AppState, desk: bool) -> Vec<usize> {
+    let port = if desk {
+        DESK_DEFAULT_PORT
+    } else {
+        state.settings.port
+    };
+    state
+        .recent
+        .iter()
+        .enumerate()
+        .filter(|(_, pc)| recent_uses_port(&pc.address, port))
+        .map(|(index, _)| index)
+        .take(recent::MAX_RECENT)
+        .collect()
+}
+
+fn host_ipv4(address: &str) -> Option<Ipv4Addr> {
+    recent_host(address).parse::<Ipv4Addr>().ok()
+}
+
+fn save_recent(state: &mut AppState) {
+    let path = recent::recent_path(&state.data_dir);
+    if let Err(error) = recent::save(&path, &state.recent) {
+        log::warn!("could not save recent PCs: {error}");
+    }
+}
+
+/// Adds or updates a PC in the Recent PCs list and saves it.
+fn remember_recent(state: &mut AppState, name: &str, address: &str) {
+    let address = address.trim();
+    if address.is_empty() {
+        return;
+    }
+    let name = if name.trim().is_empty() {
+        address.to_owned()
+    } else {
+        name.trim().to_owned()
+    };
+    let existing_mac = state
+        .recent
+        .iter()
+        .find(|pc| recent_matches(&pc.address, address))
+        .and_then(|pc| pc.mac.clone());
+    let entry = RecentPc {
+        name,
+        address: address.to_owned(),
+        mac: existing_mac,
+        last_used: recent::now_unix(),
+    };
+    recent::add(&mut state.recent, entry, recent::MAX_RECENT);
+    // Collapse duplicates that only differ in how the same host and port are written.
+    let mut unique: Vec<RecentPc> = Vec::new();
+    for pc in state.recent.drain(..) {
+        if !unique
+            .iter()
+            .any(|kept| recent_matches(&kept.address, &pc.address))
+        {
+            unique.push(pc);
+        }
+    }
+    state.recent = unique;
+    save_recent(state);
+}
+
+fn update_recent_name(state: &mut AppState, address: &str, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    if let Some(pc) = state
+        .recent
+        .iter_mut()
+        .find(|pc| recent_matches(&pc.address, address))
+        && pc.name != name
+    {
+        pc.name = name.to_owned();
+        changed = true;
+    }
+    if changed {
+        save_recent(state);
+    }
+}
+
+/// Resolves a missing MAC address over ARP, saves it, and sends the Wake-on-LAN packet on a
+/// background thread so the UI thread never blocks on ARP.
+fn spawn_wake_lookup(data_dir: PathBuf, pc_address: String, ip: Ipv4Addr) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("rustunion-wol".into())
+        .spawn(move || {
+            let Some(mac) = wol::resolve_mac(ip) else {
+                log::warn!("Could not find the MAC address for {pc_address} for Wake-on-LAN");
+                return;
+            };
+            let path = recent::recent_path(&data_dir);
+            let mut pcs = recent::load(&path);
+            if let Some(entry) = pcs
+                .iter_mut()
+                .find(|entry| recent_matches(&entry.address, &pc_address))
+            {
+                entry.mac = Some(wol::format_mac(mac));
+                if let Err(error) = recent::save(&path, &pcs) {
+                    log::warn!("could not save MAC address for {pc_address}: {error}");
+                }
+            }
+            match wol::wake(mac) {
+                Ok(()) => log::info!(
+                    "Sent Wake-on-LAN to {pc_address} ({})",
+                    wol::format_mac(mac)
+                ),
+                Err(error) => log::warn!("Wake-on-LAN to {pc_address} failed: {error}"),
+            }
+        })?;
+    Ok(())
+}
+
+/// Sends a Wake-on-LAN packet to a Recent PC. A stored MAC wakes at once; otherwise the MAC is
+/// resolved over ARP on a background thread so the UI thread never blocks.
+fn wake_recent(state: &mut AppState, index: usize) {
+    let Some(pc) = state.recent.get(index).cloned() else {
+        return;
+    };
+    let name = if pc.name.is_empty() {
+        pc.address.clone()
+    } else {
+        pc.name.clone()
+    };
+    if let Some(mac) = pc.mac.as_deref().and_then(wol::parse_mac) {
+        let shown = wol::format_mac(mac);
+        match wol::wake(mac) {
+            Ok(()) => {
+                state.notice = Some(Notice::info(format!(
+                    "Wake-on-LAN packet sent to {name} ({shown})."
+                )));
+            }
+            Err(error) => {
+                state.notice = Some(Notice::error(format!(
+                    "Could not send Wake-on-LAN: {error}"
+                )));
+            }
+        }
+        return;
+    }
+    let Some(ip) = host_ipv4(&pc.address) else {
+        state.notice = Some(Notice::error(format!(
+            "Could not find the MAC address for {}. Wake-on-LAN needs the PC to be on the same local network or its MAC saved.",
+            pc.address
+        )));
+        return;
+    };
+    match spawn_wake_lookup(state.data_dir.clone(), pc.address.clone(), ip) {
+        Ok(()) => {
+            state.notice = Some(Notice::info(format!(
+                "Looking up the MAC address for {name} and sending Wake-on-LAN..."
+            )));
+        }
+        Err(error) => {
+            state.notice = Some(Notice::error(format!(
+                "Could not start the Wake-on-LAN lookup: {error}"
+            )));
+        }
+    }
+}
+
+/// Wakes a remembered PC before connecting. A stored MAC is used at once; a missing MAC for an
+/// IPv4 address is resolved and saved on a background thread so the UI does not block.
+fn wake_if_recent(state: &mut AppState, address: &str) {
+    let Some(pc) = state
+        .recent
+        .iter()
+        .find(|pc| recent_matches(&pc.address, address))
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(mac) = pc.mac.as_deref().and_then(wol::parse_mac) {
+        match wol::wake(mac) {
+            Ok(()) => log::info!(
+                "Sent Wake-on-LAN to {} ({})",
+                pc.address,
+                wol::format_mac(mac)
+            ),
+            Err(error) => log::warn!("Wake-on-LAN to {} failed: {error}", pc.address),
+        }
+        return;
+    }
+    let Some(ip) = host_ipv4(&pc.address) else {
+        return;
+    };
+    if let Err(error) = spawn_wake_lookup(state.data_dir.clone(), pc.address.clone(), ip) {
+        log::warn!("could not start the Wake-on-LAN lookup: {error}");
+    }
+}
+
 fn connect_viewer(state: &mut AppState) {
     if state.viewer_handle.is_some() {
         state.notice = Some(Notice::info(
@@ -1786,6 +2385,8 @@ fn connect_viewer(state: &mut AppState) {
             (profile.address, Some(profile.code))
         }
     };
+    wake_if_recent(state, &address);
+    remember_recent(state, "", &address);
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -1938,6 +2539,88 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
         Target::ApprovalDeny => answer_approval(state, false),
         Target::FindDeskHost => find_pc(state, ServiceKind::Desk),
         Target::FindStreamHost => find_pc(state, ServiceKind::Stream),
+        Target::SegmentPreset(index) => {
+            let Some(&preset) = QualityPreset::ALL.get(index) else {
+                return;
+            };
+            state.settings.apply_preset(preset);
+            save_settings(state);
+            sync_login_entry(state);
+            if state.host_running() {
+                stop_sharing(state);
+                state.restart_host = true;
+                state.notice = Some(Notice::info(format!(
+                    "{} preset applied. Restarting sharing...",
+                    preset.title()
+                )));
+            } else {
+                state.notice = Some(Notice::info(format!("{} preset applied.", preset.title())));
+            }
+        }
+        Target::CheckUpdates => {
+            start_update_check(state);
+            state.notice = Some(Notice::info("Checking GitHub for the newest release..."));
+        }
+        Target::OpenDownload => {
+            if let Some(url) = current_download_url(state)
+                && !open_url(hwnd, &url)
+            {
+                state.notice = Some(Notice::error("Could not open the download page."));
+            }
+        }
+        Target::RunSelfTest => {
+            let checks = diagnostics::run_self_test(&state.data_dir);
+            state.diag_modal = Some(checks);
+            state.focus = Focus::Target(Target::CloseModal);
+            state.hot = None;
+            state.pressed = None;
+            state.notice = None;
+        }
+        Target::ViewLog => {
+            state.log_modal = Some(LogModal {
+                scroll_from_bottom: 0,
+            });
+            state.focus = Focus::Target(Target::CloseModal);
+            state.hot = None;
+            state.pressed = None;
+        }
+        Target::CopyLog => {
+            let text = logbuf::recent_lines().join("\r\n");
+            if text.is_empty() {
+                state.notice = Some(Notice::info("The log is empty."));
+            } else {
+                copy_to_clipboard(hwnd, state, &text, "Log");
+            }
+        }
+        Target::ClearLog => {
+            logbuf::clear();
+            if let Some(modal) = state.log_modal.as_mut() {
+                modal.scroll_from_bottom = 0;
+            }
+            state.notice = Some(Notice::info("Log cleared."));
+        }
+        Target::CloseModal => {
+            state.log_modal = None;
+            state.diag_modal = None;
+            state.focus = Focus::None;
+            state.hot = None;
+            state.pressed = None;
+        }
+        Target::RestartAdmin => restart_as_admin(hwnd, state),
+        Target::RecentPc(index) => {
+            let Some(pc) = state.recent.get(index).cloned() else {
+                return;
+            };
+            let field = match state.page {
+                Page::Connect => FieldId::Address,
+                Page::UseInput => FieldId::DeskAddress,
+                _ => return,
+            };
+            state.field_mut(field).set_text(&pc.address);
+            state.focus = Focus::Field(field);
+            state.notice = Some(Notice::info(format!("Filled in {}.", pc.address)));
+        }
+        Target::WakeRecent(index) => wake_recent(state, index),
         Target::SegmentDeskEdge(index) => {
             if let Some(&edge) = Edge::ALL.get(index) {
                 set_desk_edge(state, edge);
@@ -2044,6 +2727,16 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             Focus::Target(Target::ApprovalDeny),
         ];
     }
+    if state.log_modal.is_some() {
+        return vec![
+            Focus::Target(Target::CloseModal),
+            Focus::Target(Target::CopyLog),
+            Focus::Target(Target::ClearLog),
+        ];
+    }
+    if state.diag_modal.is_some() {
+        return vec![Focus::Target(Target::CloseModal)];
+    }
     let mut order = Vec::new();
     match state.page {
         Page::Share => {
@@ -2063,6 +2756,10 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             order.push(Focus::Field(FieldId::Code));
             order.push(Focus::Target(Target::Toggle(ToggleId::ViewerFullscreen)));
             order.push(Focus::Target(Target::Connect));
+            for index in recent_indices(state, false) {
+                order.push(Focus::Target(Target::RecentPc(index)));
+                order.push(Focus::Target(Target::WakeRecent(index)));
+            }
         }
         Page::Displays => {
             for index in 0..state.displays.len() {
@@ -2083,6 +2780,10 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
             order.push(Focus::Target(Target::FindDeskHost));
             order.push(Focus::Field(FieldId::DeskCode));
             order.push(Focus::Target(Target::DeskConnectToggle));
+            for index in recent_indices(state, true) {
+                order.push(Focus::Target(Target::RecentPc(index)));
+                order.push(Focus::Target(Target::WakeRecent(index)));
+            }
         }
         Page::Settings => {
             for index in 0..SettingsTab::ALL.len() {
@@ -2099,6 +2800,10 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                     ] {
                         order.push(Focus::Target(Target::Toggle(toggle)));
                     }
+                    for index in 0..QualityPreset::ALL.len() {
+                        order.push(Focus::Target(Target::SegmentPreset(index)));
+                    }
+                    order.push(Focus::Target(Target::Toggle(ToggleId::Adaptive)));
                     for index in 0..FPS_CHOICES.len() {
                         order.push(Focus::Target(Target::SegmentFps(index)));
                     }
@@ -2111,13 +2816,29 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                     for toggle in [
                         ToggleId::ViewerFullscreen,
                         ToggleId::SoftwareDecoder,
+                        ToggleId::Audio,
+                        ToggleId::Clipboard,
                         ToggleId::Autostart,
+                        ToggleId::DeskAutostart,
                     ] {
                         order.push(Focus::Target(Target::Toggle(toggle)));
                     }
                 }
                 SettingsTab::MouseKeyboard => {
                     order.push(Focus::Target(Target::Toggle(ToggleId::DeskAllowLan)));
+                }
+                SettingsTab::Tools => {
+                    order.push(Focus::Target(Target::CheckUpdates));
+                    if current_download_url(state).is_some() {
+                        order.push(Focus::Target(Target::OpenDownload));
+                    }
+                    order.push(Focus::Target(Target::RunSelfTest));
+                    order.push(Focus::Target(Target::ViewLog));
+                    order.push(Focus::Target(Target::CopyLog));
+                    order.push(Focus::Target(Target::ClearLog));
+                    if !state.elevated {
+                        order.push(Focus::Target(Target::RestartAdmin));
+                    }
                 }
             }
         }
@@ -2419,6 +3140,14 @@ fn field_click(hwnd: HWND, state: &mut AppState, id: FieldId, x: i32, shift: boo
 
 fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
     let mut dirty = false;
+    update_tray_tip(hwnd, state);
+    {
+        let live = state.update_live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.version != state.update_seen {
+            state.update_seen = live.version;
+            dirty = true;
+        }
+    }
     // Bring the window forward when another PC asks to connect and show the prompt.
     let pending = state.approvals.pending();
     if pending != state.pending_approval {
@@ -2508,6 +3237,7 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
         && let Some(handle) = state.desk.handle.take()
     {
         state.desk.stop = None;
+        state.desk_client_address = None;
         match handle.join() {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -2554,6 +3284,11 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
             }
             if let Some(notice) = notice {
                 state.notice = Some(notice);
+            }
+            if let Some(address) = state.desk_client_address.clone()
+                && let DeskPhase::Connected { name, .. } = state.desk_snapshot().phase
+            {
+                update_recent_name(state, &address, &name);
             }
             dirty = true;
         }
@@ -2874,7 +3609,7 @@ unsafe extern "system" fn app_wndproc(
                 let state = unsafe { &mut *state_ptr };
                 match event {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(hwnd, state),
-                    WM_TRAY_RBUTTONUP | WM_TRAY_CONTEXTMENU => show_tray_menu(hwnd),
+                    WM_TRAY_RBUTTONUP | WM_TRAY_CONTEXTMENU => show_tray_menu(hwnd, state),
                     _ => {}
                 }
             }
@@ -2886,6 +3621,16 @@ unsafe extern "system" fn app_wndproc(
                 let state = unsafe { &mut *state_ptr };
                 match wparam.0 & 0xFFFF {
                     TRAY_MENU_OPEN => restore_from_tray(hwnd, state),
+                    TRAY_MENU_TOGGLE_DESK => {
+                        let role = if state.desk_running() {
+                            state.desk_snapshot().role
+                        } else {
+                            DeskRole::Host
+                        };
+                        toggle_desk(state, role);
+                        update_tray_tip(hwnd, state);
+                        invalidate(hwnd);
+                    }
                     TRAY_MENU_EXIT => {
                         remove_tray_icon(hwnd, state);
                         // SAFETY: `hwnd` is our window; closing follows the normal stop path.
@@ -3126,6 +3871,18 @@ unsafe extern "system" fn app_wndproc(
             if has_state {
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
+                if let Some(modal) = state.log_modal.as_mut() {
+                    let total = logbuf::recent_lines().len();
+                    let max_scroll = total.saturating_sub(crate::app_view::LOG_MODAL_LINES);
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if delta > 0 {
+                        modal.scroll_from_bottom = (modal.scroll_from_bottom + 3).min(max_scroll);
+                    } else {
+                        modal.scroll_from_bottom = modal.scroll_from_bottom.saturating_sub(3);
+                    }
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 if state.page == Page::Share {
                     let mut point = POINT {
                         x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -3178,6 +3935,16 @@ unsafe extern "system" fn app_wndproc(
                 // Escape denies the incoming connection in the approval prompt.
                 if state.pending_approval.is_some() && key == VK_ESCAPE.0 {
                     answer_approval(state, false);
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                // Escape closes the self-test or log modal.
+                if state.modal_open() && key == VK_ESCAPE.0 {
+                    state.log_modal = None;
+                    state.diag_modal = None;
+                    state.focus = Focus::None;
+                    state.hot = None;
+                    state.pressed = None;
                     invalidate(hwnd);
                     return LRESULT(0);
                 }
@@ -3359,16 +4126,23 @@ fn load_app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
 
 /// Opens the app window on `start_page` and runs its message loop until the window closes.
 pub fn show_app(start_page: Page) -> Result<(), String> {
-    show_app_with(start_page, false)
+    show_app_with(start_page, false, false)
 }
 
 /// Starts RustUnion hidden in the notification area and starts sharing the remote desktop host
 /// with the saved settings and pairing code (used by Start with Windows).
 pub fn show_app_in_tray(start_page: Page) -> Result<(), String> {
-    show_app_with(start_page, true)
+    show_app_with(start_page, true, false)
 }
 
-fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
+/// Opens the app window after "Restart as administrator". Waits for the old, non-elevated
+/// instance to exit and release the single-instance lock instead of bringing the old window
+/// forward.
+pub fn show_app_restarted(start_page: Page, start_in_tray: bool) -> Result<(), String> {
+    show_app_with(start_page, start_in_tray, true)
+}
+
+fn show_app_with(start_page: Page, start_in_tray: bool, after_restart: bool) -> Result<(), String> {
     // SAFETY: this only opts this process into per-monitor DPI awareness; failure is harmless.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // Registered before the window is created so the first watcher gets the broadcast when
@@ -3378,15 +4152,35 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
     TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::Relaxed);
 
     // Single instance: a second launch brings the open window forward instead of opening a
-    // second one. The mutex handle is kept for the lifetime of the process.
-    // SAFETY: the name is a static NUL-terminated string; CreateMutexW creates or opens it.
-    let already_running =
-        match unsafe { CreateMutexW(None, false, w!("Local\\RustUnion.MainWindow")) } {
-            // SAFETY: GetLastError reads the thread's last error from CreateMutexW. The handle
-            // has no destructor in the windows crate and stays open until the process exits.
-            Ok(_mutex) => (unsafe { GetLastError() }) == ERROR_ALREADY_EXISTS,
-            Err(_) => false,
-        };
+    // second one. The mutex handle is kept for the lifetime of the process. After an elevated
+    // restart the old instance may still be shutting down, so retry for a few seconds first.
+    let attempts = if after_restart {
+        RESTART_MUTEX_ATTEMPTS
+    } else {
+        1
+    };
+    let mut main_mutex = None;
+    let mut already_running = false;
+    for attempt in 0..attempts {
+        // SAFETY: the name is a static NUL-terminated string; CreateMutexW creates or opens it.
+        let created = unsafe { CreateMutexW(None, false, w!("Local\\RustUnion.MainWindow")) };
+        if let Ok(handle) = created {
+            // SAFETY: GetLastError reads the thread's last error from CreateMutexW.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                // SAFETY: the handle came from CreateMutexW and is not used further.
+                let _ = unsafe { CloseHandle(handle) };
+                if attempt + 1 < attempts {
+                    thread::sleep(RESTART_MUTEX_RETRY);
+                    continue;
+                }
+                already_running = true;
+            } else {
+                main_mutex = Some(handle);
+            }
+        }
+        break;
+    }
+    let _main_mutex = main_mutex;
     if already_running {
         // The first instance may still be creating its window; wait briefly for it.
         for _ in 0..40 {
@@ -3520,6 +4314,7 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
     let displays_error = displays
         .is_empty()
         .then(|| "No displays were found.".to_string());
+    let recent_pcs = recent::load(&recent::recent_path(&data_dir));
     let mut state = AppState {
         page: start_page,
         settings,
@@ -3573,6 +4368,14 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
         auto_start_retry_at: None,
         port_invalid: false,
         timer_ticks: 0,
+        recent: recent_pcs,
+        desk_client_address: None,
+        elevated: is_elevated(),
+        update_live: Arc::new(Mutex::new(UpdateUi::new())),
+        update_seen: 0,
+        diag_modal: None,
+        log_modal: None,
+        last_tray_tip: String::new(),
     };
     let port_text = state.settings.port.to_string();
     state.field_mut(FieldId::Port).set_text(&port_text);
@@ -3596,6 +4399,7 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
     }
     refresh_autostart(&mut state);
     migrate_legacy_autostart(&mut state);
+    start_update_check(&mut state);
     if start_in_tray {
         // Start sharing with the saved host-code.txt, so the other PC can reconnect with the
         // same pairing code right after Windows logs in. The poll retries until the host
@@ -3604,6 +4408,9 @@ fn show_app_with(start_page: Page, start_in_tray: bool) -> Result<(), String> {
         state.auto_start_pending = true;
         state.auto_start_retry_at = Some(Instant::now() + AUTO_START_RETRY);
         start_sharing(&mut state);
+        if state.settings.desk_autostart {
+            start_desk_host(&mut state);
+        }
     }
 
     let state_ptr = Box::into_raw(Box::new(state));
@@ -4268,6 +5075,14 @@ mod tests {
             auto_start_retry_at: None,
             port_invalid: false,
             timer_ticks: 0,
+            recent: Vec::new(),
+            desk_client_address: None,
+            elevated: false,
+            update_live: Arc::new(Mutex::new(UpdateUi::new())),
+            update_seen: 0,
+            diag_modal: None,
+            log_modal: None,
+            last_tray_tip: String::new(),
         }
     }
 
@@ -4449,5 +5264,167 @@ mod tests {
         auto_connect_after_find(&mut state, ServiceKind::Desk);
         assert!(state.desk.handle.is_none());
         assert_eq!(state.field(FieldId::DeskCode).text(), "typed-code");
+    }
+
+    #[test]
+    fn tools_tab_lists_tools_and_modals_block_the_page() {
+        let mut state = test_state();
+        state.page = Page::Settings;
+        state.settings_tab = SettingsTab::Tools;
+        let list = targets(&state);
+        assert!(list.iter().any(|(_, t)| *t == Target::CheckUpdates));
+        assert!(list.iter().any(|(_, t)| *t == Target::RunSelfTest));
+        assert!(list.iter().any(|(_, t)| *t == Target::ViewLog));
+        assert!(list.iter().any(|(_, t)| *t == Target::RestartAdmin));
+        assert!(!list.iter().any(|(_, t)| *t == Target::OpenDownload));
+
+        // A newer release adds the download button.
+        {
+            let mut update = state.update_live.lock().unwrap();
+            update.phase = UpdatePhase::Done(UpdateStatus::Newer {
+                version: "2099.1.1".into(),
+                url: "https://github.com/cronner/RustUnion/releases/tag/v2099.1.1".into(),
+            });
+        }
+        assert!(
+            targets(&state)
+                .iter()
+                .any(|(_, t)| *t == Target::OpenDownload)
+        );
+
+        // The log modal only exposes its own buttons.
+        state.log_modal = Some(LogModal {
+            scroll_from_bottom: 0,
+        });
+        let names: Vec<Target> = targets(&state).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            names,
+            vec![Target::CloseModal, Target::CopyLog, Target::ClearLog]
+        );
+        assert_eq!(
+            focus_order(&state),
+            vec![
+                Focus::Target(Target::CloseModal),
+                Focus::Target(Target::CopyLog),
+                Focus::Target(Target::ClearLog),
+            ]
+        );
+        state.log_modal = None;
+
+        // The self-test modal only exposes Close.
+        state.diag_modal = Some(Vec::new());
+        let names: Vec<Target> = targets(&state).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(names, vec![Target::CloseModal]);
+        assert_eq!(focus_order(&state), vec![Focus::Target(Target::CloseModal)]);
+    }
+
+    #[test]
+    fn preset_buttons_apply_and_save_settings() {
+        let mut state = test_state();
+        let dir =
+            std::env::temp_dir().join(format!("rustunion-preset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.data_dir = dir.clone();
+        state.page = Page::Settings;
+        state.settings_tab = SettingsTab::RemoteDesktop;
+        activate(&mut state, HWND::default(), Target::SegmentPreset(2));
+        assert_eq!(state.settings.fps, 60);
+        assert_eq!(state.settings.bitrate_mbps, 16);
+        assert!(!state.settings.adaptive);
+        assert_eq!(state.settings.active_preset(), Some(QualityPreset::Video));
+        assert_eq!(Settings::load(&dir), state.settings);
+        activate(&mut state, HWND::default(), Target::SegmentPreset(1));
+        assert_eq!(state.settings.fps, 15);
+        assert_eq!(state.settings.bitrate_mbps, 8);
+        assert!(!state.settings.adaptive);
+        assert_eq!(state.settings.active_preset(), Some(QualityPreset::Text));
+        activate(&mut state, HWND::default(), Target::SegmentPreset(0));
+        assert!(state.settings.adaptive);
+        assert_eq!(state.settings.fps, 30);
+        assert_eq!(state.settings.active_preset(), Some(QualityPreset::Auto));
+        activate(&mut state, HWND::default(), Target::Toggle(ToggleId::Audio));
+        assert!(!state.settings.audio);
+        activate(
+            &mut state,
+            HWND::default(),
+            Target::Toggle(ToggleId::DeskAutostart),
+        );
+        assert!(state.settings.desk_autostart);
+        assert_eq!(Settings::load(&dir), state.settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_address_helpers_and_clickable_entries() {
+        assert_eq!(recent_host("192.168.1.20:4252"), "192.168.1.20");
+        assert_eq!(recent_host("192.168.1.20"), "192.168.1.20");
+        assert_eq!(recent_host("[::1]:4252"), "::1");
+        assert!(recent_matches("192.168.1.20:4252", "192.168.1.20"));
+        assert!(recent_matches("PC.LAN", "pc.lan:4260"));
+        assert!(recent_matches("PC.LAN:4252", "pc.lan:4252"));
+        assert!(!recent_matches("192.168.1.20:4252", "192.168.1.20:4260"));
+        assert_eq!(
+            host_ipv4("192.168.1.20:4260"),
+            Some(Ipv4Addr::new(192, 168, 1, 20))
+        );
+        assert_eq!(host_ipv4("example.com:4252"), None);
+
+        let mut state = test_state();
+        state.page = Page::Connect;
+        state.recent.push(RecentPc {
+            name: "Office PC".into(),
+            address: "192.168.1.20:4252".into(),
+            mac: Some("aa:bb:cc:dd:ee:ff".into()),
+            last_used: 0,
+        });
+        state.recent.push(RecentPc {
+            name: "Office Desk".into(),
+            address: "192.168.1.20:4260".into(),
+            mac: None,
+            last_used: 0,
+        });
+        // Each page shows only the entries for its own port.
+        let list = targets(&state);
+        assert!(list.iter().any(|(_, t)| *t == Target::RecentPc(0)));
+        assert!(list.iter().any(|(_, t)| *t == Target::WakeRecent(0)));
+        assert!(!list.iter().any(|(_, t)| *t == Target::RecentPc(1)));
+        activate(&mut state, HWND::default(), Target::RecentPc(0));
+        assert_eq!(state.field(FieldId::Address).text(), "192.168.1.20:4252");
+        state.page = Page::UseInput;
+        let list = targets(&state);
+        assert!(list.iter().any(|(_, t)| *t == Target::RecentPc(1)));
+        assert!(!list.iter().any(|(_, t)| *t == Target::RecentPc(0)));
+        activate(&mut state, HWND::default(), Target::RecentPc(1));
+        assert_eq!(
+            state.field(FieldId::DeskAddress).text(),
+            "192.168.1.20:4260"
+        );
+    }
+
+    #[test]
+    fn update_status_messages_and_url_validation() {
+        assert!(update_status_text(&UpdatePhase::Checking).contains("Checking"));
+        assert!(
+            update_status_text(&UpdatePhase::Done(UpdateStatus::UpToDate)).contains("up to date")
+        );
+        assert!(
+            update_status_text(&UpdatePhase::Done(UpdateStatus::Newer {
+                version: "2099.1.1".into(),
+                url: "https://github.com/cronner/RustUnion/releases/tag/v2099.1.1".into(),
+            }))
+            .contains("2099.1.1")
+        );
+        assert!(valid_release_url(
+            "https://github.com/cronner/RustUnion/releases/tag/v2099.1.1"
+        ));
+        assert!(!valid_release_url("https://example.com/"));
+        assert!(!valid_release_url(
+            "https://github.com/cronner/RustUnion/evil\n"
+        ));
+    }
+
+    #[test]
+    fn elevated_restart_waits_for_the_old_instance() {
+        assert!(RESTART_MUTEX_RETRY * RESTART_MUTEX_ATTEMPTS as u32 >= Duration::from_secs(5));
     }
 }

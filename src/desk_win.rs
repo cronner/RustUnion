@@ -77,14 +77,15 @@ use crate::config;
 use crate::desk::{
     ClipboardTracker, DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput,
     DeskMessage, DisplayRect, Edge, MAX_CLIPBOARD_LEN, MAX_NAME_LEN, MAX_TITLE_LEN,
-    at_barrier_edge, clamp_to_display, crossed_edge, in_handover_grace, logical_motion_step,
-    parking_point, return_point, returned_window_position, scale_to_logical, vertical_fraction,
-    viewer_placement, warp_point,
+    arm_return_barrier, at_barrier_edge, barrier_clearance, clamp_to_display, crossed_edge,
+    entry_edge_for, in_handover_grace, logical_motion_step, parking_point, return_point,
+    returned_window_position, scale_to_logical, vertical_fraction, viewer_placement, warp_point,
 };
 use crate::displays;
 use crate::host::{self, HostOptions, SourceChoice};
 use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::Liveness;
+use crate::ratelimit::RateLimiter;
 use crate::secure::{SecureConnection, SecureError};
 
 /// Callback that receives desk session events.
@@ -241,6 +242,9 @@ thread_local! {
     static MOTION_REMAINDER: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
     /// When control last returned to this PC (server), for the handover grace.
     static RELEASED_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// Client: whether the pointer has moved inward enough after entering for the barrier edge
+    /// to send control back to the sharing PC.
+    static RETURN_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Set when a hook event could not be queued because the session loop fell behind. The session
@@ -492,7 +496,7 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
                 let _ = SetCursorPos(parking.0, parking.1);
             }
             send_hook_event(HookEvent::Entered {
-                edge: edge.opposite(),
+                edge: entry_edge_for(edge),
                 window: candidate,
             });
             return true;
@@ -565,11 +569,17 @@ fn client_mouse(message: u32, pos: (i32, i32)) -> bool {
     let barrier = BARRIER_EDGE.with(std::cell::Cell::get);
     // Absolute pointer placement keeps the cursor inside the desktop, so also check the
     // outermost inside pixel of the barrier edge.
-    let reached = with_displays(|displays| {
-        crossed_edge(prev, pos, displays) == Some(barrier)
-            || at_barrier_edge(displays, pos, barrier)
+    let (reached, clearance) = with_displays(|displays| {
+        let reached = crossed_edge(prev, pos, displays) == Some(barrier)
+            || at_barrier_edge(displays, pos, barrier);
+        (reached, barrier_clearance(displays, pos, barrier))
     });
-    if reached {
+    let armed = RETURN_ARMED.with(|cell| {
+        let armed = arm_return_barrier(cell.get(), clearance);
+        cell.set(armed);
+        armed
+    });
+    if reached && armed {
         let was_active = EMULATION_ACTIVE.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -815,6 +825,7 @@ fn hook_thread_main(
                 HOOK_MSG_EXIT => break,
                 HOOK_MSG_RESYNC => {
                     PREV.with(|cell| cell.set(Some(unpack_point(msg.lParam.0))));
+                    RETURN_ARMED.with(|cell| cell.set(false));
                 }
                 _ => {}
             }
@@ -1267,6 +1278,9 @@ fn handoff_host_options(
         once: true,
         software: video.software,
         code: Some(code.to_owned()),
+        audio: false,
+        clipboard: false,
+        adaptive: true,
         ..HostOptions::default()
     }
 }
@@ -1436,6 +1450,25 @@ fn send_desk(conn: &mut SecureConnection, message: &DeskMessage) -> Result<(), S
     let bytes = message.encode().map_err(|e| e.to_string())?;
     conn.send(&bytes)
         .map_err(|e| format!("desk link send failed: {e}"))
+}
+
+/// The app version sent once in each direction after the desk greeting.
+fn version_message() -> DeskMessage {
+    DeskMessage::Version {
+        app: env!("CARGO_PKG_VERSION").to_owned(),
+    }
+}
+
+/// Warn when the other PC runs another RustUnion version; both PCs must match to pair.
+fn check_peer_version(app: &str) {
+    if app == env!("CARGO_PKG_VERSION") {
+        log::debug!("Desk peer runs RustUnion {app}");
+    } else {
+        log::warn!(
+            "The other PC runs RustUnion {app}; this PC runs {}; update RustUnion on both PCs to the same version",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }
 
 fn flush_move(conn: &mut SecureConnection, pending: &mut (i32, i32)) -> Result<(), String> {
@@ -1660,6 +1693,7 @@ fn run_desk_host_with(
         );
     }
     let mut last_error: Option<String> = None;
+    let mut rate_limiter = RateLimiter::new(5, Duration::from_secs(60), Duration::from_secs(60));
     loop {
         if stop.load(Ordering::Acquire) {
             on_event(DeskEvent::Stopped);
@@ -1679,6 +1713,15 @@ fn run_desk_host_with(
                 return Err(message);
             }
         };
+        let peer_ip = peer.ip();
+        if let Err(wait) = rate_limiter.check(peer_ip, Instant::now()) {
+            eprintln!(
+                "Desk connection from {peer} is blocked for {} s after too many failed attempts",
+                wait.as_secs().max(1)
+            );
+            drop(stream);
+            continue;
+        }
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let accepted = if options.approval.is_some() {
@@ -1691,6 +1734,7 @@ fn run_desk_host_with(
         let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
+                rate_limiter.record_failure(peer_ip, Instant::now());
                 eprintln!("A PC at {peer} failed the pairing handshake: {e}");
                 let message = "A PC failed the pairing handshake (wrong pairing code?)".to_owned();
                 if last_error.as_deref() != Some(message.as_str()) {
@@ -1707,6 +1751,7 @@ fn run_desk_host_with(
                 return Ok(());
             }
             HelloOutcome::Error(e) => {
+                rate_limiter.record_failure(peer_ip, Instant::now());
                 eprintln!("A PC at {peer} sent an invalid greeting: {e}");
                 on_event(DeskEvent::Error(format!(
                     "A PC at {peer} sent an invalid greeting"
@@ -1715,6 +1760,7 @@ fn run_desk_host_with(
             }
             HelloOutcome::Hello { name, version } => {
                 if version != DESK_PROTOCOL_VERSION {
+                    rate_limiter.record_failure(peer_ip, Instant::now());
                     let message = format!(
                         "A PC at {peer} uses desk protocol {version}; this RustUnion uses {DESK_PROTOCOL_VERSION}"
                     );
@@ -1756,6 +1802,8 @@ fn run_desk_host_with(
                             println!("Desk client \"{name}\" from {peer} was approved");
                         }
                         ApprovalOutcome::Denied => {
+                            // A user's explicit Deny is not a failed handshake and must not
+                            // consume the lockout budget for that IP address.
                             let _ = send_desk(&mut conn, &DeskMessage::ApprovalDenied);
                             drain_after_denial(&mut conn);
                             println!("Desk client \"{name}\" from {peer} was denied");
@@ -1773,10 +1821,17 @@ fn run_desk_host_with(
                     name: server_name.clone(),
                 };
                 if let Err(e) = send_desk(&mut conn, &welcome) {
+                    rate_limiter.record_failure(peer_ip, Instant::now());
                     eprintln!("Could not greet {peer}: {e}");
                     on_event(DeskEvent::Error(e));
                     continue;
                 }
+                if let Err(e) = send_desk(&mut conn, &version_message()) {
+                    // Version is informational; do not fail the session if the client leaves
+                    // right after the greeting.
+                    eprintln!("Could not send the RustUnion version to {peer}: {e}");
+                }
+                rate_limiter.record_success(peer_ip);
                 println!("Desk client \"{name}\" connected from {peer}");
                 on_event(DeskEvent::Connected {
                     name,
@@ -2069,6 +2124,7 @@ fn run_host_session(
                             }
                         }
                         DeskMessage::Pong => {}
+                        DeskMessage::Version { app } => check_peer_version(&app),
                         DeskMessage::Clipboard { text } => clipboard.receive(&text),
                         _ => {}
                     }
@@ -2435,6 +2491,7 @@ fn run_client_once(
                     println!("The sharing PC declined the connection.");
                     return Ok(ClientOnce::Denied);
                 }
+                DeskMessage::Version { app } => check_peer_version(&app),
                 DeskMessage::Welcome {
                     version,
                     edge,
@@ -2464,15 +2521,18 @@ fn run_client_once(
         }
     };
     println!(
-        "Connected to \"{server_name}\" ({address_text}); it sits at this PC's {} edge.",
-        server_edge.opposite().name()
+        "Connected to \"{server_name}\" ({address_text}); the pointer enters at this PC's {} edge.",
+        entry_edge_for(server_edge).name()
     );
+    if let Err(e) = send_desk(&mut conn, &version_message()) {
+        return Err(format!("could not send the RustUnion version: {e}"));
+    }
     *was_connected = true;
     emit(DeskEvent::Connected {
         name: server_name,
         peer: address_text,
     });
-    let barrier = server_edge.opposite();
+    let barrier = entry_edge_for(server_edge);
     let session_code = code.as_ref().map(|(display, _)| display.clone());
     let result = run_client_session(
         &mut conn,
@@ -2550,6 +2610,8 @@ fn spawn_viewer(
         command.arg("--code").arg(code);
     }
     command.arg("--no-reconnect");
+    // The viewer shows the send-back hint and lets Ctrl+Shift+B close it.
+    command.arg("--handoff");
     if let Some((x, y, width, height)) = placement {
         command.arg("--position").arg(format!("{x},{y}"));
         command.arg("--size").arg(format!("{width}x{height}"));
@@ -2707,6 +2769,7 @@ fn run_client_session(
                             }
                         }
                         DeskMessage::Pong => {}
+                        DeskMessage::Version { app } => check_peer_version(&app),
                         DeskMessage::Clipboard { text } => clipboard.receive(&text),
                         _ => {}
                     }
@@ -2951,6 +3014,19 @@ mod tests {
                 version: DESK_PROTOCOL_VERSION,
                 edge: Edge::Right,
                 name: "Test PC".into(),
+            }
+        );
+        // The sharing PC sends its app version right after Welcome.
+        let version = loop {
+            match conn.poll_recv().expect("poll") {
+                Some(bytes) => break DeskMessage::decode(&bytes).expect("decode"),
+                None => assert!(Instant::now() < deadline, "no version arrived"),
+            }
+        };
+        assert_eq!(
+            version,
+            DeskMessage::Version {
+                app: env!("CARGO_PKG_VERSION").to_owned(),
             }
         );
         // Leave is accepted and a keepalive is answered.
@@ -3306,6 +3382,7 @@ mod tests {
                 name: "Test PC".into(),
             }
         );
+        assert!(matches!(recv(&mut conn), DeskMessage::Version { .. }));
         send_desk(&mut conn, &DeskMessage::Leave).expect("leave");
         stop.store(true, Ordering::Release);
         drop(conn);

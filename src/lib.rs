@@ -17,22 +17,34 @@
 //! 4260) without typing an address. Nothing here depends on another DeskUnion component.
 
 pub mod approval;
+pub mod clipboard_sync;
 pub mod config;
 pub mod desk;
+pub mod diagnostics;
 pub mod discovery;
+pub mod filexfer;
+pub mod logbuf;
 pub mod pairing;
 pub mod protocol;
+pub mod ratelimit;
+pub mod recent;
 pub mod secure;
 pub mod settings;
 pub mod snapshot;
 pub mod textfield;
+pub mod update_check;
+pub mod wol;
 
 #[cfg(windows)]
 pub mod app_ui;
 #[cfg(windows)]
 mod app_view;
 #[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
 pub mod autostart;
+#[cfg(windows)]
+pub mod clipboard_win;
 #[cfg(windows)]
 pub mod demo;
 #[cfg(windows)]

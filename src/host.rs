@@ -13,27 +13,32 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kessel_video::{
     CaptureConstraints, ContentHint, EncodeOptions, EncoderConfig, FrameSource, ImplPreference,
-    ScreenKind, ScreenSelection, ScreenSourceInfo, SourceEvent, VideoBackend, VideoEncoder,
+    Rates, ScreenKind, ScreenSelection, ScreenSourceInfo, SourceEvent, VideoBackend, VideoEncoder,
     VideoError, VideoFrame, no_wake,
 };
 use log::{debug, info, warn};
 
 use crate::approval::{ApprovalCenter, ApprovalKind, ApprovalOutcome, drain_after_denial};
+use crate::audio::SystemAudioCapture;
+use crate::clipboard_sync::ClipboardSync;
+use crate::clipboard_win::SystemClipboard;
 use crate::config;
 use crate::discovery;
+use crate::filexfer::FileReceiver;
 use crate::input::{InputHandler, InputMode, InputTarget};
 use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::{
-    Codec, FrameMeta, Liveness, MAX_TITLE_LEN, Message, StreamInfo, decode_message,
-    encode_frame_chunks, encode_message,
+    Codec, FrameMeta, Liveness, MAX_AUDIO_CHUNK, MAX_TITLE_LEN, Message, StreamInfo,
+    decode_message, encode_frame_chunks, encode_message,
 };
+use crate::ratelimit::RateLimiter;
 use crate::secure::{SecureConnection, SecureError};
 use crate::winutil::{coded_size_for, is_peer_gone, system_backend, truncate_utf8};
 
@@ -121,6 +126,12 @@ pub struct HostOptions {
     /// match) before the stream starts. `None` accepts viewers after the handshake; the CLI and
     /// automated tests use that.
     pub approval: Option<Arc<ApprovalCenter>>,
+    /// Capture the host's system audio (WASAPI loopback) and send it to the viewer.
+    pub audio: bool,
+    /// Synchronize copied plain text with the viewer's clipboard.
+    pub clipboard: bool,
+    /// Lower and raise the H.264 bitrate automatically when the network is slow or recovers.
+    pub adaptive: bool,
 }
 
 impl Default for HostOptions {
@@ -139,6 +150,9 @@ impl Default for HostOptions {
             once: false,
             code: None,
             approval: None,
+            audio: false,
+            clipboard: false,
+            adaptive: true,
         }
     }
 }
@@ -324,12 +338,25 @@ fn wait_for_connect_request(
         match conn.poll_recv() {
             Ok(Some(bytes)) => match decode_message(&bytes) {
                 Ok(Message::ConnectRequest { name }) => return RequestOutcome::Request { name },
+                Ok(Message::Version { app }) => {
+                    warn_if_version_differs(&app);
+                }
                 Ok(_) => return RequestOutcome::Error("expected a connect request".into()),
                 Err(e) => return RequestOutcome::Error(e.to_string()),
             },
             Ok(None) => thread::sleep(Duration::from_millis(2)),
             Err(e) => return RequestOutcome::Error(format!("connection failed: {e}")),
         }
+    }
+}
+
+/// Logs a warning when the viewer runs another RustUnion version.
+fn warn_if_version_differs(app: &str) {
+    let ours = env!("CARGO_PKG_VERSION");
+    if app != ours {
+        warn!(
+            "viewer runs RustUnion {app}; this host runs {ours}; update both PCs to the same version"
+        );
     }
 }
 
@@ -482,6 +509,7 @@ fn run_host_loop(
             .set_nonblocking(true)
             .map_err(|e| format!("could not set listener mode: {e}"))?;
     }
+    let mut limiter = RateLimiter::new(5, Duration::from_secs(60), Duration::from_secs(60));
     loop {
         if should_stop() {
             emit(HostEvent::Stopped);
@@ -516,6 +544,14 @@ fn run_host_loop(
             )));
             continue;
         }
+        if let Err(wait) = limiter.check(peer.ip(), Instant::now()) {
+            eprintln!(
+                "Connection from {peer} is rate-limited after repeated failures; retry in {:.0} s",
+                wait.as_secs_f64().ceil()
+            );
+            drop(stream);
+            continue;
+        }
         println!("Viewer connection from {peer}");
         let accepted = if options.approval.is_some() {
             // A PC that found this host on the network may pair without a code; its user sees
@@ -527,6 +563,7 @@ fn run_host_loop(
         let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
+                limiter.record_failure(peer.ip(), Instant::now());
                 eprintln!("Handshake from {peer} rejected: {e}");
                 emit(HostEvent::SessionError(format!(
                     "a viewer from {peer} failed the pairing handshake"
@@ -542,6 +579,7 @@ fn run_host_loop(
                 return Ok(());
             }
             RequestOutcome::Error(e) => {
+                limiter.record_failure(peer.ip(), Instant::now());
                 eprintln!("Viewer connection from {peer} could not start: {e}");
                 emit(HostEvent::SessionError(format!(
                     "a viewer from {peer} could not start: {e}"
@@ -607,6 +645,8 @@ fn run_host_loop(
                     println!("Viewer \"{viewer_name}\" at {peer} was approved");
                 }
                 ApprovalOutcome::Denied => {
+                    // A user's explicit Deny is not a failed handshake and must not consume
+                    // the lockout budget for that IP address.
                     if let Ok(denied) = encode_message(&Message::ApprovalDenied) {
                         let _ = conn.send(&denied);
                     }
@@ -624,6 +664,7 @@ fn run_host_loop(
                 }
             }
         }
+        limiter.record_success(peer.ip());
         emit(HostEvent::ViewerConnected { peer });
         let input = match &input_mode {
             Some(mode) => match InputHandler::new(input_target, mode.clone()) {
@@ -679,7 +720,7 @@ fn run_host_loop(
             setup.info.fps,
             setup.encoder_desc
         );
-        match run_session(&mut conn, setup, input, stop.as_deref()) {
+        match run_session(&mut conn, setup, input, &options, stop.as_deref()) {
             Ok(summary) => {
                 println!("{summary}");
                 emit(HostEvent::ViewerDisconnected);
@@ -725,7 +766,7 @@ impl SessionSetup {
         let wake = no_wake();
         let mut constraints =
             CaptureConstraints::new(options.max_width, options.max_height, options.fps);
-        constraints.cursor = options.cursor;
+        constraints.cursor = options.cursor && !options.input;
         let mut source = backend
             .open_screen(selection, constraints, wake.clone())
             .map_err(|e| format!("open capture: {e}"))?;
@@ -840,6 +881,29 @@ enum SendOutcome {
     Failed(String),
 }
 
+fn send_message(conn: &mut SecureConnection, message: &Message) -> Result<(), SendOutcome> {
+    let bytes =
+        encode_message(message).map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
+    conn.send(&bytes).map_err(|e| {
+        if is_peer_gone(&e) {
+            SendOutcome::PeerGone
+        } else {
+            SendOutcome::Failed(format!("send: {e}"))
+        }
+    })
+}
+
+/// Folder where files dragged onto the viewer are saved on the host.
+fn file_receive_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let downloads = PathBuf::from(profile).join("Downloads");
+        if downloads.is_dir() {
+            return downloads.join("RustUnion");
+        }
+    }
+    config::data_dir().join("received")
+}
+
 fn send_video_frame(
     conn: &mut SecureConnection,
     info: &StreamInfo,
@@ -915,6 +979,7 @@ fn run_session(
     conn: &mut SecureConnection,
     setup: SessionSetup,
     mut input: Option<InputHandler>,
+    options: &HostOptions,
     stop: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let SessionSetup {
@@ -928,13 +993,61 @@ fn run_session(
         encode_message(&Message::StreamInfo(info.clone())).map_err(|e| format!("protocol: {e}"))?;
     conn.send(&info_message)
         .map_err(|e| format!("send stream info: {e}"))?;
+    let version_message = encode_message(&Message::Version {
+        app: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+    .map_err(|e| format!("protocol: {e}"))?;
+    conn.send(&version_message)
+        .map_err(|e| format!("send version: {e}"))?;
+
+    let mut audio: Option<(SystemAudioCapture, Instant)> = None;
+    if options.audio {
+        match SystemAudioCapture::start() {
+            Ok((capture, format)) => {
+                let format_message = Message::AudioFormat {
+                    sample_rate: format.sample_rate,
+                    channels: format.channels,
+                    bits: 16,
+                };
+                match send_message(conn, &format_message) {
+                    Ok(()) => {
+                        info!(
+                            "system audio: {} Hz, {} channel(s)",
+                            format.sample_rate, format.channels
+                        );
+                        audio = Some((capture, Instant::now()));
+                    }
+                    Err(SendOutcome::PeerGone) => return Err("viewer disconnected".into()),
+                    Err(SendOutcome::Failed(e)) => return Err(e),
+                }
+            }
+            Err(e) => warn!("system audio is off: {e}"),
+        }
+    }
+    let clip_io = SystemClipboard;
+    let mut clipboard = options.clipboard.then(|| ClipboardSync::start(&clip_io));
+    let mut files: Option<FileReceiver> = None;
 
     let (frame_tx, frame_rx) = mpsc::sync_channel::<OutFrame>(FRAME_QUEUE_DEPTH);
     let (ctl_tx, ctl_rx) = mpsc::channel::<()>();
+    let (rate_tx, rate_rx) = mpsc::channel::<u32>();
+    let dropped_frames = Arc::new(AtomicU64::new(0));
+    let stream_dropped = Arc::clone(&dropped_frames);
     let stream_info = info.clone();
     let stream_handle = thread::Builder::new()
         .name("rustunion-stream".into())
-        .spawn(move || stream_loop(source, first_frame, encoder, stream_info, frame_tx, ctl_rx))
+        .spawn(move || {
+            stream_loop(
+                source,
+                first_frame,
+                encoder,
+                stream_info,
+                frame_tx,
+                ctl_rx,
+                rate_rx,
+                stream_dropped,
+            )
+        })
         .map_err(|e| format!("could not spawn encode thread: {e}"))?;
 
     let started = Instant::now();
@@ -948,6 +1061,13 @@ fn run_session(
     let mut viewer_timed_out = false;
     let mut input_ignored: u64 = 0;
     let mut liveness = Liveness::new(Instant::now());
+    let base_bps = options.bitrate_bps;
+    let min_bps = (base_bps / 4).max(300_000).min(base_bps);
+    let mut target_bps = base_bps;
+    let mut last_rate_check = Instant::now();
+    let mut last_rate_adjust = Instant::now();
+    let mut last_sent_snapshot: u64 = 0;
+    let mut last_dropped_snapshot: u64 = 0;
 
     'session: loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -1003,6 +1123,104 @@ fn run_session(
                     }
                     Ok(Message::Goodbye) => break,
                     Ok(Message::KeepAlive) => {}
+                    Ok(Message::Version { app }) => warn_if_version_differs(&app),
+                    Ok(Message::ClipboardText { text }) => {
+                        if let Some(sync) = clipboard.as_mut()
+                            && !sync.receive(&clip_io, &text)
+                        {
+                            debug!("could not write the viewer's clipboard text");
+                        }
+                    }
+                    Ok(Message::FileOffer { id, name, size }) => {
+                        let receiver =
+                            files.get_or_insert_with(|| FileReceiver::new(file_receive_dir()));
+                        let ok = match receiver.on_offer(id, &name, size) {
+                            Ok(accepted) => {
+                                info!(
+                                    "receiving file \"{}\" ({} bytes) into {}",
+                                    accepted.name,
+                                    accepted.size,
+                                    accepted.destination.display()
+                                );
+                                true
+                            }
+                            Err(e) => {
+                                warn!("file offer rejected: {e}");
+                                false
+                            }
+                        };
+                        match send_message(conn, &Message::FileAck { id, ok }) {
+                            Ok(()) => {}
+                            Err(SendOutcome::PeerGone) => {
+                                peer_gone = true;
+                                break;
+                            }
+                            Err(SendOutcome::Failed(e)) => {
+                                network_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::FileChunk { id, data }) => {
+                        let outcome = match files.as_mut() {
+                            Some(receiver) => match receiver.on_chunk(id, &data) {
+                                Ok(()) => Ok(()),
+                                Err(e) => {
+                                    receiver.cancel();
+                                    Err(e)
+                                }
+                            },
+                            None => Err("no file transfer is active".into()),
+                        };
+                        if let Err(e) = outcome {
+                            warn!("file chunk rejected: {e}");
+                            match send_message(conn, &Message::FileAck { id, ok: false }) {
+                                Ok(()) => {}
+                                Err(SendOutcome::PeerGone) => {
+                                    peer_gone = true;
+                                    break;
+                                }
+                                Err(SendOutcome::Failed(e)) => {
+                                    network_error = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Message::FileDone { id }) => {
+                        let result = match files.as_mut() {
+                            Some(receiver) => match receiver.on_done(id) {
+                                Ok(path) => Ok(path),
+                                Err(e) => {
+                                    receiver.cancel();
+                                    Err(e)
+                                }
+                            },
+                            None => Err("no file transfer is active".into()),
+                        };
+                        let ok = match result {
+                            Ok(path) => {
+                                info!("file saved to {}", path.display());
+                                println!("File saved to {}", path.display());
+                                true
+                            }
+                            Err(e) => {
+                                warn!("file transfer failed: {e}");
+                                false
+                            }
+                        };
+                        match send_message(conn, &Message::FileAck { id, ok }) {
+                            Ok(()) => {}
+                            Err(SendOutcome::PeerGone) => {
+                                peer_gone = true;
+                                break;
+                            }
+                            Err(SendOutcome::Failed(e)) => {
+                                network_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
                     Ok(
                         message @ (Message::PointerMove { .. }
                         | Message::PointerButton { .. }
@@ -1060,6 +1278,115 @@ fn run_session(
                 }
             }
         }
+        if let Some(sync) = clipboard.as_mut()
+            && let Some(text) = sync.poll(&clip_io, now)
+        {
+            match send_message(conn, &Message::ClipboardText { text }) {
+                Ok(()) => {}
+                Err(SendOutcome::PeerGone) => {
+                    peer_gone = true;
+                    break;
+                }
+                Err(SendOutcome::Failed(e)) => {
+                    network_error = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut audio_failed = false;
+        let mut audio_send_error: Option<SendOutcome> = None;
+        if let Some((capture, next_poll)) = audio.as_mut()
+            && now >= *next_poll
+        {
+            *next_poll = now + Duration::from_millis(10);
+            match capture.poll() {
+                Ok(packets) => {
+                    let mut chunks_this_tick = 0usize;
+                    'audio: for packet in packets {
+                        for chunk in packet.chunks(MAX_AUDIO_CHUNK) {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if chunks_this_tick >= 4 {
+                                debug!("system audio backlog dropped");
+                                break 'audio;
+                            }
+                            match send_message(
+                                conn,
+                                &Message::AudioChunk {
+                                    data: chunk.to_vec(),
+                                },
+                            ) {
+                                Ok(()) => chunks_this_tick += 1,
+                                Err(e) => {
+                                    audio_send_error = Some(e);
+                                    break 'audio;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("system audio capture ended: {e}");
+                    audio_failed = true;
+                }
+            }
+        }
+        if audio_failed {
+            audio = None;
+        }
+        if let Some(error) = audio_send_error {
+            match error {
+                SendOutcome::PeerGone => {
+                    peer_gone = true;
+                    break;
+                }
+                SendOutcome::Failed(e) => {
+                    network_error = Some(e);
+                    break;
+                }
+            }
+        }
+        if options.adaptive && now.duration_since(last_rate_check) >= Duration::from_secs(1) {
+            last_rate_check = now;
+            let dropped = dropped_frames.load(Ordering::Relaxed);
+            let dropped_delta = dropped.saturating_sub(last_dropped_snapshot);
+            let sent_delta = frames_sent.saturating_sub(last_sent_snapshot);
+            last_dropped_snapshot = dropped;
+            last_sent_snapshot = frames_sent;
+            let since_adjust = now.duration_since(last_rate_adjust);
+            if let Some(next_bps) = adapt_bitrate(
+                target_bps,
+                base_bps,
+                min_bps,
+                dropped_delta,
+                sent_delta,
+                since_adjust,
+            ) {
+                let lowered = next_bps < target_bps;
+                target_bps = next_bps;
+                let _ = rate_tx.send(target_bps);
+                last_rate_adjust = now;
+                if lowered {
+                    info!(
+                        "network backpressure: bitrate lowered to {} kbit/s",
+                        target_bps / 1000
+                    );
+                } else {
+                    info!(
+                        "network recovered: bitrate raised to {} kbit/s",
+                        target_bps / 1000
+                    );
+                }
+            } else if dropped_delta > 0 {
+                // Keep the 1 s lowering interval ticking even when the floor was already hit.
+                let attempts = dropped_delta + sent_delta;
+                let pressure = attempts == 0 || dropped_delta.saturating_mul(10) >= attempts;
+                if pressure && since_adjust >= Duration::from_secs(1) {
+                    last_rate_adjust = now;
+                }
+            }
+        }
     }
 
     // Release every key and mouse button before the capture thread is joined, so a viewer that
@@ -1070,6 +1397,7 @@ fn run_session(
     let input_stats = input.as_ref().map(|handler| handler.stats().clone());
     drop(frame_rx);
     drop(ctl_tx);
+    drop(rate_tx);
     let stream_result = match stream_handle.join() {
         Ok(result) => result,
         Err(_) => Err("encode thread panicked".into()),
@@ -1133,6 +1461,7 @@ fn run_session(
     Ok(line)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_loop(
     mut source: Box<dyn FrameSource>,
     first_frame: VideoFrame,
@@ -1140,6 +1469,8 @@ fn stream_loop(
     info: StreamInfo,
     frame_tx: SyncSender<OutFrame>,
     ctl_rx: Receiver<()>,
+    rate_rx: Receiver<u32>,
+    dropped_frames: Arc<AtomicU64>,
 ) -> Result<StreamSummary, String> {
     let mut summary = StreamSummary::default();
     let mut pending = Some(first_frame);
@@ -1153,6 +1484,15 @@ fn stream_loop(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'outer,
             }
+        }
+        let mut new_rate: Option<u32> = None;
+        while let Ok(bitrate_bps) = rate_rx.try_recv() {
+            new_rate = Some(bitrate_bps);
+        }
+        if let Some(bitrate_bps) = new_rate
+            && let Err(e) = encoder.set_rates(Rates::new(bitrate_bps, u32::from(info.fps)))
+        {
+            warn!("could not change the encoder bitrate: {e}");
         }
 
         let mut frame = pending.take();
@@ -1213,6 +1553,7 @@ fn stream_loop(
                         }
                         Err(TrySendError::Full(_)) => {
                             summary.frames_dropped += 1;
+                            dropped_frames.fetch_add(1, Ordering::Relaxed);
                             gate.mark_dropped();
                             encoder.request_keyframe();
                         }
@@ -1236,9 +1577,82 @@ fn stream_loop(
     Ok(summary)
 }
 
+/// Applies one adaptive-bitrate decision.
+///
+/// With drop pressure (any drops and at least 10 % of attempts dropped) the target is lowered
+/// by 15 % at most once per second, never below `min_bps`. Without pressure it is raised by
+/// 10 % at most once every 5 s, never above `base_bps`. Returns `None` when nothing changes.
+fn adapt_bitrate(
+    target_bps: u32,
+    base_bps: u32,
+    min_bps: u32,
+    dropped_delta: u64,
+    sent_delta: u64,
+    since_adjust: Duration,
+) -> Option<u32> {
+    let attempts = dropped_delta + sent_delta;
+    let pressure =
+        dropped_delta > 0 && (attempts == 0 || dropped_delta.saturating_mul(10) >= attempts);
+    if pressure {
+        if since_adjust < Duration::from_secs(1) {
+            return None;
+        }
+        let reduced = ((u64::from(target_bps) * 85 / 100) as u32).max(min_bps);
+        (reduced < target_bps).then_some(reduced)
+    } else {
+        if target_bps >= base_bps || since_adjust < Duration::from_secs(5) {
+            return None;
+        }
+        let raised = ((u64::from(target_bps) * 110 / 100) as u32).min(base_bps);
+        (raised > target_bps).then_some(raised)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_bitrate_lowers_on_drop_pressure_and_respects_intervals() {
+        let base = 8_000_000;
+        let min = base / 4;
+        // Few drops (under 10 %) do not count as pressure.
+        assert_eq!(
+            adapt_bitrate(base, base, min, 1, 19, Duration::from_secs(1)),
+            None
+        );
+        // Enough drops lower by 15 %, but only once per second.
+        assert_eq!(
+            adapt_bitrate(base, base, min, 2, 18, Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(
+            adapt_bitrate(base, base, min, 2, 18, Duration::from_secs(1)),
+            Some(6_800_000)
+        );
+        // The floor stops further lowering.
+        assert_eq!(
+            adapt_bitrate(min, base, min, 5, 0, Duration::from_secs(1)),
+            None
+        );
+        // Recovery raises by 10 % with a 5 s interval and stops at the base rate.
+        assert_eq!(
+            adapt_bitrate(4_000_000, base, min, 0, 20, Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            adapt_bitrate(4_000_000, base, min, 0, 20, Duration::from_secs(5)),
+            Some(4_400_000)
+        );
+        assert_eq!(
+            adapt_bitrate(7_900_000, base, min, 0, 20, Duration::from_secs(5)),
+            Some(base)
+        );
+        assert_eq!(
+            adapt_bitrate(base, base, min, 0, 20, Duration::from_secs(60)),
+            None
+        );
+    }
 
     #[test]
     fn options_validate_ranges() {

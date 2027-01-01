@@ -9,6 +9,82 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2027.1.4] - 2027-01-01
+
+### Added
+
+- **Remote desktop system audio.** The remote desktop host can stream Windows system audio
+  (WASAPI loopback on the default output) to the viewer, which plays it on the PC's default
+  output. New `AudioFormat`/`AudioChunk` messages (protocol version 5) and `--no-audio` to
+  turn it off; the app has a **System audio** switch (on by default). Audio is off for
+  handed-off windows.
+- **Clipboard text sync in remote desktop.** Text copied on the host or in the viewer is
+  copied on the other PC, up to 65 000 bytes per copy, with echo suppression; new
+  `ClipboardText` message and
+  `--no-clipboard` option; the app has a **Clipboard sync** switch (on by default). Desk mode
+  keeps its existing clipboard sync.
+- **Drag-drop file upload to the host.** Drop files on the viewer window to copy them to the
+  sharing PC's `Downloads\RustUnion` folder (or the RustUnion data folder's `received`
+  folder when there is no `USERPROFILE`), one file at a time, up to 8 GiB per file. New
+  `FileOffer`/`FileChunk`/`FileDone`/`FileAck` messages; viewer-to-host only.
+- **Adaptive bitrate and quality presets.** The host lowers the bitrate when frames are
+  dropped and raises it again when the link recovers; **Settings → Video** has **Auto**,
+  **Text** and **Video** presets (Auto keeps adaptive bitrate at 30 fps / 8 Mbit/s, Text
+  15 fps / 8 Mbit/s, Video 60 fps / 16 Mbit/s). Adaptive bitrate is on by default and can be
+  switched off in Settings.
+- **Version exchange and update hint.** Host and viewer exchange app versions; the viewer
+  title shows `host <version>` and `update one PC` when the two PCs run different builds.
+  The host log and desk mode only log a mismatch. Desk protocol version 6 adds `Version`
+  (tag 13).
+- **Failed-handshake rate limit.** Stream host and desk host lock an IP out for 60 seconds
+  after 5 failed handshakes within 60 seconds. A user's **Deny** is not counted as a failed
+  handshake.
+- **Viewer shortcuts and stats.** F11 toggles full screen, `Ctrl+Shift+P` pauses input,
+  `Ctrl+Shift+B` sends back a handed-off window or closes the viewer, `Ctrl+Shift+Q`
+  releases stuck input. The title shows fps, dropped frames, decoder and host version.
+- **Recent PCs and Wake-on-LAN.** **Connect** and **Use input** remember up to 8 recently used
+  PCs keyed by host and port (`recent_pcs.tsv`), each page showing the entries for its port;
+  click one to fill the address, use **Wake** to send a magic packet (a missing MAC is
+  looked up on a background thread), and **Connect** wakes a saved PC automatically when its
+  MAC is known.
+- **Settings → Tools.** Update check against GitHub releases (compares versions only, never
+  downloads or installs; **Download page** opens the GitHub release page), **Restart as
+  administrator**, **Run self-test** (10 checks), **View log** (last 300 lines), **Copy log**
+  and **Clear log**. The log is kept in memory only.
+- **Share input at sign-in** (`desk_autostart`, off by default) starts **Share input** from the
+  `--tray` start together with the remote desktop host. The tray menu now toggles
+  **Start Share input** / **Stop Share input** / **Stop Use input** dynamically.
+
+### Changed
+
+- Stream protocol version 5 (`Version`, `ClipboardText`, `AudioFormat`, `AudioChunk`,
+  `FileOffer`, `FileChunk`, `FileDone`, `FileAck`) and desk protocol version 6 (`Version`).
+- New `settings.txt` fields: `desk_autostart` (default off), `audio` (on), `clipboard` (on),
+  `adaptive` (on). New CLI options `--no-audio` and `--no-clipboard` for `host` and `view`,
+  and `--handoff` for `view`; handed-off window streams run without audio, clipboard or file
+  upload.
+- `README.md`, `docs/guide.md` and `docs/desk-two-pc-test.md` describe the new features, the
+  protocol changes and the remaining manual two-PC checklist.
+
+- Drag-drop uploads now abort on the viewer when the host rejects the offer or a chunk, and
+  a silent audio packet is sized for PCM16 output. The stream host no longer counts a
+  user's **Deny** toward the failed-handshake limit.
+- Desk mode: leaving through the top edge now enters at the top of the other PC (the other
+  edges keep entering at the opposite edge), and the client's return barrier is the edge
+  where it entered. After entry the pointer must move `8` px further inward (`16` px from the
+  edge) before the barrier edge returns control, so continued upward motion after a top entry
+  does not bounce straight back to the sharing PC.
+
+### Verification
+
+- Covered by unit tests and loopback tests on one PC. Not exercised on a real desktop or two
+  real PCs: system audio capture/playback, the Windows clipboard path, drag-drop upload,
+  Wake-on-LAN, the elevated restart (UAC), GitHub update checks, the Tools dialogs, the tray
+  menu and **Share input at sign-in**. `cargo check --target aarch64-pc-windows-msvc`
+  passes, but no ARM64 release build or runtime test was made. Code signing is documented
+  only (needs a certificate); accessibility, mixed multi-monitor share-all, multiple
+  handed-off windows and a remembered handoff viewer size were not implemented.
+
 ## [2027.1.3] - 2027-01-01
 
 ### Fixed

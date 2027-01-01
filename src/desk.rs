@@ -28,11 +28,14 @@ pub const DESK_DEFAULT_PORT: u16 = 4260;
 /// to logical (96-DPI) pixels and absolute pointer positioning on the client; version 4 adds
 /// `ApproveCode` and `ApprovalDenied` (the user on the sharing PC approves each connection);
 /// version 5 adds `Paired`, sent after the sharing PC approves a connection that had no
-/// pairing code.
-pub const DESK_PROTOCOL_VERSION: u16 = 5;
+/// pairing code; version 6 adds `Version` with the app version.
+pub const DESK_PROTOCOL_VERSION: u16 = 6;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
+
+/// Maximum app version length in bytes.
+pub const MAX_VERSION_LEN: usize = 32;
 
 /// Maximum window title length in bytes.
 pub const MAX_TITLE_LEN: usize = 256;
@@ -57,6 +60,11 @@ const _: () = assert!(MAX_CLIPBOARD_MESSAGE + 16 <= crate::secure::MAX_NOISE_MES
 
 /// How far inside the entry edge the cursor is warped on the PC that receives control.
 pub const WARP_INSET: i32 = 8;
+
+/// How far inside the barrier edge the pointer must move after entering before touching the
+/// edge again returns control to the sharing PC. This stops pointer motion that keeps going
+/// toward the edge (for example upward after entering at the top) from bouncing straight back.
+pub const CLIENT_ENTRY_CLEARANCE: i32 = WARP_INSET * 2;
 
 /// How far inside the edge the cursor is placed when control returns to the PC with the mouse.
 pub const RETURN_INSET: i32 = 2;
@@ -221,6 +229,16 @@ impl Edge {
     }
 }
 
+/// The edge of the other PC where the pointer enters when it leaves the sharing PC through
+/// `server_edge`. Leaving through the top edge enters at the top of the other PC; the other
+/// edges enter at the opposite edge. The same edge is the client's barrier for returning.
+pub fn entry_edge_for(server_edge: Edge) -> Edge {
+    match server_edge {
+        Edge::Top => Edge::Top,
+        other => other.opposite(),
+    }
+}
+
 /// A mouse button forwarded over the desk link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeskButton {
@@ -309,6 +327,7 @@ const TAG_CLIPBOARD: u8 = 9;
 const TAG_APPROVE_CODE: u8 = 10;
 const TAG_APPROVAL_DENIED: u8 = 11;
 const TAG_PAIRED: u8 = 12;
+const TAG_VERSION: u8 = 13;
 
 /// A message on the encrypted desk link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,7 +364,7 @@ pub enum DeskMessage {
     },
     /// Server to client: the pointer moved onto the client's screen.
     Enter {
-        /// Edge of the client where the pointer enters.
+        /// Edge of the client where the pointer enters (see [`entry_edge_for`]).
         edge: Edge,
     },
     /// Stop remote control and release every held button and key.
@@ -377,6 +396,11 @@ pub enum DeskMessage {
     Clipboard {
         /// The copied text, 1 to [`MAX_CLIPBOARD_LEN`] UTF-8 bytes, without NUL characters.
         text: String,
+    },
+    /// Either direction: app version, for example `2027.1.4`.
+    Version {
+        /// Version string, 1 to [`MAX_VERSION_LEN`] printable UTF-8 bytes.
+        app: String,
     },
 }
 
@@ -610,6 +634,11 @@ impl DeskMessage {
                 out.extend_from_slice(&len.to_be_bytes());
                 out.extend_from_slice(text.as_bytes());
             }
+            DeskMessage::Version { app } => {
+                valid_text(app, MAX_VERSION_LEN, "app version")?;
+                out.push(TAG_VERSION);
+                put_text(&mut out, app);
+            }
         }
         Ok(out)
     }
@@ -737,6 +766,9 @@ impl DeskMessage {
                     text: text.to_owned(),
                 }
             }
+            TAG_VERSION => DeskMessage::Version {
+                app: reader.text(MAX_VERSION_LEN, "app version")?,
+            },
             other => return Err(DeskError::format(format!("unknown message tag {other}"))),
         };
         reader.finish()?;
@@ -934,6 +966,48 @@ pub fn at_barrier_edge(displays: &[DisplayRect], point: (i32, i32), edge: Edge) 
                     - 1
         }
     }
+}
+
+/// Distance in pixels from `point` to the outer pixel of the desktop on `edge` (0 at the
+/// outermost pixel), or `None` when `point` is not on a display.
+pub fn barrier_clearance(displays: &[DisplayRect], point: (i32, i32), edge: Edge) -> Option<i32> {
+    let display = display_at(displays, point)?;
+    Some(match edge {
+        Edge::Left => {
+            point.0
+                - displays
+                    .iter()
+                    .map(|d| d.left)
+                    .min()
+                    .unwrap_or(display.left)
+        }
+        Edge::Right => {
+            displays
+                .iter()
+                .map(|d| d.right)
+                .max()
+                .unwrap_or(display.right)
+                - 1
+                - point.0
+        }
+        Edge::Top => point.1 - displays.iter().map(|d| d.top).min().unwrap_or(display.top),
+        Edge::Bottom => {
+            displays
+                .iter()
+                .map(|d| d.bottom)
+                .max()
+                .unwrap_or(display.bottom)
+                - 1
+                - point.1
+        }
+    })
+}
+
+/// Whether the client's return barrier is armed after the pointer entered. It stays armed until
+/// the next entry, and is armed once the pointer moves at least [`CLIENT_ENTRY_CLEARANCE`]
+/// pixels inward from the barrier edge.
+pub fn arm_return_barrier(armed: bool, clearance: Option<i32>) -> bool {
+    armed || clearance.is_some_and(|pixels| pixels >= CLIENT_ENTRY_CLEARANCE)
 }
 
 /// Converts a physical-pixel pointer delta at `dpi` into logical (96-DPI) pixels. The
@@ -1363,6 +1437,14 @@ mod tests {
         assert_eq!(Edge::Right.opposite(), Edge::Left);
         assert_eq!(Edge::Top.opposite(), Edge::Bottom);
         assert_eq!(Edge::Bottom.opposite(), Edge::Top);
+        // Leaving through the top of the sharing PC enters at the top of the other PC; the
+        // other edges enter at the opposite edge.
+        assert_eq!(entry_edge_for(Edge::Top), Edge::Top);
+        assert_eq!(entry_edge_for(Edge::Bottom), Edge::Top);
+        assert_eq!(entry_edge_for(Edge::Left), Edge::Right);
+        assert_eq!(entry_edge_for(Edge::Right), Edge::Left);
+        let point = warp_point(&one_display(), entry_edge_for(Edge::Top), 300);
+        assert_eq!(point, Some((300, WARP_INSET)));
         for edge in Edge::ALL {
             assert_eq!(Edge::from_name(edge.name()), Some(edge));
         }
@@ -1449,6 +1531,26 @@ mod tests {
             (700, 1077)
         );
         assert_eq!(return_point(&[], (10, 20), Edge::Right), (10, 20));
+    }
+
+    #[test]
+    fn top_entry_does_not_return_control_until_the_pointer_moves_inward() {
+        let displays = one_display();
+        let entry = warp_point(&displays, entry_edge_for(Edge::Top), 300).unwrap();
+        assert_eq!(entry, (300, WARP_INSET));
+        let mut armed = false;
+        // Continuing upward after entering at the top must not bounce control straight back.
+        for y in [WARP_INSET - 1, 4, 0] {
+            let clearance = barrier_clearance(&displays, (entry.0, y), Edge::Top);
+            armed = arm_return_barrier(armed, clearance);
+            assert!(!armed, "y={y} must not arm the return barrier");
+        }
+        assert!(at_barrier_edge(&displays, (entry.0, 0), Edge::Top));
+        // Moving inward arms the barrier; touching the top edge then returns control.
+        let inward = barrier_clearance(&displays, (entry.0, CLIENT_ENTRY_CLEARANCE), Edge::Top);
+        armed = arm_return_barrier(armed, inward);
+        assert!(armed);
+        assert_eq!(barrier_clearance(&displays, (5000, 500), Edge::Top), None);
     }
 
     #[test]
@@ -1571,6 +1673,9 @@ mod tests {
         });
         roundtrip(DeskMessage::Paired {
             code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
+        });
+        roundtrip(DeskMessage::Version {
+            app: "2027.1.4".into(),
         });
         // The paired code is normalized to display form and must be a real base32 code.
         let bytes = DeskMessage::Paired {
@@ -1778,6 +1883,47 @@ mod tests {
         trailing.push(b'a');
         trailing.push(b'b');
         assert!(DeskMessage::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn version_message_is_validated() {
+        for app in [
+            String::new(),
+            "v".repeat(MAX_VERSION_LEN + 1),
+            "bad\nversion".into(),
+            "   ".into(),
+        ] {
+            assert!(DeskMessage::Version { app }.encode().is_err());
+        }
+        let bytes = DeskMessage::Version {
+            app: "2027.1.4".into(),
+        }
+        .encode()
+        .expect("encode");
+        assert_eq!(bytes[0], TAG_VERSION);
+        assert_eq!(
+            DeskMessage::decode(&bytes).unwrap(),
+            DeskMessage::Version {
+                app: "2027.1.4".into()
+            }
+        );
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(DeskMessage::decode(&trailing).is_err());
+        let mut long = vec![TAG_VERSION];
+        long.extend_from_slice(&u16::try_from(MAX_VERSION_LEN + 1).unwrap().to_be_bytes());
+        long.extend(std::iter::repeat_n(b'a', MAX_VERSION_LEN + 1));
+        assert!(DeskMessage::decode(&long).is_err());
+        let mut control = vec![TAG_VERSION];
+        control.extend_from_slice(&2u16.to_be_bytes());
+        control.extend_from_slice(b"a\n");
+        assert!(DeskMessage::decode(&control).is_err());
+        // Trailing bytes are also rejected for clipboard messages.
+        let mut clipboard = DeskMessage::Clipboard { text: "x".into() }
+            .encode()
+            .unwrap();
+        clipboard.push(0);
+        assert!(DeskMessage::decode(&clipboard).is_err());
     }
 
     #[test]

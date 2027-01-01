@@ -9,14 +9,14 @@ use windows::Win32::Graphics::Gdi::{HDC, IntersectClipRect, RestoreDC, SaveDC};
 use windows::core::{PCWSTR, w};
 
 use crate::app_ui::{
-    AppState, DeskRole, Focus, HostPhase, Page, SettingsTab, Target, ToggleId, VISIBLE_SOURCE_ROWS,
-    desk_status_summary, remote_status_summary,
+    AppState, DeskRole, Focus, HostPhase, LogModal, Page, SettingsTab, Target, ToggleId,
+    UpdatePhase, VISIBLE_SOURCE_ROWS, desk_status_summary, remote_status_summary,
 };
 use crate::approval::PendingApproval;
 use crate::desk::{Edge, boxes_bounds, desk_diagram, nearest_edge};
 use crate::displays::fit_layout;
 use crate::host::SourceKind;
-use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES};
+use crate::settings::{BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES, QualityPreset};
 use crate::textfield::{FieldId, TextField};
 use crate::uikit::{
     ACCENT, ACCENT_HOVER, ACCENT_PRESSED, BG, BUTTON_BG, BUTTON_BG_HOVER, BUTTON_BG_PRESSED,
@@ -119,27 +119,106 @@ fn settings_row_rect(l: Layout, row: i32) -> RECT {
 }
 
 fn autostart_row_rect(l: Layout) -> RECT {
-    l.rect((240, 450, 324, 48))
+    l.rect((240, 440, 324, 42))
+}
+
+fn desk_autostart_row_rect(l: Layout) -> RECT {
+    l.rect((240, 488, 324, 42))
 }
 
 fn viewer_row_rect(l: Layout, row: i32) -> RECT {
-    l.rect((604, 382 + row * 48, 312, 42))
+    l.rect((604, 420 + row * 41, 312, 39))
+}
+
+fn adaptive_row_rect(l: Layout) -> RECT {
+    l.rect((604, 320, 312, 42))
 }
 
 fn port_field_rect(l: Layout) -> RECT {
     l.rect((468, 150, 88, 30))
 }
 
+fn preset_button_rect(l: Layout, index: usize) -> RECT {
+    l.rect((604 + index as i32 * 64, 132, 58, 26))
+}
+
 fn fps_segment_rect(l: Layout, index: usize) -> RECT {
-    l.rect((604 + index as i32 * 79, 160, 73, 30))
+    l.rect((604 + index as i32 * 79, 182, 73, 28))
 }
 
 fn bitrate_segment_rect(l: Layout, index: usize) -> RECT {
-    l.rect((604 + index as i32 * 63, 220, 57, 30))
+    l.rect((604 + index as i32 * 63, 234, 57, 28))
 }
 
 fn max_size_segment_rect(l: Layout, index: usize) -> RECT {
-    l.rect((604 + index as i32 * 79, 280, 73, 30))
+    l.rect((604 + index as i32 * 79, 286, 73, 28))
+}
+
+fn recent_card(l: Layout) -> RECT {
+    l.rect((228, 360, 704, 224))
+}
+
+fn recent_row_rect(l: Layout, index: usize) -> RECT {
+    l.rect((244, 390 + index as i32 * 23, 572, 22))
+}
+
+fn recent_wake_rect(l: Layout, index: usize) -> RECT {
+    l.rect((824, 390 + index as i32 * 23, 84, 22))
+}
+
+/// Number of log lines visible in the log modal.
+pub(crate) const LOG_MODAL_LINES: usize = 26;
+
+fn modal_card(l: Layout) -> RECT {
+    l.rect((228, 84, 704, 504))
+}
+
+fn modal_close_rect(l: Layout) -> RECT {
+    l.rect((828, 538, 84, 34))
+}
+
+fn modal_copy_rect(l: Layout) -> RECT {
+    l.rect((248, 538, 110, 34))
+}
+
+fn modal_clear_rect(l: Layout) -> RECT {
+    l.rect((366, 538, 110, 34))
+}
+
+fn tools_updates_card(l: Layout) -> RECT {
+    l.rect((228, 96, 344, 352))
+}
+
+fn tools_diag_card(l: Layout) -> RECT {
+    l.rect((588, 96, 344, 352))
+}
+
+fn check_updates_button_rect(l: Layout) -> RECT {
+    l.rect((244, 236, 150, 34))
+}
+
+fn open_download_button_rect(l: Layout) -> RECT {
+    l.rect((402, 236, 154, 34))
+}
+
+fn restart_admin_button_rect(l: Layout) -> RECT {
+    l.rect((244, 380, 216, 34))
+}
+
+fn run_selftest_button_rect(l: Layout) -> RECT {
+    l.rect((604, 210, 132, 34))
+}
+
+fn view_log_button_rect(l: Layout) -> RECT {
+    l.rect((748, 210, 120, 34))
+}
+
+fn copy_log_button_rect(l: Layout) -> RECT {
+    l.rect((604, 330, 110, 34))
+}
+
+fn clear_log_button_rect(l: Layout) -> RECT {
+    l.rect((722, 330, 110, 34))
 }
 
 const DESK_EDGE_CHOICES: [(&str, Edge); 4] = [
@@ -338,6 +417,17 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             (approval_deny_rect(l), Target::ApprovalDeny),
         ];
     }
+    // The log and self-test modals cover the page until they are closed.
+    if state.log_modal.is_some() {
+        return vec![
+            (modal_close_rect(l), Target::CloseModal),
+            (modal_copy_rect(l), Target::CopyLog),
+            (modal_clear_rect(l), Target::ClearLog),
+        ];
+    }
+    if state.diag_modal.is_some() {
+        return vec![(modal_close_rect(l), Target::CloseModal)];
+    }
     let mut out = Vec::new();
     for page in Page::ALL {
         out.push((nav_rect(l, page), Target::Nav(page)));
@@ -363,6 +453,13 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                 Target::Toggle(ToggleId::ViewerFullscreen),
             ));
             out.push((connect_button_rect(l), Target::Connect));
+            for (row, index) in crate::app_ui::recent_indices(state, false)
+                .into_iter()
+                .enumerate()
+            {
+                out.push((recent_row_rect(l, row), Target::RecentPc(index)));
+                out.push((recent_wake_rect(l, row), Target::WakeRecent(index)));
+            }
         }
         Page::ShareInput => {
             for index in 0..DESK_EDGE_CHOICES.len() {
@@ -384,6 +481,13 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
             out.push((desk_find_button_rect(l), Target::FindDeskHost));
             out.push((desk_code_field_rect(l), Target::Field(FieldId::DeskCode)));
             out.push((desk_connect_button_rect(l), Target::DeskConnectToggle));
+            for (row, index) in crate::app_ui::recent_indices(state, true)
+                .into_iter()
+                .enumerate()
+            {
+                out.push((recent_row_rect(l, row), Target::RecentPc(index)));
+                out.push((recent_wake_rect(l, row), Target::WakeRecent(index)));
+            }
         }
         Page::Displays => {
             for (index, rect) in display_tiles(state, l).into_iter().enumerate() {
@@ -411,6 +515,13 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                         ));
                     }
                     out.push((autostart_row_rect(l), Target::Toggle(ToggleId::Autostart)));
+                    out.push((
+                        desk_autostart_row_rect(l),
+                        Target::Toggle(ToggleId::DeskAutostart),
+                    ));
+                    for index in 0..QualityPreset::ALL.len() {
+                        out.push((preset_button_rect(l, index), Target::SegmentPreset(index)));
+                    }
                     for index in 0..FPS_CHOICES.len() {
                         out.push((fps_segment_rect(l, index), Target::SegmentFps(index)));
                     }
@@ -434,12 +545,30 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                         viewer_row_rect(l, 1),
                         Target::Toggle(ToggleId::SoftwareDecoder),
                     ));
+                    out.push((viewer_row_rect(l, 2), Target::Toggle(ToggleId::Audio)));
+                    out.push((viewer_row_rect(l, 3), Target::Toggle(ToggleId::Clipboard)));
+                    out.push((adaptive_row_rect(l), Target::Toggle(ToggleId::Adaptive)));
                 }
                 SettingsTab::MouseKeyboard => {
                     out.push((
                         desk_settings_row_rect(l),
                         Target::Toggle(ToggleId::DeskAllowLan),
                     ));
+                }
+                SettingsTab::Tools => {
+                    out.push((check_updates_button_rect(l), Target::CheckUpdates));
+                    if let UpdatePhase::Done(crate::update_check::UpdateStatus::Newer { .. }) =
+                        state.update_snapshot().phase
+                    {
+                        out.push((open_download_button_rect(l), Target::OpenDownload));
+                    }
+                    out.push((run_selftest_button_rect(l), Target::RunSelfTest));
+                    out.push((view_log_button_rect(l), Target::ViewLog));
+                    out.push((copy_log_button_rect(l), Target::CopyLog));
+                    out.push((clear_log_button_rect(l), Target::ClearLog));
+                    if !state.elevated {
+                        out.push((restart_admin_button_rect(l), Target::RestartAdmin));
+                    }
                 }
             }
         }
@@ -880,6 +1009,22 @@ fn paint_button(
     }
     fill_round_border(hdc, rect, l.px(8), fill, border, l.px(1).max(1));
     draw_text(hdc, l, label, 13, 600, SEGOE, text_color, rect, DT_CENTERED);
+}
+
+/// Paints a normal action button with hover, press and focus ring.
+fn paint_action_button(
+    hdc: HDC,
+    state: &AppState,
+    l: Layout,
+    rect: RECT,
+    label: &str,
+    target: Target,
+    kind: ButtonKind,
+) {
+    let hover = state.hot == Some(target);
+    let pressed = hover && state.pressed == Some(target);
+    paint_button(hdc, l, rect, label, kind, hover, pressed);
+    paint_focus_ring(hdc, l, state, target, rect, l.px(8));
 }
 
 /// Paints a button with a small icon and its label centered together as one group.
@@ -1970,46 +2115,7 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
         );
     }
 
-    // "While viewing" card.
-    let tips = l.rect((228, 366, 704, 142));
-    fill_round_border(hdc, tips, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
-    draw_text(
-        hdc,
-        l,
-        "While viewing",
-        14,
-        600,
-        SEGOE,
-        TEXT_PRIMARY,
-        l.rect((246, 380, 300, 20)),
-        DT_SINGLE,
-    );
-    let lines = [
-        "Ctrl+Alt+Q closes the viewer locally and releases held keys on the other PC.",
-        "Ctrl+Alt+S brings this RustUnion window up on Settings.",
-        "Esc and every other key are sent to the remote PC.",
-        "If the other PC restarts, the viewer reconnects on its own.",
-    ];
-    for (index, line) in lines.iter().enumerate() {
-        let top = 410 + index as i32 * 22;
-        fill_ellipse(hdc, l.rect((248, top + 6, 5, 5)), ACCENT);
-        draw_text(
-            hdc,
-            l,
-            line,
-            12,
-            400,
-            SEGOE,
-            TEXT_SECONDARY,
-            RECT {
-                left: l.px(262),
-                top: l.px(top),
-                right: l.px(914),
-                bottom: l.px(top + 18),
-            },
-            DT_SINGLE,
-        );
-    }
+    paint_recent_card(hdc, state, l);
 }
 
 // ───────────────────────────── Share input page ─────────────────────────────
@@ -2409,6 +2515,7 @@ fn paint_use_input(hdc: HDC, state: &AppState, l: Layout) {
         l.rect((246, 282, 660, 40)),
         DT_WRAP,
     );
+    paint_recent_card(hdc, state, l);
 }
 
 // ───────────────────────────── Displays page ─────────────────────────────
@@ -2669,6 +2776,10 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         paint_mouse_settings(hdc, state, l);
         return;
     }
+    if state.settings_tab == SettingsTab::Tools {
+        paint_tools_settings(hdc, state, l);
+        return;
+    }
     // Sharing card.
     let sharing = l.rect((228, 96, 344, 302));
     fill_round_border(hdc, sharing, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
@@ -2768,7 +2879,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
     }
 
     // Startup card.
-    let startup = l.rect((228, 410, 344, 122));
+    let startup = l.rect((228, 410, 344, 178));
     fill_round_border(hdc, startup, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
@@ -2778,7 +2889,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_PRIMARY,
-        l.rect((244, 420, 200, 22)),
+        l.rect((244, 418, 200, 22)),
         DT_SINGLE,
     );
     paint_toggle_row(
@@ -2790,6 +2901,16 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         "Starts in tray with the same pairing code.",
         state.autostart_active,
         Target::Toggle(ToggleId::Autostart),
+    );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        desk_autostart_row_rect(l),
+        "Share input at sign-in",
+        "Start Share input with the tray app.",
+        state.settings.desk_autostart,
+        Target::Toggle(ToggleId::DeskAutostart),
     );
     let label = if state.autostart_active {
         "At sign-in: "
@@ -2804,12 +2925,12 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         400,
         CONSOLAS,
         TEXT_MUTED,
-        l.rect((244, 502, 312, 16)),
+        l.rect((244, 536, 312, 16)),
         DT_SINGLE,
     );
 
     // Video card.
-    let video = l.rect((588, 96, 344, 236));
+    let video = l.rect((588, 96, 344, 278));
     fill_round_border(hdc, video, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
@@ -2822,6 +2943,29 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         l.rect((604, 108, 200, 22)),
         DT_SINGLE,
     );
+    let active_preset = state.settings.active_preset();
+    for (index, preset) in QualityPreset::ALL.iter().enumerate() {
+        paint_segment(
+            hdc,
+            state,
+            l,
+            preset_button_rect(l, index),
+            preset.title(),
+            active_preset == Some(*preset),
+            Target::SegmentPreset(index),
+        );
+    }
+    draw_text(
+        hdc,
+        l,
+        "Presets",
+        10,
+        400,
+        SEGOE,
+        TEXT_MUTED,
+        l.rect((800, 132, 100, 26)),
+        DT_SINGLE,
+    );
     draw_text(
         hdc,
         l,
@@ -2830,7 +2974,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         500,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((604, 140, 312, 16)),
+        l.rect((604, 164, 312, 16)),
         DT_SINGLE,
     );
     let fps_index = FPS_CHOICES
@@ -2856,7 +3000,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         500,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((604, 200, 312, 16)),
+        l.rect((604, 216, 312, 16)),
         DT_SINGLE,
     );
     let bitrate_index = BITRATE_CHOICES
@@ -2885,7 +3029,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         500,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((604, 260, 312, 16)),
+        l.rect((604, 268, 312, 16)),
         DT_SINGLE,
     );
     let size_index = MAX_SIZE_CHOICES
@@ -2905,9 +3049,19 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
             Target::SegmentMaxSize(index),
         );
     }
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        adaptive_row_rect(l),
+        "Adaptive quality (Auto)",
+        "Lower bitrate if frames drop.",
+        state.settings.adaptive,
+        Target::Toggle(ToggleId::Adaptive),
+    );
 
     // Viewer card.
-    let viewer = l.rect((588, 344, 344, 138));
+    let viewer = l.rect((588, 386, 344, 200));
     fill_round_border(hdc, viewer, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
@@ -2917,29 +3071,47 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_PRIMARY,
-        l.rect((604, 356, 200, 22)),
+        l.rect((604, 396, 200, 22)),
         DT_SINGLE,
     );
-    paint_toggle_row(
-        hdc,
-        state,
-        l,
-        viewer_row_rect(l, 0),
-        "Open full screen",
-        "Start the viewer borderless full screen.",
-        state.settings.viewer_fullscreen,
-        Target::Toggle(ToggleId::ViewerFullscreen),
-    );
-    paint_toggle_row(
-        hdc,
-        state,
-        l,
-        viewer_row_rect(l, 1),
-        "Software decoder",
-        "Fallback when hardware decoding fails.",
-        state.settings.software_decoder,
-        Target::Toggle(ToggleId::SoftwareDecoder),
-    );
+    let viewer_toggles = [
+        (
+            ToggleId::ViewerFullscreen,
+            "Open full screen",
+            "Start the viewer borderless full screen.",
+            state.settings.viewer_fullscreen,
+        ),
+        (
+            ToggleId::SoftwareDecoder,
+            "Software decoder",
+            "Fallback when hardware decoding fails.",
+            state.settings.software_decoder,
+        ),
+        (
+            ToggleId::Audio,
+            "System audio",
+            "Play host audio in the viewer.",
+            state.settings.audio,
+        ),
+        (
+            ToggleId::Clipboard,
+            "Clipboard sync",
+            "Share copied text both ways.",
+            state.settings.clipboard,
+        ),
+    ];
+    for (index, (toggle, title, description, on)) in viewer_toggles.iter().enumerate() {
+        paint_toggle_row(
+            hdc,
+            state,
+            l,
+            viewer_row_rect(l, index as i32),
+            title,
+            description,
+            *on,
+            Target::Toggle(*toggle),
+        );
+    }
 }
 
 /// Mouse & keyboard tab: only options for Share input and Use input. Remote desktop host and
@@ -2961,7 +3133,7 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "Used by Share input and Use input. Mouse & keyboard sharing never starts with Windows.",
+        "Used by Share input and Use input. Share input can start at sign-in when Share input at sign-in is on.",
         12,
         400,
         SEGOE,
@@ -3000,6 +3172,448 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
         TEXT_SECONDARY,
         l.rect((244, 256, 660, 20)),
         DT_SINGLE,
+    );
+}
+
+// ───────────────────────────── recent PCs ─────────────────────────────
+
+/// Paints the Recent PCs card shared by the Connect and Use input pages.
+fn paint_recent_card(hdc: HDC, state: &AppState, l: Layout) {
+    let card = recent_card(l);
+    fill_round_border(hdc, card, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Recent PCs",
+        14,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 368, 300, 20)),
+        DT_SINGLE,
+    );
+    let indices = crate::app_ui::recent_indices(state, state.page == Page::UseInput);
+    if indices.is_empty() {
+        draw_text(
+            hdc,
+            l,
+            "No recent PCs yet. Connect to a PC and it appears here; Wake sends a Wake-on-LAN packet when its MAC address is known.",
+            12,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            l.rect((244, 394, 660, 64)),
+            DT_WRAP,
+        );
+        return;
+    }
+    for (pos, &index) in indices.iter().enumerate() {
+        let pc = &state.recent[index];
+        let row = recent_row_rect(l, pos);
+        let target = Target::RecentPc(index);
+        let hover = state.hot == Some(target);
+        if hover {
+            fill_round(hdc, row, l.px(6), ROW_HOVER);
+        }
+        let text = if pc.name.is_empty() || pc.name.eq_ignore_ascii_case(&pc.address) {
+            pc.address.clone()
+        } else {
+            format!("{}  ·  {}", pc.name, pc.address)
+        };
+        draw_text(
+            hdc,
+            l,
+            &text,
+            12,
+            500,
+            SEGOE,
+            TEXT_PRIMARY,
+            RECT {
+                left: row.left + l.px(6),
+                top: row.top,
+                right: row.right - l.px(6),
+                bottom: row.bottom,
+            },
+            DT_SINGLE,
+        );
+        paint_focus_ring(hdc, l, state, target, row, l.px(6));
+        let wake = recent_wake_rect(l, pos);
+        paint_action_button(
+            hdc,
+            state,
+            l,
+            wake,
+            "Wake",
+            Target::WakeRecent(index),
+            ButtonKind::Secondary,
+        );
+    }
+}
+
+// ───────────────────────────── settings tools tab ─────────────────────────────
+
+fn paint_tools_settings(hdc: HDC, state: &AppState, l: Layout) {
+    // Updates and administrator card.
+    let updates = tools_updates_card(l);
+    fill_round_border(hdc, updates, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Updates",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 108, 200, 22)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        &format!("RustUnion {}", crate::update_check::current_version()),
+        13,
+        500,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 136, 312, 18)),
+        DT_SINGLE,
+    );
+    let update = state.update_snapshot();
+    let status_text = crate::app_ui::update_status_text(&update.phase);
+    let status_color = match &update.phase {
+        UpdatePhase::Done(crate::update_check::UpdateStatus::Newer { .. }) => ACCENT,
+        UpdatePhase::Done(crate::update_check::UpdateStatus::Failed(_)) => ERROR,
+        _ => TEXT_SECONDARY,
+    };
+    draw_text(
+        hdc,
+        l,
+        &status_text,
+        12,
+        400,
+        SEGOE,
+        status_color,
+        l.rect((244, 162, 312, 66)),
+        DT_WRAP,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        check_updates_button_rect(l),
+        "Check for updates",
+        Target::CheckUpdates,
+        ButtonKind::Secondary,
+    );
+    let newer = matches!(
+        update.phase,
+        UpdatePhase::Done(crate::update_check::UpdateStatus::Newer { .. })
+    );
+    if newer {
+        paint_action_button(
+            hdc,
+            state,
+            l,
+            open_download_button_rect(l),
+            "Download page",
+            Target::OpenDownload,
+            ButtonKind::Primary,
+        );
+    }
+    draw_text(
+        hdc,
+        l,
+        "Administrator",
+        14,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((244, 294, 200, 20)),
+        DT_SINGLE,
+    );
+    let admin_text = if state.elevated {
+        "Running as administrator. Elevated windows can be controlled."
+    } else {
+        "Running as standard user. Elevated windows and UAC prompts stay on this PC."
+    };
+    draw_text(
+        hdc,
+        l,
+        admin_text,
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((244, 320, 312, 48)),
+        DT_WRAP,
+    );
+    if !state.elevated {
+        paint_action_button(
+            hdc,
+            state,
+            l,
+            restart_admin_button_rect(l),
+            "Restart as administrator",
+            Target::RestartAdmin,
+            ButtonKind::Secondary,
+        );
+        draw_text(
+            hdc,
+            l,
+            "RustUnion closes and opens again after UAC.",
+            10,
+            400,
+            SEGOE,
+            TEXT_MUTED,
+            l.rect((244, 422, 312, 16)),
+            DT_SINGLE,
+        );
+    }
+
+    // Diagnostics card.
+    let diag = tools_diag_card(l);
+    fill_round_border(hdc, diag, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Diagnostics",
+        15,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((604, 108, 200, 22)),
+        DT_SINGLE,
+    );
+    draw_text(
+        hdc,
+        l,
+        "Run local checks for codecs, ports, files and logs. Nothing leaves this PC.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((604, 136, 312, 54)),
+        DT_WRAP,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        run_selftest_button_rect(l),
+        "Run self-test",
+        Target::RunSelfTest,
+        ButtonKind::Primary,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        view_log_button_rect(l),
+        "View log",
+        Target::ViewLog,
+        ButtonKind::Secondary,
+    );
+    draw_text(
+        hdc,
+        l,
+        "The log keeps the last 300 lines from this run. Copy or clear them here or in the log view.",
+        12,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((604, 264, 312, 50)),
+        DT_WRAP,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        copy_log_button_rect(l),
+        "Copy log",
+        Target::CopyLog,
+        ButtonKind::Secondary,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        clear_log_button_rect(l),
+        "Clear log",
+        Target::ClearLog,
+        ButtonKind::Secondary,
+    );
+}
+
+// ───────────────────────────── log and self-test modals ─────────────────────────────
+
+fn paint_log_modal(hdc: HDC, state: &AppState, l: Layout, modal: &LogModal) {
+    let card = modal_card(l);
+    fill_round_border(hdc, card, l.px(14), CARD_BG, ACCENT, l.px(2).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Log",
+        16,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((248, 96, 400, 22)),
+        DT_SINGLE,
+    );
+    let lines = crate::logbuf::recent_lines();
+    draw_text(
+        hdc,
+        l,
+        &format!(
+            "{} line(s) from this run - scroll with the mouse wheel.",
+            lines.len()
+        ),
+        11,
+        400,
+        SEGOE,
+        TEXT_SECONDARY,
+        l.rect((248, 122, 600, 16)),
+        DT_SINGLE,
+    );
+    let end = lines.len().saturating_sub(modal.scroll_from_bottom);
+    let start = end.saturating_sub(LOG_MODAL_LINES);
+    if start == end {
+        draw_text(
+            hdc,
+            l,
+            "No log lines yet.",
+            12,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            l.rect((248, 146, 400, 18)),
+            DT_SINGLE,
+        );
+    } else {
+        for (index, line) in lines[start..end].iter().enumerate() {
+            let y = 142 + index as i32 * 15;
+            let color = if line.contains("ERROR") {
+                ERROR
+            } else if line.contains("WARN") {
+                ACCENT
+            } else {
+                TEXT_SECONDARY
+            };
+            draw_text(
+                hdc,
+                l,
+                line,
+                11,
+                400,
+                CONSOLAS,
+                color,
+                l.rect((248, y, 664, 15)),
+                DT_SINGLE,
+            );
+        }
+    }
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        modal_copy_rect(l),
+        "Copy log",
+        Target::CopyLog,
+        ButtonKind::Secondary,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        modal_clear_rect(l),
+        "Clear log",
+        Target::ClearLog,
+        ButtonKind::Secondary,
+    );
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        modal_close_rect(l),
+        "Close",
+        Target::CloseModal,
+        ButtonKind::Primary,
+    );
+}
+
+fn paint_diag_modal(hdc: HDC, state: &AppState, l: Layout, checks: &[crate::diagnostics::Check]) {
+    let card = modal_card(l);
+    fill_round_border(hdc, card, l.px(14), CARD_BG, ACCENT, l.px(2).max(1));
+    draw_text(
+        hdc,
+        l,
+        "Self-test results",
+        16,
+        600,
+        SEGOE,
+        TEXT_PRIMARY,
+        l.rect((248, 96, 400, 22)),
+        DT_SINGLE,
+    );
+    let failed = checks.iter().filter(|check| !check.ok).count();
+    let summary = if failed == 0 {
+        "All checks passed.".to_string()
+    } else {
+        format!("{failed} check(s) need attention.")
+    };
+    draw_text(
+        hdc,
+        l,
+        &summary,
+        11,
+        500,
+        SEGOE,
+        if failed == 0 { SUCCESS } else { ERROR },
+        l.rect((248, 122, 600, 16)),
+        DT_SINGLE,
+    );
+    for (index, check) in checks.iter().take(10).enumerate() {
+        let top = 150 + index as i32 * 38;
+        let headline = format!(
+            "{}  ·  {}",
+            if check.ok { "OK" } else { "PROBLEM" },
+            check.name
+        );
+        draw_text(
+            hdc,
+            l,
+            &headline,
+            12,
+            600,
+            SEGOE,
+            if check.ok { TEXT_PRIMARY } else { ERROR },
+            l.rect((248, top, 664, 17)),
+            DT_SINGLE,
+        );
+        let detail = match &check.hint {
+            Some(hint) => format!("{} - {hint}", check.detail),
+            None => check.detail.clone(),
+        };
+        draw_text(
+            hdc,
+            l,
+            &detail,
+            11,
+            400,
+            SEGOE,
+            TEXT_SECONDARY,
+            l.rect((248, top + 17, 664, 16)),
+            DT_SINGLE,
+        );
+    }
+    paint_action_button(
+        hdc,
+        state,
+        l,
+        modal_close_rect(l),
+        "Close",
+        Target::CloseModal,
+        ButtonKind::Primary,
     );
 }
 
@@ -3111,6 +3725,12 @@ pub(crate) fn paint(_hwnd: HWND, hdc: HDC, state: &AppState) {
         Page::Settings => paint_settings(hdc, state, l),
     }
     paint_footer(hdc, state, l);
+    if let Some(modal) = &state.log_modal {
+        paint_log_modal(hdc, state, l, modal);
+    }
+    if let Some(checks) = &state.diag_modal {
+        paint_diag_modal(hdc, state, l, checks);
+    }
     if let Some(pending) = &state.pending_approval {
         paint_approval(hdc, state, l, pending);
     }

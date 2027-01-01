@@ -11,8 +11,9 @@ use crate::pairing::{MAX_DISPLAY_LEN, display_code, normalize_code};
 use thiserror::Error;
 
 /// Version sent in [`StreamInfo`]. Version 4 adds [`Message::Paired`], sent when the host
-/// approves a connection that had no pairing code.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// approves a connection that had no pairing code. Version 5 adds app version exchange,
+/// clipboard text, system audio and file transfer messages.
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Default TCP port of the streaming host (and of the viewer profile address).
 pub const DEFAULT_STREAM_PORT: u16 = 4252;
 /// Largest computer name in a [`Message::ConnectRequest`], in bytes.
@@ -21,6 +22,26 @@ pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_APPROVAL_CODE_LEN: usize = 16;
 /// Largest H.264 payload in one [`VideoChunk`] (fits a Noise message with room to spare).
 pub const MAX_CHUNK_DATA: usize = 60_000;
+/// Largest app version string in bytes.
+pub const MAX_VERSION_LEN: usize = 32;
+/// Largest clipboard text in UTF-8 bytes, matching the desk protocol's clipboard limit.
+pub const MAX_CLIPBOARD_LEN: usize = 65_000;
+/// Largest file name in a [`Message::FileOffer`], in bytes.
+pub const MAX_FILE_NAME_LEN: usize = 255;
+/// Largest file size a [`Message::FileOffer`] may announce, in bytes (8 GiB).
+pub const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024 * 1024;
+/// Largest file payload in one [`Message::FileChunk`], in bytes.
+pub const MAX_FILE_CHUNK: usize = 60_000;
+/// Largest audio payload in one [`Message::AudioChunk`], in bytes.
+pub const MAX_AUDIO_CHUNK: usize = 32_000;
+/// Largest encoded stream message. The largest message is a full clipboard message: tag,
+/// 2-byte length and [`MAX_CLIPBOARD_LEN`] bytes of text.
+pub const MAX_MESSAGE_SIZE: usize = 1 + 2 + MAX_CLIPBOARD_LEN;
+
+// A maximum-size message plus the fact that it fits the Noise transport's plaintext limit. It
+// must fit in one Noise message, or [`crate::secure::SecureConnection::send`] would reject it
+// and end the session.
+const _: () = assert!(MAX_MESSAGE_SIZE + 16 <= crate::secure::MAX_NOISE_MESSAGE);
 /// Largest access unit accepted from or sent to a peer.
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 /// Largest window title in bytes.
@@ -51,6 +72,14 @@ const TAG_CONNECT_REQUEST: u8 = 11;
 const TAG_APPROVE_CODE: u8 = 12;
 const TAG_APPROVAL_DENIED: u8 = 13;
 const TAG_PAIRED: u8 = 14;
+const TAG_VERSION: u8 = 15;
+const TAG_CLIPBOARD_TEXT: u8 = 16;
+const TAG_AUDIO_FORMAT: u8 = 17;
+const TAG_AUDIO_CHUNK: u8 = 18;
+const TAG_FILE_OFFER: u8 = 19;
+const TAG_FILE_CHUNK: u8 = 20;
+const TAG_FILE_DONE: u8 = 21;
+const TAG_FILE_ACK: u8 = 22;
 const FLAG_KEYFRAME: u8 = 0x01;
 const STREAM_FLAG_INPUT: u8 = 0x01;
 
@@ -361,6 +390,58 @@ pub enum Message {
         /// Pairing code in display form, for example `ABCD-EFGH-IJKL-MNOP`.
         code: String,
     },
+    /// Either direction: app version, for example `2027.1.3`.
+    Version {
+        /// Version string, 1 to [`MAX_VERSION_LEN`] printable UTF-8 bytes.
+        app: String,
+    },
+    /// Either direction: plain Unicode text copied on one PC, for the other PC's clipboard.
+    ClipboardText {
+        /// Copied text, 1 to [`MAX_CLIPBOARD_LEN`] UTF-8 bytes, without NUL characters.
+        text: String,
+    },
+    /// Host to viewer: sample format of the [`Message::AudioChunk`] messages that follow.
+    AudioFormat {
+        /// Sample rate in Hz, `8_000..=192_000`.
+        sample_rate: u32,
+        /// Channel count, `1..=2`.
+        channels: u8,
+        /// Bits per sample; only 16 (signed little-endian PCM) is supported.
+        bits: u8,
+    },
+    /// Host to viewer: part of the host's system audio as signed 16-bit little-endian PCM.
+    AudioChunk {
+        /// PCM bytes, 1 to [`MAX_AUDIO_CHUNK`] bytes.
+        data: Vec<u8>,
+    },
+    /// Sender to receiver: a file is about to be sent under this id.
+    FileOffer {
+        /// File transfer id chosen by the sender.
+        id: u32,
+        /// File name, 1 to [`MAX_FILE_NAME_LEN`] bytes, without NUL characters.
+        name: String,
+        /// File size in bytes, at most [`MAX_FILE_SIZE`].
+        size: u64,
+    },
+    /// Part of an offered file.
+    FileChunk {
+        /// File transfer id from the [`Message::FileOffer`].
+        id: u32,
+        /// File bytes, 1 to [`MAX_FILE_CHUNK`] bytes.
+        data: Vec<u8>,
+    },
+    /// Sender to receiver: all bytes of the offered file have been sent.
+    FileDone {
+        /// File transfer id from the [`Message::FileOffer`].
+        id: u32,
+    },
+    /// Receiver to sender: the file was saved (`ok`) or refused/failed.
+    FileAck {
+        /// File transfer id from the [`Message::FileOffer`].
+        id: u32,
+        /// True when the receiver saved the whole file.
+        ok: bool,
+    },
 }
 
 /// True for a set-1 scan code this protocol can carry: a non-zero low byte and a high byte of
@@ -575,8 +656,61 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             put_u16(&mut out, display.len() as u16);
             out.extend_from_slice(display.as_bytes());
         }
+        Message::Version { app } => {
+            valid_version(app)?;
+            out.push(TAG_VERSION);
+            put_u16(&mut out, app.len() as u16);
+            out.extend_from_slice(app.as_bytes());
+        }
+        Message::ClipboardText { text } => {
+            valid_clipboard(text)?;
+            out.push(TAG_CLIPBOARD_TEXT);
+            put_u16(&mut out, text.len() as u16);
+            out.extend_from_slice(text.as_bytes());
+        }
+        Message::AudioFormat {
+            sample_rate,
+            channels,
+            bits,
+        } => {
+            valid_audio_format(*sample_rate, *channels, *bits)?;
+            out.push(TAG_AUDIO_FORMAT);
+            put_u32(&mut out, *sample_rate);
+            out.push(*channels);
+            out.push(*bits);
+        }
+        Message::AudioChunk { data } => {
+            valid_audio_chunk(data)?;
+            out.push(TAG_AUDIO_CHUNK);
+            put_u16(&mut out, data.len() as u16);
+            out.extend_from_slice(data);
+        }
+        Message::FileOffer { id, name, size } => {
+            valid_file_offer(name, *size)?;
+            out.push(TAG_FILE_OFFER);
+            put_u32(&mut out, *id);
+            put_u64(&mut out, *size);
+            put_u16(&mut out, name.len() as u16);
+            out.extend_from_slice(name.as_bytes());
+        }
+        Message::FileChunk { id, data } => {
+            valid_file_chunk(data)?;
+            out.push(TAG_FILE_CHUNK);
+            put_u32(&mut out, *id);
+            put_u16(&mut out, data.len() as u16);
+            out.extend_from_slice(data);
+        }
+        Message::FileDone { id } => {
+            out.push(TAG_FILE_DONE);
+            put_u32(&mut out, *id);
+        }
+        Message::FileAck { id, ok } => {
+            out.push(TAG_FILE_ACK);
+            put_u32(&mut out, *id);
+            put_flag(&mut out, *ok);
+        }
     }
-    if out.len() > MAX_CHUNK_DATA + 64 {
+    if out.len() > MAX_MESSAGE_SIZE {
         return Err(ProtocolError::MessageTooLarge(out.len()));
     }
     Ok(out)
@@ -584,7 +718,7 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
 
 /// Decodes and validates one message.
 pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
-    if bytes.len() > MAX_CHUNK_DATA + 64 {
+    if bytes.len() > MAX_MESSAGE_SIZE {
         return Err(ProtocolError::MessageTooLarge(bytes.len()));
     }
     let mut reader = Reader::new(bytes);
@@ -732,6 +866,82 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
             let display = valid_pairing_code(&code)?;
             Message::Paired { code: display }
         }
+        TAG_VERSION => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_VERSION_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "app version is {len} bytes (1 to {MAX_VERSION_LEN})"
+                )));
+            }
+            let app = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("app version is not UTF-8".into()))?;
+            valid_version(&app)?;
+            Message::Version { app }
+        }
+        TAG_CLIPBOARD_TEXT => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_CLIPBOARD_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "clipboard text is {len} bytes (1 to {MAX_CLIPBOARD_LEN})"
+                )));
+            }
+            let text = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("clipboard text is not UTF-8".into()))?;
+            valid_clipboard(&text)?;
+            Message::ClipboardText { text }
+        }
+        TAG_AUDIO_FORMAT => {
+            let sample_rate = reader.u32()?;
+            let channels = reader.u8()?;
+            let bits = reader.u8()?;
+            valid_audio_format(sample_rate, channels, bits)?;
+            Message::AudioFormat {
+                sample_rate,
+                channels,
+                bits,
+            }
+        }
+        TAG_AUDIO_CHUNK => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_AUDIO_CHUNK {
+                return Err(ProtocolError::Invalid(format!(
+                    "audio chunk is {len} bytes (1 to {MAX_AUDIO_CHUNK})"
+                )));
+            }
+            let data = reader.take(len)?.to_vec();
+            Message::AudioChunk { data }
+        }
+        TAG_FILE_OFFER => {
+            let id = reader.u32()?;
+            let size = reader.u64()?;
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_FILE_NAME_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "file name is {len} bytes (1 to {MAX_FILE_NAME_LEN})"
+                )));
+            }
+            let name = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("file name is not UTF-8".into()))?;
+            valid_file_offer(&name, size)?;
+            Message::FileOffer { id, name, size }
+        }
+        TAG_FILE_CHUNK => {
+            let id = reader.u32()?;
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_FILE_CHUNK {
+                return Err(ProtocolError::Invalid(format!(
+                    "file chunk is {len} bytes (1 to {MAX_FILE_CHUNK})"
+                )));
+            }
+            let data = reader.take(len)?.to_vec();
+            Message::FileChunk { id, data }
+        }
+        TAG_FILE_DONE => Message::FileDone { id: reader.u32()? },
+        TAG_FILE_ACK => {
+            let id = reader.u32()?;
+            let ok = read_flag(&mut reader)?;
+            Message::FileAck { id, ok }
+        }
         other => return Err(ProtocolError::UnknownTag(other)),
     };
     reader.finish()?;
@@ -749,6 +959,92 @@ fn valid_name(name: &str) -> Result<(), ProtocolError> {
         return Err(ProtocolError::Invalid(
             "name contains control characters".into(),
         ));
+    }
+    Ok(())
+}
+
+fn valid_version(app: &str) -> Result<(), ProtocolError> {
+    if app.is_empty() || app.len() > MAX_VERSION_LEN {
+        return Err(ProtocolError::Invalid(format!(
+            "app version is {} bytes (1 to {MAX_VERSION_LEN})",
+            app.len()
+        )));
+    }
+    if app.trim().is_empty() || app.chars().any(char::is_control) {
+        return Err(ProtocolError::Invalid(
+            "app version contains control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_clipboard(text: &str) -> Result<(), ProtocolError> {
+    if text.is_empty() {
+        return Err(ProtocolError::Invalid("clipboard text is empty".into()));
+    }
+    if text.len() > MAX_CLIPBOARD_LEN {
+        return Err(ProtocolError::Invalid(format!(
+            "clipboard text is {} bytes (max {MAX_CLIPBOARD_LEN})",
+            text.len()
+        )));
+    }
+    if text.contains('\0') {
+        return Err(ProtocolError::Invalid("clipboard text contains NUL".into()));
+    }
+    Ok(())
+}
+
+fn valid_audio_format(sample_rate: u32, channels: u8, bits: u8) -> Result<(), ProtocolError> {
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(ProtocolError::Invalid(format!(
+            "audio sample rate {sample_rate}"
+        )));
+    }
+    if !(1..=2).contains(&channels) {
+        return Err(ProtocolError::Invalid(format!("audio channels {channels}")));
+    }
+    if bits != 16 {
+        return Err(ProtocolError::Invalid(format!(
+            "audio bits {bits} (only 16)"
+        )));
+    }
+    Ok(())
+}
+
+fn valid_audio_chunk(data: &[u8]) -> Result<(), ProtocolError> {
+    if data.is_empty() || data.len() > MAX_AUDIO_CHUNK {
+        return Err(ProtocolError::Invalid(format!(
+            "audio chunk is {} bytes (1 to {MAX_AUDIO_CHUNK})",
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
+fn valid_file_offer(name: &str, size: u64) -> Result<(), ProtocolError> {
+    if name.is_empty() || name.len() > MAX_FILE_NAME_LEN {
+        return Err(ProtocolError::Invalid(format!(
+            "file name is {} bytes (1 to {MAX_FILE_NAME_LEN})",
+            name.len()
+        )));
+    }
+    if name.contains('\0') {
+        return Err(ProtocolError::Invalid("file name contains NUL".into()));
+    }
+    if size > MAX_FILE_SIZE {
+        return Err(ProtocolError::Invalid(format!(
+            "file size {size} bytes (max {MAX_FILE_SIZE})"
+        )));
+    }
+    Ok(())
+}
+
+fn valid_file_chunk(data: &[u8]) -> Result<(), ProtocolError> {
+    if data.is_empty() || data.len() > MAX_FILE_CHUNK {
+        return Err(ProtocolError::Invalid(format!(
+            "file chunk is {} bytes (1 to {MAX_FILE_CHUNK})",
+            data.len()
+        )));
     }
     Ok(())
 }
@@ -1391,5 +1687,238 @@ mod tests {
             ),
             Err(ProtocolError::FrameTooLarge(MAX_FRAME_SIZE + 1))
         );
+    }
+
+    #[test]
+    fn version_and_clipboard_roundtrip_and_validate() {
+        for message in [
+            Message::Version {
+                app: "2027.1.3".into(),
+            },
+            Message::Version {
+                app: "2027.1.4-beta 1".into(),
+            },
+            Message::ClipboardText {
+                text: "hello".into(),
+            },
+            Message::ClipboardText {
+                text: "Hej\nlinje 2\t\"citat\" 🎉".into(),
+            },
+            Message::ClipboardText {
+                text: "x".repeat(MAX_CLIPBOARD_LEN),
+            },
+        ] {
+            let bytes = encode_message(&message).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE_SIZE);
+            assert!(bytes.len() + 16 <= crate::secure::MAX_NOISE_MESSAGE);
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        for app in [
+            String::new(),
+            "v".repeat(MAX_VERSION_LEN + 1),
+            "bad\nversion".into(),
+            "   ".into(),
+        ] {
+            assert!(encode_message(&Message::Version { app }).is_err());
+        }
+        for text in [
+            String::new(),
+            "x".repeat(MAX_CLIPBOARD_LEN + 1),
+            "a\0b".into(),
+        ] {
+            assert!(encode_message(&Message::ClipboardText { text }).is_err());
+        }
+        // An empty, overlong or control-character version is rejected on decode too.
+        assert!(decode_message(&[TAG_VERSION]).is_err());
+        let mut long_version = vec![TAG_VERSION];
+        long_version.extend_from_slice(&u16::try_from(MAX_VERSION_LEN + 1).unwrap().to_be_bytes());
+        long_version.extend(std::iter::repeat_n(b'a', MAX_VERSION_LEN + 1));
+        assert!(decode_message(&long_version).is_err());
+        let mut control_version = vec![TAG_VERSION];
+        control_version.extend_from_slice(&2u16.to_be_bytes());
+        control_version.extend_from_slice(b"a\n");
+        assert!(decode_message(&control_version).is_err());
+        let mut trailing = encode_message(&Message::Version { app: "1".into() }).unwrap();
+        trailing.push(0);
+        assert_eq!(
+            decode_message(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+        assert!(decode_message(&vec![0u8; MAX_MESSAGE_SIZE + 1]).is_err());
+        let mut nul_clipboard = vec![TAG_CLIPBOARD_TEXT];
+        nul_clipboard.extend_from_slice(&3u16.to_be_bytes());
+        nul_clipboard.extend_from_slice(b"a\0b");
+        assert!(decode_message(&nul_clipboard).is_err());
+        let mut empty_clipboard = vec![TAG_CLIPBOARD_TEXT];
+        empty_clipboard.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_message(&empty_clipboard).is_err());
+    }
+
+    #[test]
+    fn audio_and_file_messages_roundtrip_and_validate() {
+        for message in [
+            Message::AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits: 16,
+            },
+            Message::AudioFormat {
+                sample_rate: 8_000,
+                channels: 1,
+                bits: 16,
+            },
+            Message::AudioChunk {
+                data: vec![0u8; MAX_AUDIO_CHUNK],
+            },
+            Message::FileOffer {
+                id: 1,
+                name: "notes.txt".into(),
+                size: 0,
+            },
+            Message::FileOffer {
+                id: 2,
+                name: "Køkken 🎉.png".into(),
+                size: MAX_FILE_SIZE,
+            },
+            Message::FileChunk {
+                id: 2,
+                data: vec![7u8; MAX_FILE_CHUNK],
+            },
+            Message::FileDone { id: 2 },
+            Message::FileAck { id: 2, ok: true },
+            Message::FileAck { id: 2, ok: false },
+        ] {
+            let bytes = encode_message(&message).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE_SIZE);
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        for bad in [
+            Message::AudioFormat {
+                sample_rate: 7_999,
+                channels: 2,
+                bits: 16,
+            },
+            Message::AudioFormat {
+                sample_rate: 192_001,
+                channels: 2,
+                bits: 16,
+            },
+            Message::AudioFormat {
+                sample_rate: 48_000,
+                channels: 0,
+                bits: 16,
+            },
+            Message::AudioFormat {
+                sample_rate: 48_000,
+                channels: 3,
+                bits: 16,
+            },
+            Message::AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits: 8,
+            },
+            Message::AudioChunk { data: Vec::new() },
+            Message::AudioChunk {
+                data: vec![0u8; MAX_AUDIO_CHUNK + 1],
+            },
+            Message::FileOffer {
+                id: 1,
+                name: String::new(),
+                size: 1,
+            },
+            Message::FileOffer {
+                id: 1,
+                name: "x".repeat(MAX_FILE_NAME_LEN + 1),
+                size: 1,
+            },
+            Message::FileOffer {
+                id: 1,
+                name: "a\0b".into(),
+                size: 1,
+            },
+            Message::FileOffer {
+                id: 1,
+                name: "a".into(),
+                size: MAX_FILE_SIZE + 1,
+            },
+            Message::FileChunk {
+                id: 1,
+                data: Vec::new(),
+            },
+            Message::FileChunk {
+                id: 1,
+                data: vec![0u8; MAX_FILE_CHUNK + 1],
+            },
+        ] {
+            assert!(encode_message(&bad).is_err(), "{bad:?} should be rejected");
+        }
+        // Invalid audio format and FileAck flag bytes are rejected on decode.
+        let mut bad_format = encode_message(&Message::AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 16,
+        })
+        .unwrap();
+        *bad_format.last_mut().unwrap() = 24;
+        assert!(decode_message(&bad_format).is_err());
+        let mut bad_ack = encode_message(&Message::FileAck { id: 3, ok: true }).unwrap();
+        *bad_ack.last_mut().unwrap() = 2;
+        assert!(decode_message(&bad_ack).is_err());
+        // Empty audio chunk and oversized file chunk declarations are rejected on decode.
+        let mut empty_audio = vec![TAG_AUDIO_CHUNK];
+        empty_audio.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_message(&empty_audio).is_err());
+        let mut long_file = vec![TAG_FILE_CHUNK];
+        long_file.extend_from_slice(&1u32.to_be_bytes());
+        long_file.extend_from_slice(&u16::try_from(MAX_FILE_CHUNK + 1).unwrap().to_be_bytes());
+        long_file.resize(7 + MAX_FILE_CHUNK + 1, b'a');
+        assert!(decode_message(&long_file).is_err());
+        let mut long_audio = vec![TAG_AUDIO_CHUNK];
+        long_audio.extend_from_slice(&u16::try_from(MAX_AUDIO_CHUNK + 1).unwrap().to_be_bytes());
+        long_audio.resize(3 + MAX_AUDIO_CHUNK + 1, b'a');
+        assert!(decode_message(&long_audio).is_err());
+        let mut empty_offer = vec![TAG_FILE_OFFER];
+        empty_offer.extend_from_slice(&1u32.to_be_bytes());
+        empty_offer.extend_from_slice(&1u64.to_be_bytes());
+        empty_offer.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_message(&empty_offer).is_err());
+    }
+
+    #[test]
+    fn new_message_tags_are_stable() {
+        let cases = [
+            (Message::Version { app: "v".into() }, 15u8),
+            (Message::ClipboardText { text: "x".into() }, 16),
+            (
+                Message::AudioFormat {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    bits: 16,
+                },
+                17,
+            ),
+            (Message::AudioChunk { data: vec![1] }, 18),
+            (
+                Message::FileOffer {
+                    id: 1,
+                    name: "f".into(),
+                    size: 1,
+                },
+                19,
+            ),
+            (
+                Message::FileChunk {
+                    id: 1,
+                    data: vec![1],
+                },
+                20,
+            ),
+            (Message::FileDone { id: 1 }, 21),
+            (Message::FileAck { id: 1, ok: true }, 22),
+        ];
+        for (message, tag) in cases {
+            assert_eq!(encode_message(&message).unwrap()[0], tag);
+        }
     }
 }

@@ -21,6 +21,35 @@ pub const MAX_SIZE_CHOICES: [(u32, u32); 4] =
 /// Smallest port accepted in Settings.
 pub const MIN_PORT: u16 = 1024;
 
+/// Video quality presets offered in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityPreset {
+    /// Adaptive bitrate with the default 30 fps, 8 Mbit/s and 1080p.
+    Auto,
+    /// Sharper, lower frame rate for reading text: 15 fps, 8 Mbit/s, 1080p.
+    Text,
+    /// Smoother motion: 60 fps, 16 Mbit/s, 1080p.
+    Video,
+}
+
+impl QualityPreset {
+    /// Presets in display order.
+    pub const ALL: [QualityPreset; 3] = [
+        QualityPreset::Auto,
+        QualityPreset::Text,
+        QualityPreset::Video,
+    ];
+
+    /// Short label for the preset button.
+    pub fn title(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "Auto",
+            QualityPreset::Text => "Text",
+            QualityPreset::Video => "Video",
+        }
+    }
+}
+
 /// Options chosen in the app window. Defaults are tuned for a host on a home network that
 /// another PC should be able to reach right away.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +83,15 @@ pub struct Settings {
     pub viewer_fullscreen: bool,
     /// Last display chosen for sharing (`monitor:<n>`).
     pub last_source: String,
+    /// Start Share input automatically when RustUnion starts in the notification area at
+    /// sign-in.
+    pub desk_autostart: bool,
+    /// Send system audio from the host and play it in the viewer during remote desktop.
+    pub audio: bool,
+    /// Sync copied text both ways between the host and the viewer.
+    pub clipboard: bool,
+    /// Let the host lower the video bitrate briefly when the connection cannot keep up.
+    pub adaptive: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +110,10 @@ impl Default for Settings {
             software_decoder: false,
             viewer_fullscreen: false,
             last_source: "monitor:0".into(),
+            desk_autostart: false,
+            audio: true,
+            clipboard: true,
+            adaptive: true,
         }
     }
 }
@@ -197,6 +239,26 @@ pub fn from_text(text: &str) -> Settings {
                     settings.viewer_fullscreen = flag;
                 }
             }
+            "desk_autostart" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.desk_autostart = flag;
+                }
+            }
+            "audio" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.audio = flag;
+                }
+            }
+            "clipboard" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.clipboard = flag;
+                }
+            }
+            "adaptive" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.adaptive = flag;
+                }
+            }
             "last_source" if valid_monitor_id(value) => {
                 settings.last_source = value.to_string();
             }
@@ -217,7 +279,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let bool_text = |value: bool| if value { "1" } else { "0" };
         format!(
-            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\ndesk_allow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\n",
+            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\ndesk_allow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\ndesk_autostart={}\naudio={}\nclipboard={}\nadaptive={}\n",
             self.port,
             self.fps,
             self.bitrate_mbps,
@@ -231,6 +293,10 @@ impl Settings {
             bool_text(self.software_decoder),
             bool_text(self.viewer_fullscreen),
             self.last_source,
+            bool_text(self.desk_autostart),
+            bool_text(self.audio),
+            bool_text(self.clipboard),
+            bool_text(self.adaptive),
         )
     }
 
@@ -253,6 +319,35 @@ impl Settings {
     /// Bitrate in bits per second for the host.
     pub fn bitrate_bps(&self) -> u32 {
         self.bitrate_mbps.saturating_mul(1_000_000)
+    }
+
+    /// Applies a quality preset to the video settings.
+    pub fn apply_preset(&mut self, preset: QualityPreset) {
+        let (adaptive, fps, bitrate_mbps) = match preset {
+            QualityPreset::Auto => (true, 30, 8),
+            QualityPreset::Text => (false, 15, 8),
+            QualityPreset::Video => (false, 60, 16),
+        };
+        self.adaptive = adaptive;
+        self.fps = fps;
+        self.bitrate_mbps = bitrate_mbps;
+        self.max_width = 1920;
+        self.max_height = 1080;
+    }
+
+    /// The preset that matches the current video settings, if any.
+    pub fn active_preset(&self) -> Option<QualityPreset> {
+        QualityPreset::ALL.into_iter().find(|&preset| {
+            let (adaptive, fps, bitrate_mbps) = match preset {
+                QualityPreset::Auto => (true, 30, 8),
+                QualityPreset::Text => (false, 15, 8),
+                QualityPreset::Video => (false, 60, 16),
+            };
+            self.adaptive == adaptive
+                && self.fps == fps
+                && self.bitrate_mbps == bitrate_mbps
+                && (self.max_width, self.max_height) == (1920, 1080)
+        })
     }
 }
 
@@ -280,6 +375,10 @@ mod tests {
         assert!(defaults.desk_allow_lan);
         assert!(defaults.remote_input);
         assert!(defaults.show_cursor);
+        assert!(defaults.audio);
+        assert!(defaults.clipboard);
+        assert!(defaults.adaptive);
+        assert!(!defaults.desk_autostart);
         assert_eq!(from_text(&defaults.to_text()), defaults);
     }
 
@@ -299,6 +398,10 @@ mod tests {
             software_decoder: true,
             viewer_fullscreen: true,
             last_source: "monitor:2".into(),
+            desk_autostart: true,
+            audio: false,
+            clipboard: false,
+            adaptive: false,
         };
         let text = format!("{}mystery=42\nnot a line\n", settings.to_text());
         assert_eq!(from_text(&text), settings);
@@ -357,5 +460,44 @@ mod tests {
         assert_eq!(Settings::load(&dir), settings);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(Settings::load(&dir), Settings::default());
+    }
+
+    #[test]
+    fn old_files_without_new_keys_keep_new_defaults() {
+        let parsed = from_text("port=4252\nfps=30\nbitrate_mbps=8\nmax_size=1920x1080\n");
+        assert!(parsed.audio);
+        assert!(parsed.clipboard);
+        assert!(parsed.adaptive);
+        assert!(!parsed.desk_autostart);
+        let custom = from_text("desk_autostart=on\naudio=off\nclipboard=0\nadaptive=no\n");
+        assert!(custom.desk_autostart);
+        assert!(!custom.audio);
+        assert!(!custom.clipboard);
+        assert!(!custom.adaptive);
+    }
+
+    #[test]
+    fn quality_presets_set_video_fields_and_detect_the_active_one() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.active_preset(), Some(QualityPreset::Auto));
+        settings.apply_preset(QualityPreset::Text);
+        assert_eq!(settings.fps, 15);
+        assert_eq!(settings.bitrate_mbps, 8);
+        assert!(!settings.adaptive);
+        assert_eq!((settings.max_width, settings.max_height), (1920, 1080));
+        assert_eq!(settings.active_preset(), Some(QualityPreset::Text));
+        settings.apply_preset(QualityPreset::Video);
+        assert_eq!(settings.fps, 60);
+        assert_eq!(settings.bitrate_mbps, 16);
+        assert!(!settings.adaptive);
+        assert_eq!(settings.active_preset(), Some(QualityPreset::Video));
+        settings.apply_preset(QualityPreset::Auto);
+        assert!(settings.adaptive);
+        assert_eq!(settings.fps, 30);
+        assert_eq!(settings.bitrate_mbps, 8);
+        assert_eq!(settings.active_preset(), Some(QualityPreset::Auto));
+        settings.max_width = 2560;
+        settings.max_height = 1440;
+        assert_eq!(settings.active_preset(), None);
     }
 }

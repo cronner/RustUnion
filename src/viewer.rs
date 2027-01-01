@@ -4,10 +4,14 @@
 //! With a window (the default) the viewer reconnects on its own after a disconnect or while the
 //! host is turned off. It keeps the window open, shows the last frame dimmed with an amber bar and
 //! reports the retry state in the title bar. `--no-reconnect` exits the retry loop; headless mode
-//! is one-shot unless `--reconnect` is given. `Ctrl+Alt+Q` closes the viewer window locally; `Esc`
-//! and every other key are sent to the host.
+//! is one-shot unless `--reconnect` is given. `Ctrl+Alt+Q` closes the viewer window locally;
+//! `Ctrl+Shift+B` sends a handed-off window back (closes the viewer) and `F11` toggles
+//! fullscreen; `Esc` and every other key are sent to the host while input is enabled. Dropping a
+//! file on the window sends it to the host. The title bar shows live stream statistics.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -30,11 +34,15 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::audio::AudioPlayer;
+use crate::clipboard_sync::ClipboardSync;
+use crate::clipboard_win::SystemClipboard;
 use crate::config;
 use crate::input::{InputAction, InputQueue, key_to_scancode, normalized_pointer, wheel_delta};
 use crate::pairing::psk_from_code;
 use crate::protocol::{
-    FrameAssembler, Liveness, Message, MouseButton, StreamInfo, decode_message, encode_message,
+    FrameAssembler, Liveness, MAX_FILE_CHUNK, MAX_FILE_NAME_LEN, MAX_FILE_SIZE, Message,
+    MouseButton, StreamInfo, decode_message, encode_message,
 };
 use crate::secure::{SecureConnection, SecureError};
 use crate::snapshot::write_png_rgba;
@@ -76,6 +84,12 @@ pub struct ViewerOptions {
     /// Pair on first contact when a saved code is refused. False for a typed `--code`, whose
     /// refusal is reported instead.
     pub allow_pairing_fallback: bool,
+    /// Play system audio sent by the host.
+    pub audio: bool,
+    /// Sync clipboard text with the host.
+    pub clipboard: bool,
+    /// This viewer shows a handed-off window: the title shows the send-back shortcut.
+    pub handoff: bool,
 }
 
 /// Why the receive loop ended.
@@ -379,19 +393,102 @@ pub fn run_viewer(options: ViewerOptions) -> Result<(), String> {
     }
 }
 
+/// Live stream statistics shown in the viewer title bar.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ViewerStats {
+    /// Decoded frames per second, measured locally over a short window.
+    fps: f32,
+    /// Frames that arrived complete but did not come out of the decoder.
+    drops: u64,
+    /// Decoder implementation name from kessel-video ("Hardware", "Software", ...).
+    codec: String,
+    /// App version reported by the host via `Message::Version`.
+    host_version: Option<String>,
+    /// True when the host runs a different RustUnion version than this PC.
+    version_mismatch: bool,
+}
+
 struct ReceiveControl<'a> {
     stop: &'a AtomicBool,
     exit_after_frames: Option<u64>,
     deadline: Option<Instant>,
     software_decode: bool,
     input: &'a InputQueue,
+    /// Play system audio from the host (never true in headless mode).
+    audio: bool,
+    /// Sync clipboard text with the host (never true in headless mode).
+    clipboard: bool,
+    /// Files dropped on the viewer window, waiting to be sent to the host.
+    uploads: &'a Mutex<Vec<PathBuf>>,
     on_info: &'a mut dyn FnMut(&StreamInfo),
     on_frame: &'a mut dyn FnMut(&VideoFrame),
+    on_stats: &'a mut dyn FnMut(&ViewerStats),
     /// Called with the confirmation code while the user on the host has not approved yet.
     on_approval: &'a mut dyn FnMut(&str),
     /// Called with this host's pairing code after the user on the host approved a first-contact
     /// pairing connection.
     on_paired: &'a mut dyn FnMut(&str),
+}
+
+/// One file being streamed to the host in chunks.
+struct ActiveUpload {
+    id: u32,
+    name: String,
+    size: u64,
+    file: File,
+    sent: u64,
+}
+
+/// File name sent in a `FileOffer`, cut to the protocol limit on a UTF-8 boundary.
+fn upload_name(path: &Path) -> Option<String> {
+    let raw = path.file_name()?.to_string_lossy();
+    let cleaned = raw.replace('\0', "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_FILE_NAME_LEN {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_FILE_NAME_LEN;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = trimmed[..end].trim_end();
+    if cut.is_empty() {
+        None
+    } else {
+        Some(cut.to_owned())
+    }
+}
+
+fn start_upload(path: &Path, id: u32) -> Result<ActiveUpload, String> {
+    let Some(name) = upload_name(path) else {
+        return Err(format!(
+            "cannot upload {}: no usable file name",
+            path.display()
+        ));
+    };
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot upload {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("cannot upload {}: not a file", path.display()));
+    }
+    let size = metadata.len();
+    if size > MAX_FILE_SIZE {
+        return Err(format!(
+            "cannot upload {}: file is too large ({size} bytes; the limit is {MAX_FILE_SIZE})",
+            path.display()
+        ));
+    }
+    let file = File::open(path).map_err(|e| format!("cannot upload {}: {e}", path.display()))?;
+    Ok(ActiveUpload {
+        id,
+        name,
+        size,
+        file,
+        sent: 0,
+    })
 }
 
 fn request_keyframe(
@@ -436,6 +533,19 @@ fn receive_stream(
     // True between the host's approval code and its answer; the info deadline does not run
     // while the user on the other PC is deciding.
     let mut approval_pending = false;
+    let mut stats = ViewerStats::default();
+    let mut stats_window_started = Instant::now();
+    let mut stats_window_frames: u64 = 0;
+    let clipboard_io = SystemClipboard;
+    let mut clipboard = if ctl.clipboard {
+        Some(ClipboardSync::start(&clipboard_io))
+    } else {
+        None
+    };
+    let mut player: Option<AudioPlayer> = None;
+    let mut audio_failed = false;
+    let mut next_upload_id: u32 = 1;
+    let mut active_upload: Option<ActiveUpload> = None;
     let exit;
     let request = encode_message(&Message::ConnectRequest {
         name: crate::discovery::computer_name(),
@@ -507,6 +617,143 @@ fn receive_stream(
                 return Err(format!("send input: {error}"));
             }
         }
+        if info.is_some() {
+            if let Some(sync) = clipboard.as_mut()
+                && let Some(text) = sync.poll(&clipboard_io, Instant::now())
+                && ClipboardSync::valid_text(&text)
+            {
+                let message = encode_message(&Message::ClipboardText { text })
+                    .map_err(|e| format!("protocol: {e}"))?;
+                match conn.send(&message) {
+                    Ok(()) => {}
+                    Err(error) if is_peer_gone(&error) || matches!(error, SecureError::Io(_)) => {
+                        exit = ViewerExit::EndOfStream;
+                        break 'stream;
+                    }
+                    Err(error) => return Err(format!("send clipboard: {error}")),
+                }
+            }
+            if active_upload.is_none() {
+                let next_path = {
+                    let mut queue = ctl.uploads.lock().unwrap_or_else(|e| e.into_inner());
+                    if queue.is_empty() {
+                        None
+                    } else {
+                        Some(queue.remove(0))
+                    }
+                };
+                if let Some(path) = next_path {
+                    match start_upload(&path, next_upload_id) {
+                        Ok(upload) => {
+                            next_upload_id = next_upload_id.wrapping_add(1);
+                            println!(
+                                "Sending file \"{}\" ({} bytes) to host...",
+                                upload.name, upload.size
+                            );
+                            let offer = encode_message(&Message::FileOffer {
+                                id: upload.id,
+                                name: upload.name.clone(),
+                                size: upload.size,
+                            })
+                            .map_err(|e| format!("protocol: {e}"))?;
+                            match conn.send(&offer) {
+                                Ok(()) => active_upload = Some(upload),
+                                Err(error)
+                                    if is_peer_gone(&error)
+                                        || matches!(error, SecureError::Io(_)) =>
+                                {
+                                    exit = ViewerExit::EndOfStream;
+                                    break 'stream;
+                                }
+                                Err(error) => {
+                                    return Err(format!("send file offer: {error}"));
+                                }
+                            }
+                        }
+                        Err(error) => warn!("{error}"),
+                    }
+                }
+            }
+            if active_upload.is_some() {
+                let mut upload_finished = false;
+                if let Some(upload) = active_upload.as_mut() {
+                    for _ in 0..2 {
+                        if upload.sent >= upload.size {
+                            upload_finished = true;
+                            break;
+                        }
+                        let remaining =
+                            (upload.size - upload.sent).min(MAX_FILE_CHUNK as u64) as usize;
+                        let mut buffer = vec![0u8; remaining];
+                        let read = match upload.file.read(&mut buffer) {
+                            Ok(0) => {
+                                warn!(
+                                    "file \"{}\" ended after {} of {} bytes",
+                                    upload.name, upload.sent, upload.size
+                                );
+                                upload_finished = true;
+                                break;
+                            }
+                            Ok(read) => read,
+                            Err(error) => {
+                                warn!("could not read file \"{}\": {error}", upload.name);
+                                upload_finished = true;
+                                break;
+                            }
+                        };
+                        buffer.truncate(read);
+                        let chunk = encode_message(&Message::FileChunk {
+                            id: upload.id,
+                            data: buffer,
+                        })
+                        .map_err(|e| format!("protocol: {e}"))?;
+                        match conn.send(&chunk) {
+                            Ok(()) => {
+                                upload.sent += read as u64;
+                                if upload.sent >= upload.size {
+                                    upload_finished = true;
+                                    break;
+                                }
+                            }
+                            Err(error)
+                                if is_peer_gone(&error) || matches!(error, SecureError::Io(_)) =>
+                            {
+                                exit = ViewerExit::EndOfStream;
+                                break 'stream;
+                            }
+                            Err(error) => return Err(format!("send file chunk: {error}")),
+                        }
+                    }
+                    if upload_finished {
+                        let done = encode_message(&Message::FileDone { id: upload.id })
+                            .map_err(|e| format!("protocol: {e}"))?;
+                        let complete = upload.sent >= upload.size;
+                        let name = upload.name.clone();
+                        match conn.send(&done) {
+                            Ok(()) => {
+                                if complete {
+                                    println!(
+                                        "File \"{name}\" sent to host (waiting for confirmation)"
+                                    );
+                                }
+                            }
+                            Err(error)
+                                if is_peer_gone(&error) || matches!(error, SecureError::Io(_)) =>
+                            {
+                                exit = ViewerExit::EndOfStream;
+                                break 'stream;
+                            }
+                            Err(error) => {
+                                return Err(format!("send file done: {error}"));
+                            }
+                        }
+                    }
+                }
+                if upload_finished {
+                    active_upload = None;
+                }
+            }
+        }
         if info.is_none() && !approval_pending && Instant::now() >= info_deadline {
             return Err("timed out waiting for stream info from the host".into());
         }
@@ -574,6 +821,21 @@ fn receive_stream(
                 summary.fps = new_info.fps;
                 info = Some(new_info.clone());
                 (ctl.on_info)(&new_info);
+                let version = encode_message(&Message::Version {
+                    app: env!("CARGO_PKG_VERSION").to_owned(),
+                })
+                .map_err(|e| format!("protocol: {e}"))?;
+                match conn.send(&version) {
+                    Ok(()) => {}
+                    Err(error) if is_peer_gone(&error) || matches!(error, SecureError::Io(_)) => {
+                        exit = ViewerExit::EndOfStream;
+                        break;
+                    }
+                    Err(error) => return Err(format!("send version: {error}")),
+                }
+                stats_window_started = Instant::now();
+                stats_window_frames = 0;
+                (ctl.on_stats)(&stats);
             }
             Message::VideoChunk(chunk) => {
                 let Some(stream_info) = info.as_ref() else {
@@ -674,13 +936,93 @@ fn receive_stream(
                     && let Some(implementation) = dec.implementation()
                 {
                     summary.decoder = format!("{implementation:?}");
+                    stats.codec = summary.decoder.clone();
+                    (ctl.on_stats)(&stats);
                 }
                 if let Some(frame) = latest {
                     summary.frames_decoded += 1;
+                    stats_window_frames += 1;
+                    let now_stats = Instant::now();
+                    let elapsed = now_stats.duration_since(stats_window_started);
+                    if elapsed >= Duration::from_millis(500) {
+                        stats.fps = (stats_window_frames as f64 / elapsed.as_secs_f64()) as f32;
+                        stats.drops = summary
+                            .frames_received
+                            .saturating_sub(summary.frames_decoded);
+                        stats_window_started = now_stats;
+                        stats_window_frames = 0;
+                        (ctl.on_stats)(&stats);
+                    }
                     (ctl.on_frame)(&frame);
                 }
             }
             Message::KeepAlive => {}
+            Message::Version { app } => {
+                let mismatch = app != env!("CARGO_PKG_VERSION");
+                if mismatch {
+                    warn!(
+                        "host runs RustUnion {app} but this PC runs {}; update one PC so both run the same version",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+                stats.host_version = Some(app);
+                stats.version_mismatch = mismatch;
+                (ctl.on_stats)(&stats);
+            }
+            Message::ClipboardText { text } => {
+                if let Some(sync) = clipboard.as_mut()
+                    && !sync.receive(&clipboard_io, &text)
+                {
+                    warn!("clipboard text from the host could not be applied (busy or invalid)");
+                }
+            }
+            Message::AudioFormat {
+                sample_rate,
+                channels,
+                bits,
+            } => {
+                if ctl.audio && player.is_none() && !audio_failed {
+                    if bits != 16 {
+                        warn!("host audio is {bits} bit; only 16-bit PCM is supported");
+                        audio_failed = true;
+                    } else {
+                        match AudioPlayer::open(sample_rate, channels) {
+                            Ok(opened) => {
+                                println!(
+                                    "System audio from host: {sample_rate} Hz, {channels} channel(s)"
+                                );
+                                player = Some(opened);
+                            }
+                            Err(error) => {
+                                warn!("system audio playback unavailable: {error}");
+                                audio_failed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Message::AudioChunk { data } => {
+                if let Some(opened) = player.as_mut() {
+                    opened.push(&data);
+                }
+            }
+            Message::FileAck { id, ok } => {
+                if ok {
+                    println!("Host accepted file transfer {id}");
+                } else {
+                    warn!("Host rejected file transfer {id}");
+                    if active_upload.as_ref().is_some_and(|upload| upload.id == id) {
+                        let name = active_upload
+                            .take()
+                            .map(|upload| upload.name)
+                            .unwrap_or_default();
+                        warn!("Upload of \"{name}\" aborted");
+                    }
+                }
+            }
+            Message::FileOffer { .. } | Message::FileChunk { .. } | Message::FileDone { .. } => {
+                warn!("ignoring unexpected file transfer message from the host");
+            }
             Message::Goodbye => {
                 exit = ViewerExit::EndOfStream;
                 break;
@@ -775,6 +1117,8 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
                 totals.connections += 1;
                 input.clear();
                 let session = {
+                    let uploads = Mutex::new(Vec::new());
+                    let mut on_stats = |_stats: &ViewerStats| {};
                     let mut on_info = |_info: &StreamInfo| {};
                     let mut on_frame = |frame: &VideoFrame| {
                         latest = Some(frame.clone());
@@ -793,8 +1137,12 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
                         deadline,
                         software_decode: options.software_decode,
                         input: &input,
+                        audio: false,
+                        clipboard: false,
+                        uploads: &uploads,
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
+                        on_stats: &mut on_stats,
                         on_approval: &mut on_approval,
                         on_paired: &mut on_paired,
                     };
@@ -911,6 +1259,8 @@ fn run_headless_once(options: &ViewerOptions, psk: &Option<[u8; 32]>) -> Result<
     let deadline = options.timeout.map(|timeout| started + timeout);
     let mut latest: Option<VideoFrame> = None;
     let summary = {
+        let uploads = Mutex::new(Vec::new());
+        let mut on_stats = |_stats: &ViewerStats| {};
         let mut on_info = |_info: &StreamInfo| {};
         let mut on_frame = |frame: &VideoFrame| {
             latest = Some(frame.clone());
@@ -927,8 +1277,12 @@ fn run_headless_once(options: &ViewerOptions, psk: &Option<[u8; 32]>) -> Result<
             deadline,
             software_decode: options.software_decode,
             input: &input,
+            audio: false,
+            clipboard: false,
+            uploads: &uploads,
             on_info: &mut on_info,
             on_frame: &mut on_frame,
+            on_stats: &mut on_stats,
             on_approval: &mut on_approval,
             on_paired: &mut on_paired,
         };
@@ -981,11 +1335,14 @@ struct SharedState {
     /// Increases on every state that is not `Connected`, so the window thread can clear local
     /// input state even when several status changes are coalesced into one event.
     epoch: u64,
+    stats: ViewerStats,
 }
 
 struct SharedView {
     state: Mutex<SharedState>,
     proxy: EventLoopProxy<()>,
+    /// Files dropped on the viewer window, waiting for the stream to send them.
+    uploads: Mutex<Vec<PathBuf>>,
 }
 
 impl SharedView {
@@ -1008,10 +1365,64 @@ impl SharedView {
         self.notify();
     }
 
+    fn set_stats(&self, stats: ViewerStats) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stats == stats {
+            return;
+        }
+        state.stats = stats;
+        drop(state);
+        self.notify();
+    }
+
+    fn queue_upload(&self, path: PathBuf) {
+        self.uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path);
+    }
+
     fn finish(&self, exit: ViewerExit) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
         self.notify();
     }
+}
+
+/// Adds live stream statistics, pause state and the handoff hint to the base title.
+fn viewer_title_with(
+    status: &ViewerStatus,
+    stats: &ViewerStats,
+    paused: bool,
+    handoff: bool,
+) -> String {
+    let mut title = viewer_title(status);
+    if matches!(status, ViewerStatus::Connected(_)) {
+        let mut parts: Vec<String> = Vec::new();
+        if stats.fps > 0.0 || stats.drops > 0 {
+            parts.push(format!("{:.0} fps", stats.fps));
+            parts.push(format!("drops {}", stats.drops));
+        }
+        if stats.codec.is_empty() {
+            parts.push("H264".into());
+        } else {
+            parts.push(format!("H264 {}", stats.codec));
+        }
+        if let Some(version) = &stats.host_version {
+            parts.push(format!("host {version}"));
+            if stats.version_mismatch {
+                parts.push("update one PC".into());
+            }
+        }
+        title.push_str(" — ");
+        title.push_str(&parts.join(" · "));
+        if paused {
+            title.push_str(" — INPUT PAUSED (Ctrl+Shift+P resumes)");
+        }
+        if handoff {
+            title.push_str(" — Ctrl+Shift+B: send back");
+        }
+    }
+    title
 }
 
 fn viewer_title(status: &ViewerStatus) -> String {
@@ -1093,6 +1504,7 @@ fn gui_supervisor(
                         shared.set_status(ViewerStatus::Connected(info.clone()));
                     };
                     let mut on_frame = |frame: &VideoFrame| shared.set_frame(frame);
+                    let mut on_stats = |stats: &ViewerStats| shared.set_stats(stats.clone());
                     let mut on_approval = |code: &str| {
                         shared.set_status(ViewerStatus::WaitingApproval {
                             code: code.to_owned(),
@@ -1109,8 +1521,12 @@ fn gui_supervisor(
                         deadline: None,
                         software_decode: options.software_decode,
                         input,
+                        audio: options.audio,
+                        clipboard: options.clipboard,
+                        uploads: &shared.uploads,
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
+                        on_stats: &mut on_stats,
                         on_approval: &mut on_approval,
                         on_paired: &mut on_paired,
                     };
@@ -1345,6 +1761,8 @@ struct ViewerApp {
     input: Arc<InputQueue>,
     stop: Arc<AtomicBool>,
     fullscreen: bool,
+    handoff: bool,
+    input_paused: bool,
     position: Option<(i32, i32)>,
     size: Option<(u32, u32)>,
     window: Option<Rc<Window>>,
@@ -1358,8 +1776,13 @@ struct ViewerApp {
     held_buttons: HashSet<MouseButton>,
     ctrl_down: bool,
     alt_down: bool,
+    shift_down: bool,
     swallow_s_release: bool,
     swallow_q_release: bool,
+    swallow_b_release: bool,
+    swallow_p_release: bool,
+    swallow_f11_release: bool,
+    cursor_visible: Option<bool>,
     scroll_accum: (f64, f64),
     resized_to_stream: bool,
     title: String,
@@ -1374,12 +1797,15 @@ impl ViewerApp {
         fullscreen: bool,
         position: Option<(i32, i32)>,
         size: Option<(u32, u32)>,
+        handoff: bool,
     ) -> Self {
         ViewerApp {
             shared,
             input,
             stop,
             fullscreen,
+            handoff,
+            input_paused: false,
             position,
             size,
             window: None,
@@ -1393,8 +1819,13 @@ impl ViewerApp {
             held_buttons: HashSet::new(),
             ctrl_down: false,
             alt_down: false,
+            shift_down: false,
             swallow_s_release: false,
             swallow_q_release: false,
+            swallow_b_release: false,
+            swallow_p_release: false,
+            swallow_f11_release: false,
+            cursor_visible: None,
             scroll_accum: (0.0, 0.0),
             resized_to_stream: false,
             title: "RustUnion — connecting ...".into(),
@@ -1404,6 +1835,9 @@ impl ViewerApp {
 
     /// Stream dimensions when the host is connected and accepts remote input.
     fn input_dims(&self) -> Option<(u32, u32)> {
+        if self.input_paused {
+            return None;
+        }
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         match &state.status {
             ViewerStatus::Connected(info) if info.input_enabled => {
@@ -1427,11 +1861,23 @@ impl ViewerApp {
         self.held_buttons.clear();
         self.ctrl_down = false;
         self.alt_down = false;
+        self.shift_down = false;
         self.swallow_s_release = false;
         self.swallow_q_release = false;
+        self.swallow_b_release = false;
+        self.swallow_p_release = false;
+        self.swallow_f11_release = false;
         self.hover_pointer = None;
         self.last_pointer = None;
         self.scroll_accum = (0.0, 0.0);
+    }
+
+    fn update_title(&mut self, status: &ViewerStatus, stats: &ViewerStats) {
+        self.title = viewer_title_with(status, stats, self.input_paused, self.handoff);
+        if let Some(window) = &self.window {
+            window.set_title(&self.title);
+            window.request_redraw();
+        }
     }
 
     /// Pointer position under the cursor right now, for a click or scroll that arrives before
@@ -1453,19 +1899,35 @@ impl ViewerApp {
     }
 
     fn refresh_from_shared(&mut self, event_loop: &ActiveEventLoop) {
-        let (status, exit, epoch) = {
+        let (status, stats, exit, epoch) = {
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            (state.status.clone(), state.exit, state.epoch)
+            (
+                state.status.clone(),
+                state.stats.clone(),
+                state.exit,
+                state.epoch,
+            )
         };
         if epoch != self.seen_epoch {
             // A disconnect releases everything on the host; drop local key and button state so
             // nothing stale is sent (or held) after the next reconnect.
             self.seen_epoch = epoch;
+            self.input_paused = false;
             self.clear_local_input();
         }
-        self.title = viewer_title(&status);
+        self.update_title(&status, &stats);
         if let Some(window) = &self.window {
-            window.set_title(&self.title);
+            // While this PC controls the host remotely, the local cursor is the only pointer;
+            // the host does not draw its cursor into the capture. In view-only mode the host
+            // cursor is part of the video, so the local cursor is hidden.
+            let desired_cursor = match &status {
+                ViewerStatus::Connected(info) => info.input_enabled,
+                _ => true,
+            };
+            if self.cursor_visible != Some(desired_cursor) {
+                window.set_cursor_visible(desired_cursor);
+                self.cursor_visible = Some(desired_cursor);
+            }
             if !self.resized_to_stream
                 && !self.fullscreen
                 && self.size.is_none()
@@ -1476,7 +1938,6 @@ impl ViewerApp {
                 let _ = window.request_inner_size(PhysicalSize::new(width, height));
                 self.resized_to_stream = true;
             }
-            window.request_redraw();
         }
         if exit.is_some() {
             event_loop.exit();
@@ -1717,6 +2178,10 @@ impl ApplicationHandler<()> for ViewerApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(event_loop, &event);
             }
+            WindowEvent::DroppedFile(path) => {
+                println!("Queued file for upload to host: {}", path.display());
+                self.shared.queue_upload(path);
+            }
             _ => {}
         }
     }
@@ -1727,31 +2192,51 @@ impl ApplicationHandler<()> for ViewerApp {
 enum LocalShortcut {
     Settings,
     Quit,
+    ToggleFullscreen,
+    TogglePauseInput,
+    SendBack,
+    ReleaseInput,
 }
 
-/// `Ctrl+Alt+S` opens the RustUnion app window on Settings and `Ctrl+Alt+Q` exits the viewer. Only a fresh press
-/// with both modifiers counts; auto-repeat and missing modifiers are forwarded as usual.
+/// Local shortcuts: `Ctrl+Alt+S` opens the RustUnion app on Settings, `Ctrl+Alt+Q` exits,
+/// `F11` toggles fullscreen, `Ctrl+Shift+P` pauses remote input, `Ctrl+Shift+B` sends a
+/// handed-off window back (closes the viewer) and `Ctrl+Shift+Q` releases all held input. Only a
+/// fresh press counts; auto-repeat and missing modifiers are forwarded as usual.
 fn local_shortcut(
     code: KeyCode,
     pressed: bool,
     repeat: bool,
     ctrl_down: bool,
     alt_down: bool,
+    shift_down: bool,
 ) -> Option<LocalShortcut> {
-    if !pressed || repeat || !ctrl_down || !alt_down {
+    if !pressed || repeat {
         return None;
     }
-    match code {
-        KeyCode::KeyS => Some(LocalShortcut::Settings),
-        KeyCode::KeyQ => Some(LocalShortcut::Quit),
-        _ => None,
+    if ctrl_down && alt_down {
+        return match code {
+            KeyCode::KeyS => Some(LocalShortcut::Settings),
+            KeyCode::KeyQ => Some(LocalShortcut::Quit),
+            _ => None,
+        };
     }
+    if ctrl_down && shift_down && !alt_down {
+        return match code {
+            KeyCode::KeyP => Some(LocalShortcut::TogglePauseInput),
+            KeyCode::KeyB => Some(LocalShortcut::SendBack),
+            KeyCode::KeyQ => Some(LocalShortcut::ReleaseInput),
+            _ => None,
+        };
+    }
+    if !ctrl_down && !alt_down && !shift_down && code == KeyCode::F11 {
+        return Some(LocalShortcut::ToggleFullscreen);
+    }
+    None
 }
 
 impl ViewerApp {
-    /// Forwards a key to the host. `Ctrl+Alt+S` opens the local app window on Settings and
-    /// `Ctrl+Alt+Q` exits locally; each chord is swallowed together with its key release. `Esc`
-    /// and every other key go to the host while input is enabled.
+    /// Forwards a key to the host. The local chords are swallowed together with their key
+    /// releases. `Esc` and every other key go to the host while input is enabled.
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
@@ -1760,9 +2245,17 @@ impl ViewerApp {
         match code {
             KeyCode::ControlLeft | KeyCode::ControlRight => self.ctrl_down = pressed,
             KeyCode::AltLeft | KeyCode::AltRight => self.alt_down = pressed,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.shift_down = pressed,
             _ => {}
         }
-        match local_shortcut(code, pressed, event.repeat, self.ctrl_down, self.alt_down) {
+        match local_shortcut(
+            code,
+            pressed,
+            event.repeat,
+            self.ctrl_down,
+            self.alt_down,
+            self.shift_down,
+        ) {
             Some(LocalShortcut::Settings) => {
                 self.swallow_s_release = true;
                 // The modifier presses were forwarded before the chord was known; release them
@@ -1782,6 +2275,49 @@ impl ViewerApp {
                 event_loop.exit();
                 return;
             }
+            Some(LocalShortcut::ToggleFullscreen) => {
+                self.swallow_f11_release = true;
+                self.fullscreen = !self.fullscreen;
+                if let Some(window) = &self.window {
+                    window.set_fullscreen(if self.fullscreen {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                }
+                return;
+            }
+            Some(LocalShortcut::TogglePauseInput) => {
+                if self.input_enabled() {
+                    self.input.push(InputAction::Reset);
+                }
+                self.clear_local_input();
+                self.input_paused = !self.input_paused;
+                self.swallow_p_release = true;
+                let (status, stats) = {
+                    let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (state.status.clone(), state.stats.clone())
+                };
+                self.update_title(&status, &stats);
+                return;
+            }
+            Some(LocalShortcut::SendBack) => {
+                self.swallow_b_release = true;
+                self.stop.store(true, Ordering::Release);
+                if self.input_enabled() {
+                    self.input.push(InputAction::Reset);
+                }
+                event_loop.exit();
+                return;
+            }
+            Some(LocalShortcut::ReleaseInput) => {
+                if self.input_enabled() {
+                    self.input.push(InputAction::Reset);
+                }
+                self.clear_local_input();
+                self.swallow_q_release = true;
+                return;
+            }
             None => {}
         }
         if code == KeyCode::KeyS && self.swallow_s_release {
@@ -1793,6 +2329,24 @@ impl ViewerApp {
         if code == KeyCode::KeyQ && self.swallow_q_release {
             if !pressed {
                 self.swallow_q_release = false;
+            }
+            return;
+        }
+        if code == KeyCode::KeyB && self.swallow_b_release {
+            if !pressed {
+                self.swallow_b_release = false;
+            }
+            return;
+        }
+        if code == KeyCode::KeyP && self.swallow_p_release {
+            if !pressed {
+                self.swallow_p_release = false;
+            }
+            return;
+        }
+        if code == KeyCode::F11 && self.swallow_f11_release {
+            if !pressed {
+                self.swallow_f11_release = false;
             }
             return;
         }
@@ -1816,8 +2370,10 @@ fn run_gui(options: ViewerOptions, psk: Option<[u8; 32]>) -> Result<(), String> 
             frame: None,
             exit: None,
             epoch: 0,
+            stats: ViewerStats::default(),
         }),
         proxy,
+        uploads: Mutex::new(Vec::new()),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let input = Arc::new(InputQueue::new());
@@ -1838,6 +2394,7 @@ fn run_gui(options: ViewerOptions, psk: Option<[u8; 32]>) -> Result<(), String> 
         options.fullscreen,
         options.position,
         options.size,
+        options.handoff,
     );
     let run_result = event_loop
         .run_app(&mut app)
@@ -2077,23 +2634,103 @@ mod tests {
     #[test]
     fn local_shortcuts_need_ctrl_alt_and_a_fresh_press() {
         assert_eq!(
-            local_shortcut(KeyCode::KeyS, true, false, true, true),
+            local_shortcut(KeyCode::KeyS, true, false, true, true, false),
             Some(LocalShortcut::Settings)
         );
         assert_eq!(
-            local_shortcut(KeyCode::KeyQ, true, false, true, true),
+            local_shortcut(KeyCode::KeyQ, true, false, true, true, false),
             Some(LocalShortcut::Quit)
         );
         assert_eq!(
-            local_shortcut(KeyCode::KeyS, true, false, false, true),
+            local_shortcut(KeyCode::KeyS, true, false, false, true, false),
             None
         );
-        assert_eq!(local_shortcut(KeyCode::KeyQ, true, true, true, true), None);
         assert_eq!(
-            local_shortcut(KeyCode::KeyS, false, false, true, true),
+            local_shortcut(KeyCode::KeyQ, true, true, true, true, false),
             None
         );
-        assert_eq!(local_shortcut(KeyCode::KeyA, true, false, true, true), None);
+        assert_eq!(
+            local_shortcut(KeyCode::KeyS, false, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyA, true, false, true, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn local_shortcuts_cover_fullscreen_pause_send_back_and_release() {
+        assert_eq!(
+            local_shortcut(KeyCode::F11, true, false, false, false, false),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyP, true, false, true, false, true),
+            Some(LocalShortcut::TogglePauseInput)
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyB, true, false, true, false, true),
+            Some(LocalShortcut::SendBack)
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyQ, true, false, true, false, true),
+            Some(LocalShortcut::ReleaseInput)
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::F11, true, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyP, true, false, false, false, true),
+            None
+        );
+        assert_eq!(
+            local_shortcut(KeyCode::KeyP, true, true, true, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn title_overlay_shows_stats_pause_handoff_and_version_mismatch() {
+        let info = StreamInfo::new(Codec::H264, 1280, 720, 30, "Demo").expect("info");
+        let status = ViewerStatus::Connected(info);
+        let stats = ViewerStats {
+            fps: 29.6,
+            drops: 2,
+            codec: "Hardware".into(),
+            host_version: Some("2027.1.2".into()),
+            version_mismatch: true,
+        };
+        let title = viewer_title_with(&status, &stats, true, true);
+        assert!(title.contains("30 fps"), "{title}");
+        assert!(title.contains("drops 2"), "{title}");
+        assert!(title.contains("H264 Hardware"), "{title}");
+        assert!(title.contains("host 2027.1.2"), "{title}");
+        assert!(title.contains("update one PC"), "{title}");
+        assert!(title.contains("INPUT PAUSED"), "{title}");
+        assert!(title.contains("Ctrl+Shift+B: send back"), "{title}");
+        let base = viewer_title_with(&status, &ViewerStats::default(), false, false);
+        assert!(base.contains("remote control"), "{base}");
+        assert!(!base.contains("INPUT PAUSED"), "{base}");
+    }
+
+    #[test]
+    fn upload_name_truncates_on_char_boundary_and_rejects_empty() {
+        let long = "ä".repeat(200);
+        let name = upload_name(Path::new(&long)).expect("name");
+        assert!(name.len() <= MAX_FILE_NAME_LEN);
+        assert_eq!(name.chars().count(), 127);
+        assert_eq!(
+            upload_name(Path::new("report.txt")).as_deref(),
+            Some("report.txt")
+        );
+        assert_eq!(upload_name(Path::new("")), None);
+        assert_eq!(upload_name(Path::new("   ")), None);
+        assert_eq!(
+            upload_name(Path::new("a\0b.txt")).as_deref(),
+            Some("ab.txt")
+        );
     }
 
     #[test]
@@ -2167,6 +2804,8 @@ mod tests {
         let expected = conn.confirmation_code().to_string();
         let stop = AtomicBool::new(false);
         let input = InputQueue::new();
+        let uploads = Mutex::new(Vec::new());
+        let mut on_stats = |_stats: &ViewerStats| {};
         let mut seen: Vec<String> = Vec::new();
         let summary = {
             let mut on_info = |_info: &StreamInfo| {};
@@ -2179,8 +2818,12 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(10)),
                 software_decode: true,
                 input: &input,
+                audio: false,
+                clipboard: false,
+                uploads: &uploads,
                 on_info: &mut on_info,
                 on_frame: &mut on_frame,
+                on_stats: &mut on_stats,
                 on_approval: &mut on_approval,
                 on_paired: &mut on_paired,
             };
@@ -2218,6 +2861,8 @@ mod tests {
         let mut conn = SecureConnection::connect(stream, &psk).expect("connect handshake");
         let stop = AtomicBool::new(false);
         let input = InputQueue::new();
+        let uploads = Mutex::new(Vec::new());
+        let mut on_stats = |_stats: &ViewerStats| {};
         let error = {
             let mut on_info = |_info: &StreamInfo| {};
             let mut on_frame = |_frame: &VideoFrame| {};
@@ -2229,8 +2874,12 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(5)),
                 software_decode: true,
                 input: &input,
+                audio: false,
+                clipboard: false,
+                uploads: &uploads,
                 on_info: &mut on_info,
                 on_frame: &mut on_frame,
+                on_stats: &mut on_stats,
                 on_approval: &mut on_approval,
                 on_paired: &mut on_paired,
             };
@@ -2270,6 +2919,8 @@ mod tests {
         assert!(conn.pairing());
         let stop = AtomicBool::new(false);
         let input = InputQueue::new();
+        let uploads = Mutex::new(Vec::new());
+        let mut on_stats = |_stats: &ViewerStats| {};
         let mut paired: Vec<String> = Vec::new();
         let error = {
             let mut on_info = |_info: &StreamInfo| {};
@@ -2282,8 +2933,12 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(5)),
                 software_decode: true,
                 input: &input,
+                audio: false,
+                clipboard: false,
+                uploads: &uploads,
                 on_info: &mut on_info,
                 on_frame: &mut on_frame,
+                on_stats: &mut on_stats,
                 on_approval: &mut on_approval,
                 on_paired: &mut on_paired,
             };

@@ -56,7 +56,21 @@ flowchart LR
   Protocol version 2 adds remote input messages and keepalives; version 3 adds the approval
   messages (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`) sent before `StreamInfo`;
   version 4 adds `Paired`, which carries the sharing PC's pairing code to a PC that paired on
-  first contact after **Approve**.
+  first contact after **Approve**; version 5 adds `Version` (tag 15, app version string),
+  `ClipboardText` (tag 16, up to 65 000 bytes UTF-8), `AudioFormat` (tag 17: sample rate,
+  channels, 16-bit PCM), `AudioChunk` (tag 18, up to 32 000 bytes of PCM16 LE), and the
+  viewer-to-host file upload messages `FileOffer` (tag 19), `FileChunk` (tag 20, up to
+  60 000 bytes), `FileDone` (tag 21) and `FileAck` (tag 22).
+- **Version exchange:** after `StreamInfo` the host and the viewer each send `Version`
+  with their app version (best effort). The viewer compares the host's version with its
+  own: it shows `host <version>` in its title and adds `update one PC` when the two
+  versions differ. The host and both sides of desk mode only log the mismatch. Desk mode
+  sends `DeskMessage::Version` (tag 13, desk protocol version 6) after `Welcome`, without
+  changing the title.
+- **Failed handshake rate limit:** on both the stream host and the desk host, 5 failed
+  handshakes from the same IP within 60 seconds lock that IP out for 60 seconds. Handshakes
+  that succeed do not count, and a user's explicit **Deny** does not count as a failed
+  handshake.
 - **Backpressure**: a bounded queue holds two encoded frames between the capture thread and the
   network thread. When it is full, whole frames are dropped and a fresh IDR is requested; the
   viewer never receives a frame that references a dropped one. Keyframes are sent at the
@@ -92,8 +106,10 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   (`desk share`, or **Share input → Share** in the app) listens on TCP 4260 with the same Noise
   handshake and pairing code as the streaming host (`host-code.txt`). The other PC connects
   (`desk connect HOST:PORT`, or **Use input → Connect**) and learns from the greeting which
-  edge of the sharing PC the client sits at; its own barrier is the opposite edge. The
-  sharing PC first asks its user to approve the session with a six-digit code (see
+  edge of the sharing PC the client sits at. The pointer enters at the opposite edge of the
+  client, except the top edge which enters at the top of the client; the client's own barrier
+  for returning is that same entry edge. The sharing PC first asks its user to approve the
+  session with a six-digit code (see
   **Approving an incoming connection** above). A PC without a saved code for that sharing
   PC pairs on first contact and saves the code the sharing PC sends after **Approve**.
   **New
@@ -113,8 +129,10 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   pointer speed and pointer acceleration on the receiving PC are therefore not applied a
   second time, and different display scaling (for example 150% on one PC and 100% on the
   other) does not make the pointer faster. The cursor is first warped `8` px inside its
-  barrier edge so it has room to move. The hooks ignore injected events on the sharing side
-  so they do not echo back.
+  barrier edge so it has room to move. It must then move `8` px further inward (`16` px from
+  the edge) before the barrier edge can return control, so motion that keeps going toward the
+  edge (for example upward after entering at the top) does not bounce straight back. The hooks
+  ignore injected events on the sharing side so they do not echo back.
 - **Returning.** The client's mouse hook watches the injected pointer for its barrier edge,
   including the outermost inside pixel of the edge (absolute placement keeps the pointer on
   the desktop). When the pointer touches it, the client releases all held keys and buttons,
@@ -164,9 +182,10 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   While control is back on the sharing PC the hidden window is also `WS_EX_TRANSPARENT`, so
   local clicks pass through it; when control enters the client again it becomes interactive
   again.
-- **Sending the window back.** Drag the viewer window to the client's barrier edge with the
-  left button held: the client's hook sends `WindowReturn { y }` (the pointer height as a
-  fraction of the display) and `Leave`, closes the viewer and stops injecting. The sharing
+- **Sending the window back.** Drag the viewer window to the client's barrier edge (the same
+  edge where the pointer enters) with the left button held: the client's hook sends
+  `WindowReturn { y }` (the pointer height as a fraction of the display) and `Leave`,
+  closes the viewer and stops injecting. The sharing
   PC stops the temporary stream host and restores the window's style, topmost state and
   position near its own edge at the dragged height, and brings it to the foreground. Closing
   the viewer window, pressing `Ctrl+Alt+Q` while it is handed off, a disconnect, **Stop** or
@@ -177,10 +196,13 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   stays on the sharing PC and the other PC shows a live H.264 stream of it in a viewer
   window, so a window can only be used on one PC at a time. One window is handed off at a
   time. The temporary stream uses the app's Video settings — frame rate, bitrate, maximum
-  size and software encoder — with the same defaults as the remote desktop host (30 fps,
-  8 Mbit/s, 1920×1080, hardware encoder). For a window with video in it, choose 60 fps and
-  16 Mbit/s in **Settings** so the stream stays smooth; a change applies to the next window
-  you hand off, without stopping **Share input**. The stream does not capture the
+  size, adaptive bitrate and software encoder — with the current **Video** settings and
+  preset from the app (default 30 fps, 8 Mbit/s, 1920×1080, hardware encoder). For a window
+  with video in it, choose the **Video** preset or 60 fps and 16 Mbit/s in **Settings** so the
+  stream stays smooth; a change applies to the next window you hand off, without stopping
+  **Share input**. A handed-off window has **system audio and clipboard sync off**, even
+  when they are enabled for remote desktop, and its viewer is started with `--handoff`,
+  which shows `Ctrl+Shift+B: send back` and closes back to the sharing PC on that chord. The stream does not capture the
   sharing PC's pointer; the viewer draws its own cursor from the mouse position it
   receives, so no second cursor appears inside the handed-off window. The viewer scales
   the decoded frames bilinearly, so a viewer window that is larger or smaller than the
@@ -255,7 +277,7 @@ A PC that shares does not have to be looked up by IP address:
 
 ## Install on Windows
 
-Download `rustunion-2027.1.3-windows-x64-setup.exe` from the GitHub releases page and run
+Download `rustunion-2027.1.4-windows-x64-setup.exe` from the GitHub releases page and run
 it as a normal user. The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\RustUnion`. It creates a Start menu shortcut and offers two
 unchecked options: a desktop shortcut and **Start RustUnion with Windows in the notification
@@ -268,9 +290,9 @@ The installer is not code-signed, so Windows SmartScreen may show a warning; cho
 **More info → Run anyway**. To install without the wizard:
 
 ```sh
-.\rustunion-2027.1.3-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\rustunion-2027.1.4-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # Also turn on Start with Windows:
-.\rustunion-2027.1.3-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
+.\rustunion-2027.1.4-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
 ```
 
 Uninstall **RustUnion** from Windows Settings → Apps (or run `unins000.exe` in the install
@@ -305,7 +327,7 @@ ISCC.exe installer\rustunion.iss
 ```
 
 It reads `target\release\rustunion.exe` and writes
-`dist\rustunion-2027.1.3-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.4-windows-x64-setup.exe`.
 
 ## Saved pairing code, viewer profile and app settings
 
@@ -328,12 +350,24 @@ environment variable `RUSTUNION_DATA_DIR`):
 - `settings.txt` — the app's saved settings as `key=value` lines: `port`, `fps`,
   `bitrate_mbps`, `max_size`, `allow_lan` (remote desktop host), `desk_allow_lan` (mouse &
   keyboard host on **Share input**), `remote_input`, `show_cursor`, `software_encoder`,
-  `software_decoder`, `viewer_fullscreen` and `last_source` (the last shared display,
-  `monitor:<n>`; windows cannot be addressed after a reboot). Deleted or missing values fall
-  back to defaults (port 4252, 30 fps, 8 Mbit/s, 1920x1080, LAN for both hosts, remote input
-  and cursor on, software encoder/decoder off, `last_source=monitor:0`). A file without
+  `software_decoder`, `viewer_fullscreen`, `last_source` (the last shared display,
+  `monitor:<n>`; windows cannot be addressed after a reboot), `desk_autostart` (start
+  **Share input** at sign-in, default off), `audio` (remote desktop system audio, default
+  on), `clipboard` (remote desktop clipboard sync, default on) and `adaptive` (adaptive
+  bitrate, default on). Picking **Auto**, **Text** or **Video** applies frame rate,
+  bitrate, maximum size (1080p) and adaptive mode to those same keys.
+  Deleted or missing values fall back to defaults (port 4252, 30 fps, 8 Mbit/s, 1920x1080,
+  LAN for both hosts, remote input, cursor, audio, clipboard and adaptive on, software
+  encoder/decoder off, `desk_autostart` off, `last_source=monitor:0`). A file without
   `desk_allow_lan` uses `allow_lan` for it, so LAN-off installs keep desk sharing on
   loopback.
+- `recent_pcs.tsv` — up to the last 8 PCs from **Connect** and **Use input**, one per line
+  with name, address (host and port) and (when discovered) MAC address. **Connect** lists
+  entries for the stream port and **Use input** entries for the desk port (older entries
+  without a port appear on both). Clicking an entry fills in the address; **Wake** sends a
+  Wake-on-LAN magic packet to the saved MAC, and when the MAC is unknown a background
+  ARP/route lookup runs so the window does not freeze. A saved MAC is woken automatically
+  when connecting. There is no Remove button; old entries drop off after 8 newer ones.
 
 The pairing code is stored in **plain text** in the per-user profile folder. Anyone who can read
 that file can connect to the host while it runs. Both files are only as private as the Windows
@@ -434,7 +468,9 @@ and demo windows carry the same icon:
   24-character one) is grouped with dashes automatically; a non-empty code and the address
   are saved to `viewer.txt`. Leave the code empty for the first connection: the viewer then
   pairs on first contact, both PCs show the same code, and after **Approve** on the sharing
-  PC its pairing code arrives and is saved. **Connect** opens the viewer in its own window
+  PC its pairing code arrives and is saved. A **Recent PCs** card lists up to 8 recent hosts:
+  click one to fill the address, or press **Wake** to send a Wake-on-LAN magic packet to its
+  saved MAC address. **Connect** opens the viewer in its own window
   (a separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
   while it is open.
 - **Share input** (under **MOUSE & KEYBOARD**) — share this PC's mouse, keyboard and copied
@@ -459,7 +495,8 @@ and demo windows carry the same icon:
   separate **Connect** click), pairing code field (empty uses the saved code for that
   sharing PC, or pairs on first contact when there is none; **Find** clears a code left from
   an earlier connection) and **Connect** / **Stop**; with several sharing PCs, **Find**
-  picks one and **Connect** starts. The status line shows connecting, waiting for
+  picks one and **Connect** starts. The same **Recent PCs** card as on **Connect** appears
+  here, with click-to-fill and **Wake**. The status line shows connecting, waiting for
   approval with the code, connected, control on either PC, stopped after a denial, or
   retrying. After a first-contact pairing the code received from the sharing PC is saved
   in `viewer.txt` and filled in the code field at once. While connected, the Share input
@@ -467,21 +504,60 @@ and demo windows carry the same icon:
 - **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
   sizes, main display marked). Click a display tile to make it the shared source, then use
   **Share this display** / **Stop sharing**.
-- **Settings** — two tabs at the top, **Remote desktop** and **Mouse & keyboard**; all
-  options save at once:
+- **Settings** — three tabs at the top, **Remote desktop**, **Mouse & keyboard** and
+  **Tools**; all options save at once:
   - **Remote desktop** tab: **Remote desktop** card with port (1024–65535; an invalid value
     is restored when the field loses focus with an error in the footer), **Allow other PCs**
     (bind `0.0.0.0`; off binds `127.0.0.1`), **Remote control**, **Show cursor**, **Software
-    encoder**; **Startup** card with **Start with Windows** and a short summary (`tray;
-    same code ABCD-EFGH-IJKL-MNOP`); **Video** card with frame rate 15/24/30/60,
-    bitrate 2/4/8/16/32 Mbit/s, maximum size 720p/1080p/1440p/4K; **Viewer** card with open
-    full screen and software decoder.
+    encoder**; **Startup** card with **Start with Windows** (summary `tray; same code
+    ABCD-EFGH-IJKL-MNOP`) and **Share input at sign-in** (`desk_autostart`: start **Share
+    input** with the tray app, default off); **Video** card with presets **Auto**, **Text**
+    and **Video**, frame rate 15/24/30/60, bitrate 2/4/8/16/32 Mbit/s, maximum size
+    720p/1080p/1440p/4K and **Adaptive quality (Auto)**; **Viewer** card with **Open in full
+    screen**, **Software decoder**, **System audio** (play host audio in the viewer, default
+    on) and **Clipboard sync** (share copied text both ways, default on). The viewer options
+    apply when the viewer starts; the host reads its options when sharing starts.
+  - **Presets:** **Auto** enables adaptive bitrate with 30 fps, 8 Mbit/s and 1080p; **Text**
+    turns adaptive off with 15 fps, 8 Mbit/s and 1080p; **Video** turns adaptive off with
+    60 fps, 16 Mbit/s and 1080p. Manual changes to fps, bitrate or maximum size switch the
+    preset to a custom value; the adaptive switch controls adaptive bitrate directly.
+  - **Adaptive bitrate:** when enabled, the host checks once per second. If frames are being
+    dropped it lowers the target bitrate by 15 % per second, down to a floor of
+    `max(base / 4, 300 kbit/s)`; when frames stop dropping it raises the target by 10 % every
+    5 seconds back up to the configured base bitrate. The encoder is reconfigured with the
+    new target on the fly. The app's switch and `HostOptions::adaptive` control it; the
+    command-line `host` uses adaptive bitrate on by default.
   - **Mouse & keyboard** tab: only **Allow another PC** (`desk_allow_lan`: accept mouse &
     keyboard links on the local network; off listens on `127.0.0.1` only), with a note that
-    the desk link uses TCP 4260, shares the pairing code with remote desktop, never starts
-    with Windows, and that **New code** is on **Share** or **Share input**. The same switch
+    the desk link uses TCP 4260, shares the pairing code with remote desktop, can start at
+    sign-in when **Share input at sign-in** is on, and that **New code** is on **Share** or
+    **Share input**. The same switch
     is on **Share input**. A settings file without `desk_allow_lan` starts it equal to
     `allow_lan`, so LAN-off installs keep desk sharing on loopback.
+  - **Tools** tab: the tool details line (app version and platform), then cards:
+    - **Updates:** shows `RustUnion <version>` and **Check for updates**. The app also checks
+      once at startup, in the background, with a 5-second timeout by requesting
+      `https://api.github.com/repos/cronner/RustUnion/releases/latest` through WinHTTP. It
+      only compares versions and shows a message: `Checking GitHub for the newest
+      release...`, `RustUnion X is up to date.`, `Version X is available on GitHub.`, or
+      `Could not check for updates: ...`. When a newer version exists, **Download page**
+      opens the release page in the default browser. RustUnion never downloads or installs
+      an update. The only network destination is GitHub.
+    - **Administrator:** shows whether the app is elevated and, when it is not, a **Restart as
+      administrator** button. That starts a new elevated process through the Windows UAC
+      prompt (`runas`), then closes the current window; canceling UAC shows `Could not
+      restart as administrator. UAC was cancelled or access was denied.` and leaves the app
+      open. The hint says `RustUnion closes and opens again after UAC.`
+    - **Diagnostics:** **Run self-test** opens a modal result with 10 checks (app version, OS,
+      administrator, data folder, pairing code, remote desktop port, desk port, H.264
+      encoder, H.264 decoder, log). **View log** opens a scrollable modal with the last 300
+      log lines kept in memory (mouse wheel scrolls), and **Copy log** / **Clear log** copy
+      or empty that in-memory buffer. The log is not saved to a file.
+  - **Viewer shortcuts** while the viewer has focus: **F11** toggles full screen;
+    `Ctrl+Shift+P` pauses or resumes forwarding input; `Ctrl+Shift+B` sends a handed-off
+    window back (or closes the viewer); `Ctrl+Shift+Q` releases held keys and buttons.
+    The title shows `NN fps · drops N · H264 <codec> · host <version>`, plus `update one PC`
+    when the host runs a different app version, and short hints for pause/handoff.
 
 **Approving an incoming connection:** when another PC presses **Connect** (remote desktop)
 or **Use input → Connect**, the app window comes forward (also from the notification area)
@@ -531,8 +607,10 @@ the app up on Settings (starting it if needed).
 
 **Minimize to the notification area:** the minimize button hides the window from the taskbar
 and shows the app icon in the notification area by the clock. Click or double-click the icon
-(menu **Open RustUnion**) to restore the window; right-click the icon for **Open RustUnion**
-and **Exit**. **Exit** stops sharing the same way as closing the window. The window stays
+(menu **Open RustUnion**) to restore the window; right-click the icon for **Open RustUnion**,
+a dynamic Share input entry (**Start Share input**, **Stop Share input** while sharing
+input, or **Stop Use input** while using input) and **Exit**. **Exit** stops sharing the
+same way as closing the window. The window stays
 hidden and keeps sharing while other programs are used; closing it with its X or choosing
 **Exit** stops sharing. If the notification-area icon cannot be registered, minimizing falls
 back to a normal minimized window. The app retries the icon while hidden and registers it
@@ -619,6 +697,65 @@ Input mapping details and limits:
   AltGr characters follow the keyboard layout active on that PC (for example Danish Æ, Ø and
   Å, and `@` on AltGr+2), not the keyboard layout on the viewer PC.
 
+## Remote desktop audio, clipboard, files and quality
+
+The following extras apply to remote desktop sessions between two PCs. Their protocol
+messages travel inside the same encrypted stream as video and input (stream protocol
+version 5). All of them are unit-tested; no two-PC runtime test has been recorded yet.
+
+- **Clipboard text.** With **Settings → Remote desktop → Viewer → Clipboard sync** on (the
+  default) and the host's `clipboard` option on (`--no-clipboard` turns it off), plain text
+  copied on either PC is placed on the other PC's clipboard, in both directions. Each side
+  polls the Windows clipboard every 200 ms and sends at most 65,000 bytes of UTF-8 text
+  without NUL. Existing clipboard content is not sent at connect time; a write received from
+  the other PC is remembered so it is not echoed back. Images and files are not sent. A
+  handed-off window never syncs clipboard text.
+- **System audio.** With the host's `audio` option on (`--no-audio` turns it off) and the
+  viewer's **System audio** switch on, the host captures its default playback device through
+  WASAPI loopback, converts the mix to 16-bit PCM little-endian mono or stereo at the device
+  sample rate (8,000–192,000 Hz) and sends it in chunks of at most 32,000 bytes. The viewer
+  plays it on its default output device. The first message carries the format; chunks are
+  dropped without blocking video if the viewing PC cannot keep up. If capture or playback
+  cannot start, a warning is logged and the video session continues. Handed-off windows do
+  not send system audio.
+- **File upload from the viewer.** Drag one or more files from Explorer and drop them on the
+  viewer window. They are queued and sent one at a time to the host (viewer → host only; the
+  host cannot send files to the viewer). Each file must be at most 8 GiB and is sent in
+  chunks of at most 60,000 bytes; the host writes to a `.part` file in
+  `%USERPROFILE%\Downloads\RustUnion` (created if the Downloads folder exists, otherwise
+  `%LOCALAPPDATA%\RustUnion\received`) and renames it when complete. The host keeps only the
+  last component of the name, replaces Windows-invalid characters, removes reserved device
+  names, and uses `name (1).ext` if the file already exists. The viewer prints the offer,
+  progress and completion to its console; there is no progress bar in the viewer window.
+- **Adaptive bitrate and presets.** See **Settings → Video** above. Adaptive bitrate is on by
+  default in the app, in the command-line `host` and for handed-off windows; **Text** and
+  **Video** presets turn it off to keep a fixed target.
+- **Version exchange.** Right after `StreamInfo` the host and the viewer each send their
+  app version; each side compares the other's version with its own. If they differ, the
+  viewer title shows `host <version>` and `update one PC` so both PCs run the same build;
+  the host log and both sides of the desk link only log the mismatch. The session still continues; no protocol version mismatch is caused by
+  an app version difference, but new features are only available when both sides support
+  them.
+- **Failed-handshake rate limit.** Host and desk host allow 5 failed handshakes per peer IP
+  within 60 seconds; the next attempt from that IP is refused for 60 seconds. A successful
+  pairing clears the failure count for that IP, and a user's **Deny** in the approval dialog
+  does not count toward the limit.
+- **Recent PCs and Wake-on-LAN.** The **Connect** and **Use input** pages list up to 8 recent
+  hosts from `%LOCALAPPDATA%\RustUnion\recent_pcs.tsv` (address including port, display name
+  and MAC when known, newest first, no duplicates). Each page shows only its own port
+  (stream 4252, desk 4260). Click an entry to fill the address; **Wake** sends three
+  Wake-on-LAN magic packets to `255.255.255.255:9` for its saved or ARP-resolved MAC
+  (`SendARP`; the MAC is saved when found, and a missing MAC is resolved on a background
+  thread so the window stays responsive). **Connect** also wakes a saved MAC automatically
+  before connecting. There is no Remove button; the oldest entry drops off after 8. The PC to
+  wake must have Wake-on-LAN enabled in firmware/Windows and be on the same local network.
+- **Updates, administrator restart and diagnostics** are on the new **Tools** settings tab:
+  the update check only asks GitHub whether a newer release exists and offers a browser
+  link; the app never downloads or installs an update. Administrator restart goes through
+  the normal Windows UAC prompt. **Run self-test** checks 10 local items and **View log**
+  shows the last 300 log lines kept in memory. None of these needs a network connection
+  except the GitHub check.
+
 ## Options
 
 ### Host
@@ -636,6 +773,8 @@ Input mapping details and limits:
 | `--no-input` | off | Do not accept remote mouse and keyboard input (view-only host) |
 | `--record-input <file>` | – | Log received input to the file instead of injecting it (cannot be combined with `--no-input`) |
 | `--software` | off | Force the software H.264 encoder |
+| `--no-audio` | off | Do not send system audio to the viewer |
+| `--no-clipboard` | off | Do not sync clipboard text with the viewer |
 | `--once` | off | Exit after the first viewer session instead of waiting for the next viewer |
 | `--hidden` | off | Detach from the console window (used by legacy hidden-host autostart entries) |
 | `--code <code>` | saved code | Use this pairing code for this run without changing the saved code |
@@ -656,6 +795,9 @@ pairs a PC without a code after **Approve**.
 | `--exit-after-frames <n>` | – | Stop after `n` decoded frames |
 | `--snapshot <file.png>` | – | Save the last decoded frame as a PNG |
 | `--software` | off | Force the software H.264 decoder |
+| `--no-audio` | off | Do not play system audio from the host |
+| `--no-clipboard` | off | Do not sync clipboard text with the host |
+| `--handoff` | off | Internal: marks a viewer opened by desk window handoff (shows `Ctrl+Shift+B: send back`) |
 | `--timeout <seconds>` | – | Headless safety timeout |
 | `--reconnect` | off in headless, on in a window | Retry when the host is unreachable or disconnects |
 | `--no-reconnect` | off | Exit instead of retrying when the host is unreachable or disconnects |
@@ -665,7 +807,9 @@ pairs a PC without a code after **Approve**.
 
 The windowed viewer reconnects by default and keeps the window open. Headless mode is one-shot
 unless `--reconnect` is given. Both print a summary at the end; with reconnects it includes the
-total frames across all sessions and the number of reconnects.
+total frames across all sessions and the number of reconnects. The command-line `view`
+sends system audio and clipboard text by default; the app's **Viewer** switches and
+`--no-audio` / `--no-clipboard` turn them off.
 
 ### Desk
 
@@ -715,12 +859,14 @@ app:
 
 - Run `rustunion` with no arguments (or `rustunion settings`), or press
   **Ctrl+Alt+S** in the viewer window, to open the app window. On **Settings**, turn on
-  **Start with Windows** in the Startup card. The line under the switch shows the pairing
-  code the login start will use (`tray; same code ...`).
+  **Start with Windows** and, if wanted, **Share input at sign-in** in the Startup card. The
+  line under the switch shows the pairing code the login start will use (`tray; same code
+  ...`).
 - `rustunion autostart status|on|off` gives the same switch on the command line for
   scripts (`status` is the default when no action is given).
 - `rustunion --tray` starts the app hidden in the notification area and starts remote
-  desktop sharing at once (without changing the login entry).
+  desktop sharing at once (without changing the login entry). If **Share input at sign-in**
+  is on, it also starts **Share input** (mouse & keyboard sharing).
 
 The switch applies at once and is saved for the current user; no administrator rights are
 needed. When it is on, the app writes the login command `"<path>\rustunion.exe" --tray`.
@@ -734,8 +880,9 @@ is not ready at login, the tray start retries sharing every 5 seconds until the 
 listening. The host runs in the same process as
 the app, so clicking the notification-area icon opens the window with its status and
 **Stop sharing**, and **Exit** on the tray menu (or closing the window) stops it. Mouse &
-keyboard sharing never starts with Windows. Changing settings while the switch is on
-rewrites the entry. `autostart status` shows the stored command. The installer's optional
+keyboard sharing starts at sign-in only when **Share input at sign-in** (`desk_autostart`) is
+on; otherwise it is started by hand with **Share input** or the tray entry. Changing
+settings while the switch is on rewrites the entry. `autostart status` shows the stored command. The installer's optional
 **Start with Windows** task writes the same login entry directly, without opening the app.
 
 An older login entry that runs `host ...` directly (from previous versions) is replaced by
@@ -781,10 +928,12 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
   The host code and the viewer profile are saved in plain text under
   `%LOCALAPPDATA%\RustUnion`; delete those files to reset them. There are no long-term
   identities, certificate pairing or per-client authorisation list.
-- The listening host accepts connections one at a time and has no attempt rate limit. Each
-  handshake has a total 8-second deadline (it cannot be stretched by trickling bytes), but the
-  single-threaded accept loop means repeated or slow connection attempts can delay the next
-  legitimate viewer. Keep port 4252 on the LAN and do not expose it to the internet.
+- The listening host accepts connections one at a time. The host and the desk host limit
+  failed handshakes per peer IP: 5 failures within 60 seconds lock that IP out for 60
+  seconds. Each handshake has a total 8-second deadline (it cannot be stretched by trickling
+  bytes), but the single-threaded accept loop means repeated or slow connection attempts can
+  still delay the next legitimate viewer. Keep port 4252 on the LAN and do not expose it to
+  the internet.
 - One viewer at a time. A new viewer gets a fresh capture session. The host reuses the same
   pairing code until the saved file is deleted or `--code` is given.
 - On a silent network drop (for example a pulled cable) the host notices after about 8 seconds
@@ -794,10 +943,11 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
   still delay a release.
 - Remote input has no extra authentication beyond the pairing code; anyone with the code gets
   full mouse and keyboard control of the host unless `--no-input` is set.
-- Remote desktop mode is video and input only: no audio, clipboard or file transfer. Moving a
-  window between PCs exists only in desk mode, and it is a live stream of the original window
-  (the source window stays hidden on the sharing PC) rather than an OS-level move; one window
-  at a time.
+- Remote desktop mode sends video and input, and, when enabled, system audio, clipboard text
+  and files dropped on the viewer window (viewer to host only; the host never sends files to
+  the viewer). Moving a window between PCs exists only in desk mode, and it is a live stream
+  of the original window (the source window stays hidden on the sharing PC) rather than an
+  OS-level move; one window at a time.
 - Auto discovery is unauthenticated plain UDP broadcast on the local network. Anyone on the
   same network can ask which PCs share, and a reply can be forged to point **Find** at
   another address; it only supplies an address, and the pairing code is still required to
@@ -834,19 +984,20 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
 - A static window produces only an initial frame; Windows Graphics Capture delivers frames
   when the window content changes. Keyframes are sent at the start, after frame drops and
   when the viewer requests one, not on a timer.
-- The viewer window is software-rendered with `softbuffer` and uses nearest-neighbour scaling.
+- The viewer window is software-rendered with `softbuffer` and scales decoded frames
+  bilinearly. Adaptive bitrate changes the encoder target, not the capture size or frame rate.
 - The app shows and controls the hosts it started itself, including the host started by
   **Start with Windows** in the notification area. A host started from the command line or
   by a legacy hidden `autostart on -- ...` entry is not shown in the app; **Start sharing**
   (or **Share input**) then reports that the port or address is in use. Stop that host from
-  Task Manager first. Autostart starts only the remote desktop host, never mouse & keyboard
-  sharing.
+  Task Manager first. Autostart starts the remote desktop host, and starts mouse & keyboard
+  sharing only when **Share input at sign-in** is on.
 - Autostart is controlled on the app's Settings page (`rustunion settings` or Ctrl+Alt+S in
   the viewer) and stored under the per-user `Run` key. The tray start opens RustUnion hidden
   in the notification area; minimizing the window hides it there, and **Exit** on the icon
   menu or closing the window stops sharing and ends the app. A legacy hidden `host` entry
-  has no window or tray icon, so stopping it needs Task Manager. Log lines are not saved to a
-  file. Keep the pairing code file if viewers should reconnect after a reboot. The app window is custom-drawn with GDI: its buttons, switches,
+  has no window or tray icon, so stopping it needs Task Manager. Log lines are kept only in
+  memory (last 300 lines, **Tools → View log**); they are not saved to a file. Keep the pairing code file if viewers should reconnect after a reboot. The app window is custom-drawn with GDI: its buttons, switches,
   fields and tiles are not exposed to screen readers (UI Automation/MSAA) and do not follow
   Windows high-contrast themes or the Windows text-size setting. Multi-monitor layouts and
   DPI scaling other than 100% and 150% have not been checked in the app window.
@@ -869,13 +1020,14 @@ pairing code; the idea follows the discovery in DeskUnion and similar KVM tools,
 format is RustUnion's own.
 
 Desk mode reuses the same encrypted connection and pairing code on a second TCP port (4260)
-with a small message format (`src/desk.rs`, protocol version 5: `Hello`, `Welcome`, `Enter`,
+with a small message format (`src/desk.rs`, protocol version 6: `Hello`, `Welcome`, `Enter`,
 `Leave`, `Input`, `WindowEnter`, `WindowReturn`, `Ping`, `Pong`, `Clipboard`, `ApproveCode`,
-`ApprovalDenied`, `Paired`). Version 2 added `Clipboard`; version 3 changed `Move` to logical
-(96-DPI) pixels and absolute pointer placement on the client; version 4 added the approval
-messages, sent after `Hello` and before `Welcome`; version 5 adds `Paired`, which carries the
-sharing PC's pairing code to a PC that paired on first contact after **Approve**. Both PCs
-must run the same RustUnion build for desk mode. The low-level
+`ApprovalDenied`, `Paired`, `Version`). Version 2 added `Clipboard`; version 3 changed `Move`
+to logical (96-DPI) pixels and absolute pointer placement on the client; version 4 added the
+approval messages, sent after `Hello` and before `Welcome`; version 5 adds `Paired`, which
+carries the sharing PC's pairing code to a PC that paired on first contact after **Approve**;
+version 6 adds `Version`, the sharing PC's app version sent after `Welcome` (a mismatch is
+logged). Both PCs must run the same RustUnion build for desk mode. The low-level
 hook flow (edge crossing,
 cursor parking in the display center, entry warp inside the edge, release on disconnect) is
 adapted from DeskUnion (GPL-3.0-or-later), a hard fork of lan-mouse; `src/desk.rs` and
@@ -889,15 +1041,18 @@ global hook loop) were written for RustUnion from the Win32 APIs instead.
 
 ## Next steps
 
-- Authenticated discovery (a signed reply) and wake-on-LAN.
-- Allow several viewers, per-viewer input permission, and a jitter/latency readout.
+- Authenticated discovery (a signed reply, so a forged LAN reply cannot redirect a saved
+  connection) and an option to remove entries from Recent PCs.
+- Allow several viewers, per-viewer input permission, and a jitter/latency readout in the
+  viewer title or stats.
 - Optional client-area crop for window capture and a hardware overlay renderer for 4K/60 fps.
-- Optional file transfer between the two PCs, clipboard images and an opt-out for text sync
-  in desk mode.
+- Host-to-viewer file transfer, a send progress bar in the viewer, clipboard images, and an
+  opt-out for text sync in desk mode.
 - Desk mode: meaningful multi-monitor edge maps, a nicer handoff (client-area crop, more
-  than one handed-off window), file transfer, and real two-PC verification of hooks,
-  injection, clipboard sync and window handoff.
-- A saved-connections list and quality presets in the viewer.
+  than one handed-off window, remembered viewer size), audio for handed-off windows, and
+  real two-PC verification of hooks, injection, clipboard sync and window handoff.
+- Code signing with a real certificate (the release workflow documents unsigned builds
+  only), and an optional ARM64 build.
 - Screen-reader names and roles (UI Automation) and high-contrast support for the app window.
 - Multi-monitor layout checks and DPI scaling above 150% for the app window.
 
@@ -928,6 +1083,34 @@ loopback, release build 2026.12.4 for the split, desk and discovery checks and 2
 for the installer check, 2026.12.2 for the earlier desk checks), unless a bullet says it was
 run on two real PCs:
 
+- **Changes in 2027.1.4 (stream protocol version 5, desk protocol version 6):** unit tests
+  cover WASAPI loopback audio format parsing and PCM16 conversion, the PCM audio player
+  buffers, clipboard sync polling/echo suppression/busy clipboard and maximum size,
+  viewer→host file upload (name sanitizing, reserved names, unique ` (n)` names, the 8 GiB
+  limit, chunks, `.part` then rename, missing file), adaptive bitrate step rules, the
+  failed-handshake rate limiter (5 failures in 60 s → 60 s lockout per IP, success clears),
+  Recent PCs storage (load/save, newest first, no duplicates, max 8), Wake-on-LAN magic
+  packets and MAC parsing, update check JSON parsing/version compare/release URL validation,
+  the self-test checks and the in-memory 300-line log ring, quality presets and settings
+  parse/round-trip for `desk_autostart`, `audio`, `clipboard` and `adaptive`, the new
+  protocol messages (`Version`, `ClipboardText`, `AudioFormat`, `AudioChunk`, `FileOffer`,
+  `FileChunk`, `FileDone`, `FileAck`, desk `Version`), the viewer title (`host <ver>`,
+  `update one PC`, fps/drops/pause/handoff) and shortcut mapping, the Tools tab targets and
+  release-URL validation, the dynamic tray labels, and the desk top-edge entry (top → top,
+  other edges opposite) with the 16 px inward return-barrier guard. `cargo test` — see README
+  for the test count and the one flaky parallel LAN-discovery test. **Not verified at
+  runtime:** any of the new 2027.1.4 features on two real PCs or with real devices — system
+  audio, the desk top-edge entry and return barrier,
+  clipboard text sync over the remote desktop stream, drag-drop file upload, adaptive
+  bitrate under real frame drops, the version mismatch warning on two builds, the
+  handshake rate limiter against a real peer, Wake-on-LAN waking a real PC, the update check
+  against GitHub (the JSON parser and URL check are unit-tested; no request was made from
+  this build), the UAC administrator restart, the self-test/log modals, the three-tab
+  Settings page and the dynamic tray menu/desk autostart were not exercised in the running
+  app, and the app window was not visually inspected because another RustUnion instance was
+  running. `cargo build --release` produced the exe; the installer and release assets were
+  built in the release step. The real Windows clipboard, real audio devices and real mouse
+  and keyboard were not touched.
 - **First-contact pairing (2027.1.1):** `cargo test` — 162 unit tests, adding:
   the fixed `pairing_psk()`, the handshake-derived confirmation code (same on both sides, six
   digits), `accept_pairing` accepting both a known pairing code and the fixed first-contact

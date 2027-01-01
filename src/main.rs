@@ -20,6 +20,10 @@ struct Cli {
     /// Windows)
     #[arg(long)]
     tray: bool,
+    /// Internal: started again by "Restart as administrator"; waits for the old instance to
+    /// exit before taking over the single-instance lock.
+    #[arg(long, hide = true)]
+    elevated_restart: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -80,6 +84,12 @@ struct HostArgs {
     /// Force the software H.264 encoder instead of preferring hardware
     #[arg(long)]
     software: bool,
+    /// Do not send system audio to the viewer
+    #[arg(long)]
+    no_audio: bool,
+    /// Do not sync clipboard text with the viewer
+    #[arg(long)]
+    no_clipboard: bool,
     /// Exit after the first successful viewer session
     #[arg(long)]
     once: bool,
@@ -130,6 +140,15 @@ struct ViewArgs {
     /// Open the viewer window with this inner size in physical pixels as WIDTHxHEIGHT
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_size)]
     size: Option<(u32, u32)>,
+    /// Do not play system audio from the host
+    #[arg(long)]
+    no_audio: bool,
+    /// Do not sync clipboard text with the host
+    #[arg(long)]
+    no_clipboard: bool,
+    /// Opened for a handed-off window; shows the send-back hint and hotkey
+    #[arg(long)]
+    handoff: bool,
 }
 
 #[derive(Args)]
@@ -286,8 +305,7 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().len() > 1 {
         rustunion::attach_parent_console();
     }
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    rustunion::logbuf::install();
     let cli = Cli::parse();
     let gui_launch = matches!(cli.command, None | Some(Command::Settings));
     match run(cli) {
@@ -314,7 +332,11 @@ fn run(cli: Cli) -> Result<(), String> {
     use rustunion::{demo, host, viewer};
 
     let start_in_tray = cli.tray;
+    let elevated_restart = cli.elevated_restart;
     match cli.command {
+        None if elevated_restart => {
+            rustunion::app_ui::show_app_restarted(rustunion::app_ui::Page::Share, start_in_tray)
+        }
         None if start_in_tray => {
             rustunion::app_ui::show_app_in_tray(rustunion::app_ui::Page::Share)
         }
@@ -354,6 +376,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 input: !args.no_input,
                 record_input: args.record_input,
                 software: args.software,
+                audio: !args.no_audio,
+                clipboard: !args.no_clipboard,
+                adaptive: true,
                 once: args.once,
                 code: args.code,
                 approval: None,
@@ -443,6 +468,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 // A typed --code that the host refuses is reported; a saved or empty code falls
                 // back to first-contact pairing.
                 allow_pairing_fallback: args.code.is_none(),
+                audio: !args.no_audio,
+                clipboard: !args.no_clipboard,
+                handoff: args.handoff,
             };
             viewer::run_viewer(options)
         }
@@ -530,6 +558,9 @@ fn run(cli: Cli) -> Result<(), String> {
             height: args.size.1,
             fps: args.fps,
         }),
+        Some(Command::Settings) if elevated_restart => {
+            rustunion::app_ui::show_app_restarted(rustunion::app_ui::Page::Settings, false)
+        }
         Some(Command::Settings) => rustunion::app_ui::show_app(rustunion::app_ui::Page::Settings),
         Some(Command::Autostart(args)) => run_autostart(args),
     }

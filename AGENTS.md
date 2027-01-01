@@ -13,7 +13,9 @@ It reconnects by itself after a host restart or network drop. **Desk mode** (`de
 `desk connect`) adds a software KVM: the sharing PC's low-level mouse/keyboard hooks send
 input over a second encrypted desk link (default port 4260) when the pointer crosses a
 chosen screen edge, and a window dragged over the edge is streamed back to the other PC in a
-viewer window. A small UDP broadcast responder in `src/discovery.rs` lets the app (**Find**
+viewer window. Remote desktop sessions can also carry optional WASAPI loopback system audio,
+clipboard text sync both ways and viewer→host drag-drop file upload, with adaptive bitrate.
+A small UDP broadcast responder in `src/discovery.rs` lets the app (**Find**
 buttons) and the CLI (`discover`, `desk connect` without an address, `view` without a saved
 profile) find sharing PCs on the local network (UDP 4252 for the streaming host, UDP 4260
 for desk sharing) without typing an IP address. Running `rustunion.exe` with no arguments opens a full custom-drawn dark app
@@ -37,10 +39,10 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2027.1.0`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2027.1.4`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
-| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
-| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt` |
+| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); stream protocol version 5 (desk protocol version 6); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
+| Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `recent_pcs.tsv` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
 | Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
 | App window | Class `RustUnionMain`, title `RustUnion`, logical client 960×640, single instance mutex `Local\RustUnion.MainWindow` |
@@ -76,27 +78,37 @@ cargo build --release
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; `host`/`view` have `--no-audio`/`--no-clipboard`, `view` has `--handoff` and hidden `--elevated-restart`; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
 | `src/approval.rs` | Cross-platform incoming-connection approval queue (`ApprovalCenter`, `ApprovalKind`, `PendingApproval`): host threads ask, the app window shows the modal prompt and answers |
+| `src/audio.rs` | WASAPI loopback capture (`SystemAudioCapture`), mix-format parsing/conversion to PCM16 LE, output playback (`AudioPlayer`), tests |
+| `src/clipboard_sync.rs` | Cross-platform remote desktop clipboard text tracker (`ClipboardSync`, 200 ms poll, 65 000-byte cap, echo suppression), tests |
+| `src/clipboard_win.rs` | Win32 `CF_UNICODETEXT` read/write (`SystemClipboard`, `ClipboardIo`), tests with a fake |
+| `src/filexfer.rs` | Viewer→host file receiver (`FileReceiver`): name sanitizing, unique ` (n)` names, `.part` then rename, 8 GiB limit, tests |
+| `src/ratelimit.rs` | Failed-handshake `RateLimiter` (5 failures/60 s → 60 s lockout per IP), tests |
+| `src/recent.rs` | Recent PCs list in `recent_pcs.tsv` (load/save/add, max 8), tests |
+| `src/wol.rs` | Wake-on-LAN magic packet and `SendARP` MAC lookup (`wake`, `resolve_mac`), tests |
+| `src/update_check.rs` | GitHub latest-release check over WinHTTP (`check_for_update`, JSON parser, version compare), tests |
+| `src/diagnostics.rs` | Self-test checks (`run_self_test`, 10 checks) for the Tools tab |
+| `src/logbuf.rs` | In-memory 300-line log ring (`install`, `recent_lines`, `clear`), tests |
 | `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
-| `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
+| `src/desk.rs` | Cross-platform desk mode: message format (version 6, including `Version`), edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
 | `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
-| `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
+| `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions (failed-handshake limiter, `Version` exchange), window handoff stream and restore (`--handoff` viewer child), loopback link tests |
 | `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display, fixed `pairing_psk()` for first-contact pairing, six-digit `confirmation_code_from_hash()` derived from the Noise handshake hash, and key derivation; older 24-character codes are still accepted |
-| `src/protocol.rs` | Wire messages (protocol version 4: the approval messages and `Paired`), chunking, reassembly, frame gate, keepalive timing |
+| `src/protocol.rs` | Wire messages (protocol version 5: approval messages, `Paired`, `Version`, `ClipboardText`, `AudioFormat`, `AudioChunk`, `FileOffer`, `FileChunk`, `FileDone`, `FileAck`), chunking, reassembly, frame gate, keepalive timing |
 | `src/secure.rs` | Noise handshake and encrypted transport over TCP; `connect`/`accept` with a pairing code, `connect_pairing`/`accept_pairing` for first-contact pairing |
 | `src/snapshot.rs` | PNG snapshot writer |
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
-| `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
+| `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s; optional system audio, clipboard text, file receiving and the adaptive-bitrate loop; failed-handshake limiter |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, window activation before remote clicks/wheel, `--record-input` |
-| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles, optional initial `--position`/`--size`, shortcut chord (`Ctrl+Alt+S` calls `app_ui::open_settings`) |
-| `src/settings.rs` | `Settings` struct (`allow_lan` for the remote desktop host, `desk_allow_lan` for the mouse & keyboard host), defaults, `settings.txt` load/save, choice tables |
+| `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles/stats (`NN fps · drops N · H264 <codec> · host <version>`, `update one PC`), optional initial `--position`/`--size`, shortcuts (`Ctrl+Alt+S` settings, F11, `Ctrl+Shift+P/B/Q`), audio playback, clipboard sync, drag-drop upload |
+| `src/settings.rs` | `Settings` struct (`allow_lan`, `desk_allow_lan`, `desk_autostart`, `audio`, `clipboard`, `adaptive`), `QualityPreset::{Auto, Text, Video}`, defaults, `settings.txt` load/save, choice tables |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
 | `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping for 16- and 24-character codes |
 | `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
-| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), wndproc, notification-area icon/menu, DWM style, single instance, tests |
-| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the six pages, icons, text fields |
+| `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), update check, administrator restart, recent PCs/WoL, self-test/log modals, wndproc, notification-area icon/dynamic menu, DWM style, single instance, tests |
+| `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the six pages, three Settings tabs (`Remote desktop`, `Mouse & keyboard`, `Tools`), recent-PC cards, modal paint, icons, text fields |
 | `src/autostart.rs` | `Run` entry (`--tray` app start and legacy `host ...` form), `StartupApproved` low bit, moved-path reconcile, registry helpers |
 | `src/winutil.rs` | Console hide/attach helpers, GUI error box, backend/codec helpers, frame helpers, `app_window_icon()` for winit windows |
 | `build.rs` | Embeds the icon (`assets/rustunion.ico`, resource id 1) and version strings into `rustunion.exe` via `winresource` |
@@ -165,8 +177,10 @@ cargo build --release
   with a timer. **New code** calls `config::rotate_host_code` and sets `restart_host` /
   `restart_desk_host`; when a running host or Share input thread has ended, the poll starts it
   again with the new code (a user stop clears the flags first). The **Settings** page has
-  two tabs, **Remote desktop** and **Mouse & keyboard** (`SettingsTab`): the remote controls,
-  startup, video and viewer cards are on the first; only `desk_allow_lan` is on the second.
+  three tabs, **Remote desktop**, **Mouse & keyboard** and **Tools** (`SettingsTab`): the
+  remote controls, startup (`desk_autostart`), video (Auto/Text/Video presets, `adaptive`),
+  viewer (`audio`, `clipboard`) cards are on the first; only `desk_allow_lan` is on the
+  second; Tools has Updates, Administrator and Diagnostics cards with modal self-test/log.
   Starting sharing validates settings, picks the selected `SourceChoice` and
   binds `0.0.0.0` when Allow other PCs (`allow_lan`) is on, otherwise `127.0.0.1`. Stopping
   asks the host to stop between sessions and frames. Accepted sockets must be switched back
@@ -178,16 +192,18 @@ cargo build --release
   first.` or `Stop Use input first.`). The desk host binds `bind_addr(settings.desk_allow_lan)`
   (`0.0.0.0` or `127.0.0.1`); `allow_lan` only controls the remote desktop host. Existing
   settings files without `desk_allow_lan` parse it from `allow_lan` so LAN-off installs stay
-  on loopback. Autostart starts only the remote desktop host, inside the app's `--tray`
-  start. **Notification area:** the minimize button hides the window to the tray instead of
+  on loopback. Autostart starts the remote desktop host, inside the app's `--tray`
+  start, and also **Share input** when `desk_autostart` is on. **Notification area:** the minimize button hides the window to the tray instead of
   the taskbar (`WM_SYSCOMMAND` `SC_MINIMIZE` and `WM_SIZE` `SIZE_MINIMIZED` call
   `minimize_to_tray`); `Shell_NotifyIconW` registers `WM_APP_TRAY`/`WM_APP_RESTORE` with the
   small app icon (`tray_icon()` caches the HICON in `TRAY_ICON_HANDLE`). Left click restores,
   right click shows a popup menu (**Open RustUnion** = `WM_COMMAND` id 1, **Exit** = id 2,
-  which posts `WM_CLOSE`). The icon is removed on restore/close and re-added on the registered
+  which posts `WM_CLOSE`; dynamic id 3 `TRAY_MENU_TOGGLE_DESK` shows **Start Share input**,
+  **Stop Share input** or **Stop Use input** depending on the desk state). The icon is removed on restore/close and re-added on the registered
   `TaskbarCreated` message and by the 150 ms poll while hidden and not yet registered.
   `show_app_in_tray` (from `--tray`) starts hidden, calls `start_sharing` with the saved
-  settings and pairing code, and adds the icon; a normal second launch posts
+  settings and pairing code, and adds the icon, and also starts **Share input** when
+  `desk_autostart` is on; a normal second launch posts
   `WM_APP_RESTORE` so a hidden window comes back. A tray start sets `auto_start_pending`;
   the 150 ms poll retries `start_sharing` every 5 s (`AUTO_START_RETRY`) while no host runs
   until `host_phase_active` sees the host listening, and a manual start, Stop or turning
@@ -213,14 +229,19 @@ cargo build --release
   Deny buttons, `Target::ApprovalApprove` / `Target::ApprovalDeny`). While a prompt is open
   `targets()` returns only the two buttons and `focus_order` only those two; `Esc` denies,
   Space/Enter activates the focused Approve button, and `answer_approval` answers the center
-  and moves on to the next pending request. Stream protocol version 4: the viewer first
+  and moves on to the next pending request. Stream protocol version 5: the viewer first
   sends `ConnectRequest { name }`; with approval on, the host answers `ApproveCode { code }`
   and, on a pairing connection after approval, `Paired { code }` with its saved pairing
-  code before `StreamInfo`, or `ApprovalDenied`. A denied viewer ends with
+  code before `StreamInfo`, or `ApprovalDenied`. The host sends `Version` right after
+  `StreamInfo`; each side compares the peer version with its own (viewer title shows
+  `host <ver>` and `update one PC` on a mismatch, the session continues; host and desk only
+  log). Version 5 adds tags 15–18 (`Version`, `ClipboardText`, `AudioFormat`,
+  `AudioChunk`) and tags 19–22 (`FileOffer`, `FileChunk`, `FileDone`, `FileAck`); the cap
+  `MAX_MESSAGE_SIZE` still covers clipboard text (65 000 bytes). A denied viewer ends with
   `ViewerExit::Denied` and the GUI and headless loops do not retry. Desk protocol version
-  5: after `Hello` and the version check the host sends `ApproveCode { code }`, then on
-  approval `Paired { code }` when the client paired on first contact, then `Welcome`, or
-  `ApprovalDenied`; the client emits `DeskEvent::ApprovalCode` (shown as
+  6: after `Hello` and the version check the host sends `ApproveCode { code }`, then on
+  approval `Paired { code }` when the client paired on first contact, then `Welcome`, then
+  `Version { version }` (tag 13; a mismatch is only logged), or `ApprovalDenied`; the client emits `DeskEvent::ApprovalCode` (shown as
   `DeskPhase::WaitingApproval { code }` on **Use input**) and `DeskEvent::Paired` (its
   `DeskLive::paired_code` is copied into the code fields by the poll loop) and
   `DeskEvent::ConnectionDenied`, which ends the client (`ClientOnce::Denied`, no reconnect).
@@ -303,11 +324,15 @@ cargo build --release
   `hook.release()`, and the client session releases all keys/buttons, sends `Leave` and emits
   `ControlReturned` (if it was injecting), so a dropped `Return`/`Entered` cannot lock the
   pointer. `Enter` warps the cursor `WARP_INSET` px inside the client's
-  entry edge and resets the emulator's tracked cursor; `Leave` and disconnects release all
-  held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
+  entry edge (`desk::entry_edge_for`: top → top, the other edges → opposite) and resets the
+  emulator's tracked cursor; the return barrier is that entry edge and is armed only after
+  the pointer moves `CLIENT_ENTRY_CLEARANCE` (16 px) inward from the outer edge (`RETURN_ARMED`,
+  reset on resync), so continued motion toward the edge after entry does not bounce back.
+  `Leave` and disconnects release all held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
   keep hooks and `SendInput` in `desk_win.rs` with `// SAFETY:` comments. Injected events
-  always pass through the hooks untouched. Desk protocol version 5 is required (logical
-  `Move` units, the approval messages and `Paired`).
+  always pass through the hooks untouched. Desk protocol version 6 is required (logical
+  `Move` units, the approval messages, `Paired` and `Version`). The desk host uses the same
+  failed-handshake limiter as the stream host (5 failures/60 s → 60 s lockout per IP).
 - **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
   `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
   `DESK_DISCOVERY_PORT` (4260); a service whose TCP listener is not loopback-only answers
@@ -378,25 +403,30 @@ cargo build --release
   smooth; `fit_rect` still centres and letterboxes (dimmed overlay uses 45 % per channel).
 - **Viewer from the app:** Connect saves `viewer.txt` (unless the field holds the saved code
   for that address, or is empty) and spawns the current executable with
-  `view HOST:PORT [--code CODE] [--software] [--fullscreen]` as a child process with null
-  stdio. When the viewer closes, the poll loop reloads `viewer.txt` and fills in the code
+  `view HOST:PORT [--code CODE] [--software] [--fullscreen] [--no-audio] [--no-clipboard]` as a child process with null
+  stdio. The handoff viewer is spawned separately by `desk_win` with `--handoff`. When the viewer closes, the poll loop reloads `viewer.txt` and fills in the code
   for the same address.
   Until the host user approves, the viewer title bar shows `waiting for approval — code ...`
   (`ViewerStatus::WaitingApproval`).
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
   release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
-- **Settings:** the app Settings page shows two tabs (`SettingsTab`): Remote desktop with
-  the remote desktop, startup, video and viewer cards, and Mouse & keyboard with only
-  `Allow another PC`. `settings.txt` is `key=value` lines in the data folder. Defaults: port 4252,
-  fps 30, bitrate 8 Mbit/s, 1920×1080, allow LAN, desk LAN (`desk_allow_lan`), remote input
-  and cursor on, software encoder/decoder and viewer full screen off,
-  `last_source=monitor:0`. Port input is validated
+- **Settings:** the app Settings page shows three tabs (`SettingsTab`): Remote desktop with
+  the remote desktop, startup, video and viewer cards, Mouse & keyboard with only
+  `Allow another PC`, and Tools with Updates, Administrator and Diagnostics. `settings.txt`
+  is `key=value` lines in the data folder. Defaults: port 4252, fps 30, bitrate 8 Mbit/s,
+  1920×1080, allow LAN, desk LAN (`desk_allow_lan`), `desk_autostart` off, remote input and
+  cursor on, software encoder/decoder and viewer full screen off, `audio` and `clipboard`
+  on, `adaptive` on, `last_source=monitor:0`. `QualityPreset::{Auto, Text, Video}` sets
+  adaptive/fps/bitrate/1080p; `active_preset` derives the shown preset (custom when none
+  matches). Port input is validated
   1024–65535; an invalid value is restored on blur with an error notice. Every change saves
   at once and rewrites the autostart command when autostart is on (`sync_login_entry`).
 - **Autostart:** the app's **Start with Windows** switch calls `autostart::enable_tray()`,
   which writes the quoted executable plus `--tray` (no host args). At login the tray start
   loads `settings.txt` and `host-code.txt` in `show_app_with` and starts the remote desktop
-  host, so the same pairing code and saved settings apply. `enable_tray` clears
+  host, so the same pairing code and saved settings apply. If `desk_autostart` (**Share input
+  at sign-in**) is on, the same `--tray` start also starts **Share input** with the saved
+  desk settings. `enable_tray` clears
   `StartupApproved` so the in-app switch wins over Task Manager's Startup tab. When the app
   starts, `migrate_legacy_autostart` replaces an older hidden-host entry of ours
   (`is_own_host_command`: the `host` form and the same executable file name) with the tray
@@ -420,8 +450,40 @@ cargo build --release
   when started with `settings`), which also removes the tray icon when the window was hidden;
   `--tray` does not bring an existing window forward. `viewer` calls
   `app_ui::open_settings()` on `Ctrl+Alt+S`.
-- **Data files:** `host-code.txt`, `viewer.txt` and `settings.txt` are plain text under the
-  data folder; keep the env overrides working for tests and portable use.
+- **Data files:** `host-code.txt`, `viewer.txt`, `settings.txt` and `recent_pcs.tsv` are plain
+  text under the data folder; keep the env overrides working for tests and portable use.
+- **Remote desktop extras (protocol version 5):** all host-side extras are opt-in via
+  `HostOptions { audio, clipboard, adaptive }` (defaults false/false/true; CLI `host` sets
+  audio/clipboard from `--no-audio`/`--no-clipboard`, the app from `settings.txt`).
+  **Audio:** `SystemAudioCapture` (WASAPI loopback on the default render endpoint) sends
+  `AudioFormat { sample_rate, channels, bits: 16 }` then `AudioChunk { data }` ≤ 32,000 bytes;
+  the viewer opens `AudioPlayer` on its default output and never plays in headless mode. A
+  capture/playback failure logs a warning and leaves video running; handoff sets audio and
+  clipboard false. **Clipboard:** portable `clipboard_sync::ClipboardSync` + Win32
+  `SystemClipboard`, 200 ms poll, `ClipboardText { text }` 1..=65 000 UTF-8 bytes, no initial
+  send, echo suppression; no images/files. **Files:** viewer drag-drop queues files
+  (`queue_upload`), sends `FileOffer`/`FileChunk` (≤ 60,000 bytes)/`FileDone` one file at a
+  time and accepts `FileAck`; host `FileReceiver` sanitizes the name, writes `.part` and
+  renames, rejects > 8 GiB, saves to `%USERPROFILE%\Downloads\RustUnion` (or
+  `data_dir\received`), uses ` (n)` on clashes; viewer→host only. **Adaptive:** host loop
+  checks once per second, lowers the encoder target 15 %/s on frame drops down to
+  `max(base/4, 300 kbit/s)`, raises 10 % every 5 s back to base; encoder reconfigured on the
+  fly (`set_rates`). **Rate limiter:** `ratelimit::RateLimiter::new(5, 60 s, 60 s)` per peer IP
+  in host and desk host; success clears failures. **Version:** host and viewer send `Version`
+  after `StreamInfo` and compare; viewer title shows `host <ver>`/`update one PC`, host and
+  desk only log. **Viewer shortcuts/stats:** title `NN fps · drops N · H264 <codec> · host
+  <ver>`; F11 full screen, `Ctrl+Shift+P` pause input, `Ctrl+Shift+B` send back/close,
+  `Ctrl+Shift+Q` release input; `--handoff` marks a handoff viewer and shows
+  `Ctrl+Shift+B: send back`. **Recent PCs/WoL:** `recent.rs` stores up to 8 hosts in
+  `recent_pcs.tsv`; `wol.rs` sends 3 magic packets to `255.255.255.255:9` and resolves a MAC
+  with `SendARP`; **Connect** auto-wakes a saved MAC. **Tools:** `update_check` uses WinHTTP
+  with a 5 s timeout to read `api.github.com/repos/cronner/RustUnion/releases/latest` and
+  only compares versions; **Download page** opens a URL only after `valid_release_url`
+  (`https://github.com/cronner/RustUnion/`, ≤ 512 chars); `restart_as_admin` re-runs the exe
+  elevated (`runas`) with hidden `--elevated-restart` and posts `WM_CLOSE` after UAC success;
+  `diagnostics::run_self_test` returns 10 checks; `logbuf` keeps the last 300 log lines in
+  memory only. Tray menu id 3 (`TRAY_MENU_TOGGLE_DESK`) is dynamic (**Start Share input** /
+  **Stop Share input** / **Stop Use input**).
 
 ## Testing rules
 
@@ -506,17 +568,39 @@ cargo build --release
 
 - Remote desktop and mouse & keyboard sharing are separate tasks that run independently and
   can be used at the same time; one mouse & keyboard task (share input or use input) at a
-  time per PC. Autostart starts only the remote desktop host.
-- One viewer at a time; no audio, file or image transfer. Remote desktop mode has no
-  clipboard sync; desk mode syncs plain text (up to 65 000 bytes per copy) both ways while
-  connected. Window move between PCs exists only in desk mode: it streams the original
-  window in a viewer window (the source window stays hidden on the sharing PC) and handles
-  one window at a time.
-- No connection rate limit; keep ports 4252 and 4260 on a trusted LAN and do not expose them
-  to the internet. Discovery is unauthenticated UDP broadcast on 4252/4260: replies are
-  spoofable, reveal the computer name, service, TCP port and edge to the local network, and
-  work only on the same broadcast domain. It advertises the name/ports only; the pairing code
-  is never sent.
+  time per PC. Autostart starts the remote desktop host; **Share input at sign-in**
+  (`desk_autostart`, off by default) also starts **Share input** from the same tray start.
+- One viewer at a time. Remote desktop has optional system audio and clipboard text sync
+  (both sides, 65 000 bytes per copy) when enabled on the host (`--no-audio` /
+  `--no-clipboard` turn them off; the app enables them from `settings.txt`), and
+  viewer→host drag-drop file upload (≤ 8 GiB per file, saved under
+  `%USERPROFILE%\Downloads\RustUnion` or `data_dir\received`); no host→viewer transfer, no
+  images/files over the clipboard. Desk mode syncs plain text both ways while connected, has
+  no audio or file transfer, and handoff sessions run without audio, clipboard or file
+  upload (handoff host sets audio/clipboard false). Window move between PCs exists only in
+  desk mode: it streams the original window in a viewer window (the source window stays
+  hidden on the sharing PC) and handles one window at a time.
+- Failed handshakes are rate-limited on stream and desk hosts: 5 failures in 60 s locks that
+  peer IP out for 60 s (a success clears the count). Keep ports 4252 and 4260 on a trusted
+  LAN and do not expose them to the internet. Discovery is unauthenticated UDP broadcast on
+  4252/4260: replies are spoofable, reveal the computer name, service, TCP port and edge to
+  the local network, and work only on the same broadcast domain. It advertises the
+  name/ports only; the pairing code is never sent.
+- Not done/skipped: code signing (only documented, needs a certificate); accessibility; mixed
+  multi-monitor share-all and live monitor switching (each source is shared separately);
+  multiple handed-off windows and a remembered handoff viewer size; per-frame latency in the
+  viewer title; viewer upload progress is console log only; ARM64 `cargo check --target
+  aarch64-pc-windows-msvc` passes, but there is no ARM64 release build or runtime test.
+- Changes in 2027.1.4 (stream protocol 5, desk protocol 6: version exchange and mismatch
+  warnings, optional WASAPI loopback audio, remote desktop clipboard text, viewer→host
+  drag-drop file upload, adaptive bitrate, failed-handshake rate limiter, three Settings tabs
+  with Tools (update check, restart as administrator, self-test, in-memory log), recent PCs
+  with Wake-on-LAN, dynamic tray menu, Share input at sign-in, viewer shortcuts/stats) are
+  covered by unit tests and loopback tests on one PC only; GUI, audio, real clipboard,
+  drag-drop, Wake-on-LAN, UAC and update-network behavior have not been exercised on a
+  desktop or on two real PCs. Real audio output, WOL waking a sleeping PC, UAC elevation,
+  GitHub network responses, elevated restart and sign-in autostart remain unverified; see
+  `docs/desk-two-pc-test.md` for the manual checklist.
 - Pairing code and viewer profile are stored in plain text; there is no certificate pairing.
 - Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI), in remote
   desktop and desk mode. The secure desktop (UAC, lock screen) cannot be controlled.
