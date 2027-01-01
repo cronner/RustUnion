@@ -30,6 +30,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::config;
 use crate::input::{InputAction, InputQueue, key_to_scancode, normalized_pointer, wheel_delta};
 use crate::pairing::psk_from_code;
 use crate::protocol::{
@@ -72,6 +73,9 @@ pub struct ViewerOptions {
     pub position: Option<(i32, i32)>,
     /// Initial inner window size in physical pixels (`--size WIDTHxHEIGHT`).
     pub size: Option<(u32, u32)>,
+    /// Pair on first contact when a saved code is refused. False for a typed `--code`, whose
+    /// refusal is reported instead.
+    pub allow_pairing_fallback: bool,
 }
 
 /// Why the receive loop ended.
@@ -214,14 +218,48 @@ fn connect_to_host(address: &str) -> Result<(TcpStream, SocketAddr), String> {
 
 fn connect_session(
     address: &str,
-    psk: &[u8; 32],
+    psk: &Option<[u8; 32]>,
+    allow_pairing_fallback: bool,
 ) -> Result<(SecureConnection, SocketAddr), String> {
     let (stream, peer) = connect_to_host(address)?;
     println!("Connected to {peer}; authenticating...");
-    let conn = SecureConnection::connect(stream, psk)
-        .map_err(|e| format!("connection to {peer} failed: {e}"))?;
+    let conn = match psk {
+        Some(psk) => match SecureConnection::connect(stream, psk) {
+            Ok(conn) => conn,
+            Err(SecureError::Handshake(reason)) if allow_pairing_fallback => {
+                // The host may not know this saved code any more (for example after a new
+                // host code). Pair on first contact on a fresh connection instead.
+                println!(
+                    "Saved pairing code was not accepted ({reason}); pairing on first contact..."
+                );
+                let (stream, peer) = connect_to_host(address)?;
+                SecureConnection::connect_pairing(stream)
+                    .map_err(|e| format!("connection to {peer} failed: {e}"))?
+            }
+            Err(e) => return Err(format!("connection to {peer} failed: {e}")),
+        },
+        None => SecureConnection::connect_pairing(stream)
+            .map_err(|e| format!("connection to {peer} failed: {e}"))?,
+    };
     println!("Encrypted channel established with {peer}");
     Ok((conn, peer))
+}
+
+/// Saves a pairing code received from the host after approval and returns its key.
+fn save_paired_code(address: &str, code: &str) -> Option<[u8; 32]> {
+    match config::save_viewer_profile(&config::data_dir(), address, code) {
+        Ok(profile) => {
+            println!(
+                "Paired with {address}. Saved pairing code: {}",
+                profile.code
+            );
+            psk_from_code(&profile.code).ok()
+        }
+        Err(e) => {
+            println!("Could not save the pairing code for {address}: {e}");
+            psk_from_code(code).ok()
+        }
+    }
 }
 
 /// Delay before the next connection attempt after `failures` consecutive failures: 0.25, 0.5, 1,
@@ -327,7 +365,13 @@ impl ViewerTotals {
 
 /// Dials the host and runs the viewer: a headless receive loop or the interactive window.
 pub fn run_viewer(options: ViewerOptions) -> Result<(), String> {
-    let psk = psk_from_code(&options.code).map_err(|e| format!("invalid --code value: {e}"))?;
+    // An empty code means the PC has not paired with this host yet: connect for first contact
+    // pairing and let the host's approved code be saved below.
+    let psk = if options.code.trim().is_empty() {
+        None
+    } else {
+        Some(psk_from_code(&options.code).map_err(|e| format!("invalid --code value: {e}"))?)
+    };
     if options.headless {
         run_headless(options, &psk)
     } else {
@@ -345,6 +389,9 @@ struct ReceiveControl<'a> {
     on_frame: &'a mut dyn FnMut(&VideoFrame),
     /// Called with the confirmation code while the user on the host has not approved yet.
     on_approval: &'a mut dyn FnMut(&str),
+    /// Called with this host's pairing code after the user on the host approved a first-contact
+    /// pairing connection.
+    on_paired: &'a mut dyn FnMut(&str),
 }
 
 fn request_keyframe(
@@ -376,6 +423,9 @@ fn receive_stream(
 ) -> Result<ViewerSummary, String> {
     let started = Instant::now();
     let info_deadline = started + Duration::from_secs(20);
+    let expected_confirmation = conn.confirmation_code().to_string();
+    let pairing_connection = conn.pairing();
+    let mut paired_received = false;
     let mut summary = ViewerSummary::default();
     let mut assembler = FrameAssembler::new();
     let mut info: Option<StreamInfo> = None;
@@ -488,6 +538,11 @@ fn receive_stream(
             Message::StreamInfo(new_info) => {
                 if info.is_some() {
                     return Err("host sent stream info twice".into());
+                }
+                if pairing_connection && !paired_received {
+                    return Err(
+                        "host approved the connection without sending its pairing code".into(),
+                    );
                 }
                 println!(
                     "Stream: \"{}\" {}x{} @ {} fps (H.264, {})",
@@ -634,8 +689,22 @@ fn receive_stream(
                 if info.is_some() {
                     return Err("host sent an approval code after the stream started".into());
                 }
+                // Both PCs derive this code from the encrypted handshake. A different code
+                // means the approval did not come from the host this PC thinks it reached.
+                if code != expected_confirmation {
+                    return Err(format!(
+                        "confirmation code mismatch: this PC expected {expected_confirmation}, the other PC sent {code}; update RustUnion on both PCs to the same version"
+                    ));
+                }
                 approval_pending = true;
                 (ctl.on_approval)(&code);
+            }
+            Message::Paired { code } => {
+                if info.is_some() || !approval_pending || !pairing_connection {
+                    return Err("host sent a pairing code when no pairing was in progress".into());
+                }
+                paired_received = true;
+                (ctl.on_paired)(&code);
             }
             Message::ApprovalDenied => {
                 exit = ViewerExit::Denied;
@@ -661,10 +730,11 @@ fn receive_stream(
     Ok(summary)
 }
 
-fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
+fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), String> {
     if !options.reconnect {
         return run_headless_once(&options, psk);
     }
+    let mut psk = *psk;
     let stop = AtomicBool::new(false);
     let input = InputQueue::new();
     let started = Instant::now();
@@ -693,7 +763,7 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
             reached_frame_limit = true;
             break;
         }
-        match connect_session(&options.address, psk) {
+        match connect_session(&options.address, &psk, options.allow_pairing_fallback) {
             Ok((mut conn, peer)) => {
                 failures = 0;
                 if totals.connections > 0 {
@@ -712,6 +782,11 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
                     let mut on_approval = |code: &str| {
                         println!("Waiting for approval on the other PC. Confirmation code: {code}");
                     };
+                    let mut on_paired = |code: &str| {
+                        if let Some(new_psk) = save_paired_code(&options.address, code) {
+                            psk = Some(new_psk);
+                        }
+                    };
                     let mut ctl = ReceiveControl {
                         stop: &stop,
                         exit_after_frames: remaining,
@@ -721,6 +796,7 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
                         on_approval: &mut on_approval,
+                        on_paired: &mut on_paired,
                     };
                     receive_stream(&mut conn, &mut ctl)
                 };
@@ -827,8 +903,8 @@ fn run_headless(options: ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), String> {
-    let (mut conn, _peer) = connect_session(&options.address, psk)?;
+fn run_headless_once(options: &ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), String> {
+    let (mut conn, _peer) = connect_session(&options.address, psk, options.allow_pairing_fallback)?;
     let stop = AtomicBool::new(false);
     let input = InputQueue::new();
     let started = Instant::now();
@@ -842,6 +918,9 @@ fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), Stri
         let mut on_approval = |code: &str| {
             println!("Waiting for approval on the other PC. Confirmation code: {code}");
         };
+        let mut on_paired = |code: &str| {
+            save_paired_code(&options.address, code);
+        };
         let mut ctl = ReceiveControl {
             stop: &stop,
             exit_after_frames: options.exit_after_frames,
@@ -851,6 +930,7 @@ fn run_headless_once(options: &ViewerOptions, psk: &[u8; 32]) -> Result<(), Stri
             on_info: &mut on_info,
             on_frame: &mut on_frame,
             on_approval: &mut on_approval,
+            on_paired: &mut on_paired,
         };
         receive_stream(&mut conn, &mut ctl)?
     };
@@ -983,8 +1063,9 @@ fn gui_supervisor(
     input: &Arc<InputQueue>,
     stop: &AtomicBool,
     options: &ViewerOptions,
-    psk: &[u8; 32],
+    psk: Option<[u8; 32]>,
 ) -> ViewerSummary {
+    let mut psk = psk;
     let started = Instant::now();
     let mut totals = ViewerTotals::default();
     let mut failures: u32 = 0;
@@ -996,7 +1077,7 @@ fn gui_supervisor(
         shared.set_status(ViewerStatus::Connecting {
             attempt: failures.saturating_add(1),
         });
-        match connect_session(&options.address, psk) {
+        match connect_session(&options.address, &psk, options.allow_pairing_fallback) {
             Ok((mut conn, peer)) => {
                 failures = 0;
                 if totals.connections > 0 {
@@ -1017,6 +1098,11 @@ fn gui_supervisor(
                             code: code.to_owned(),
                         });
                     };
+                    let mut on_paired = |code: &str| {
+                        if let Some(new_psk) = save_paired_code(&options.address, code) {
+                            psk = Some(new_psk);
+                        }
+                    };
                     let mut ctl = ReceiveControl {
                         stop,
                         exit_after_frames: options.exit_after_frames,
@@ -1026,6 +1112,7 @@ fn gui_supervisor(
                         on_info: &mut on_info,
                         on_frame: &mut on_frame,
                         on_approval: &mut on_approval,
+                        on_paired: &mut on_paired,
                     };
                     receive_stream(&mut conn, &mut ctl)
                 };
@@ -1670,7 +1757,7 @@ impl ViewerApp {
     }
 }
 
-fn run_gui(options: ViewerOptions, psk: [u8; 32]) -> Result<(), String> {
+fn run_gui(options: ViewerOptions, psk: Option<[u8; 32]>) -> Result<(), String> {
     let event_loop = EventLoop::<()>::with_user_event()
         .build()
         .map_err(|e| format!("could not create viewer event loop: {e}"))?;
@@ -1693,7 +1780,7 @@ fn run_gui(options: ViewerOptions, psk: [u8; 32]) -> Result<(), String> {
         let options = options.clone();
         thread::Builder::new()
             .name("rustunion-viewer".into())
-            .spawn(move || gui_supervisor(&shared, &input, &stop, &options, &psk))
+            .spawn(move || gui_supervisor(&shared, &input, &stop, &options, psk))
             .map_err(|e| format!("could not spawn viewer thread: {e}"))?
     };
     let mut app = ViewerApp::new(
@@ -1921,34 +2008,36 @@ mod tests {
         assert!(waiting.contains("482 913"), "{waiting}");
     }
 
+    fn wait_for_connect_request(conn: &mut SecureConnection) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match conn.poll_recv().expect("poll") {
+                Some(bytes) => match decode_message(&bytes).expect("decode") {
+                    Message::ConnectRequest { name } => return name,
+                    other => panic!("expected a connect request, got {other:?}"),
+                },
+                None => {
+                    assert!(Instant::now() < deadline, "no connect request arrived");
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
     #[test]
     fn viewer_asks_for_approval_and_stops_when_denied() {
         use crate::secure::SecureConnection;
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().expect("addr");
         let psk = [7u8; 32];
         let host = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
             let mut conn = SecureConnection::accept(stream, &psk).expect("accept handshake");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let name = loop {
-                match conn.poll_recv().expect("poll") {
-                    Some(bytes) => match decode_message(&bytes).expect("decode") {
-                        Message::ConnectRequest { name } => break name,
-                        other => panic!("expected a connect request, got {other:?}"),
-                    },
-                    None => {
-                        assert!(Instant::now() < deadline, "no connect request arrived");
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                }
-            };
+            let code = conn.confirmation_code().to_string();
+            let name = wait_for_connect_request(&mut conn);
             conn.send(
-                &encode_message(&Message::ApproveCode {
-                    code: "482 913".into(),
-                })
-                .expect("encode"),
+                &encode_message(&Message::ApproveCode { code: code.clone() }).expect("encode"),
             )
             .expect("send code");
             // More than one keepalive interval: the viewer must not send anything while it
@@ -1957,10 +2046,11 @@ mod tests {
             conn.send(&encode_message(&Message::ApprovalDenied).expect("encode"))
                 .expect("send denied");
             crate::approval::drain_after_denial(&mut conn);
-            name
+            (name, code)
         });
         let stream = TcpStream::connect(addr).expect("connect");
         let mut conn = SecureConnection::connect(stream, &psk).expect("connect handshake");
+        let expected = conn.confirmation_code().to_string();
         let stop = AtomicBool::new(false);
         let input = InputQueue::new();
         let mut seen: Vec<String> = Vec::new();
@@ -1968,6 +2058,7 @@ mod tests {
             let mut on_info = |_info: &StreamInfo| {};
             let mut on_frame = |_frame: &VideoFrame| {};
             let mut on_approval = |code: &str| seen.push(code.to_owned());
+            let mut on_paired = |_code: &str| panic!("no pairing code expected");
             let mut ctl = ReceiveControl {
                 stop: &stop,
                 exit_after_frames: None,
@@ -1977,12 +2068,155 @@ mod tests {
                 on_info: &mut on_info,
                 on_frame: &mut on_frame,
                 on_approval: &mut on_approval,
+                on_paired: &mut on_paired,
             };
             receive_stream(&mut conn, &mut ctl).expect("receive stream")
         };
         assert_eq!(summary.exit, ViewerExit::Denied);
-        assert_eq!(seen, vec!["482 913".to_string()]);
-        let name = host.join().expect("host thread");
+        assert_eq!(seen, vec![expected.clone()]);
+        let (name, host_code) = host.join().expect("host thread");
         assert!(!name.is_empty());
+        // Both PCs derived the same code from the handshake.
+        assert_eq!(host_code, expected);
+    }
+
+    #[test]
+    fn viewer_rejects_a_confirmation_code_that_does_not_match() {
+        use crate::secure::SecureConnection;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let psk = [9u8; 32];
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut conn = SecureConnection::accept(stream, &psk).expect("accept handshake");
+            let _ = wait_for_connect_request(&mut conn);
+            conn.send(
+                &encode_message(&Message::ApproveCode {
+                    code: "000 000".into(),
+                })
+                .expect("encode"),
+            )
+            .expect("send code");
+            thread::sleep(Duration::from_millis(200));
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut conn = SecureConnection::connect(stream, &psk).expect("connect handshake");
+        let stop = AtomicBool::new(false);
+        let input = InputQueue::new();
+        let error = {
+            let mut on_info = |_info: &StreamInfo| {};
+            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_approval = |_code: &str| {};
+            let mut on_paired = |_code: &str| {};
+            let mut ctl = ReceiveControl {
+                stop: &stop,
+                exit_after_frames: None,
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                software_decode: true,
+                input: &input,
+                on_info: &mut on_info,
+                on_frame: &mut on_frame,
+                on_approval: &mut on_approval,
+                on_paired: &mut on_paired,
+            };
+            receive_stream(&mut conn, &mut ctl).unwrap_err()
+        };
+        assert!(error.contains("confirmation code mismatch"), "{error}");
+        let _ = host.join();
+    }
+
+    #[test]
+    fn first_contact_pairing_receives_the_host_code_after_approval() {
+        use crate::secure::SecureConnection;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let host_psk = crate::pairing::psk_from_code("ABCD-EFGH-IJKL-MNOP").unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut conn =
+                SecureConnection::accept_pairing(stream, &host_psk).expect("accept pairing");
+            assert!(conn.pairing());
+            let code = conn.confirmation_code().to_string();
+            let _ = wait_for_connect_request(&mut conn);
+            for message in [
+                Message::ApproveCode { code: code.clone() },
+                Message::Paired {
+                    code: "ABCD EFGH IJKL MNOP".into(),
+                },
+            ] {
+                conn.send(&encode_message(&message).expect("encode"))
+                    .expect("send");
+            }
+            thread::sleep(Duration::from_millis(200));
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut conn = SecureConnection::connect_pairing(stream).expect("connect pairing");
+        assert!(conn.pairing());
+        let stop = AtomicBool::new(false);
+        let input = InputQueue::new();
+        let mut paired: Vec<String> = Vec::new();
+        let error = {
+            let mut on_info = |_info: &StreamInfo| {};
+            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_approval = |_code: &str| {};
+            let mut on_paired = |code: &str| paired.push(code.to_owned());
+            let mut ctl = ReceiveControl {
+                stop: &stop,
+                exit_after_frames: None,
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                software_decode: true,
+                input: &input,
+                on_info: &mut on_info,
+                on_frame: &mut on_frame,
+                on_approval: &mut on_approval,
+                on_paired: &mut on_paired,
+            };
+            receive_stream(&mut conn, &mut ctl).unwrap_err()
+        };
+        assert_eq!(paired, vec!["ABCD-EFGH-IJKL-MNOP".to_string()]);
+        assert!(error.contains("before sending stream info"), "{error}");
+        let _ = host.join();
+    }
+
+    #[test]
+    fn typed_wrong_code_is_refused_without_pairing_fallback() {
+        use crate::secure::SecureConnection;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let host_psk = crate::pairing::psk_from_code("ABCD-EFGH-IJKL-MNOP").unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            assert!(SecureConnection::accept(stream, &host_psk).is_err());
+        });
+        let wrong = crate::pairing::psk_from_code("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").unwrap();
+        let error = connect_session(&addr.to_string(), &Some(wrong), false)
+            .expect_err("a typed wrong code must not pair");
+        assert!(error.contains("handshake failed"), "{error}");
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn saved_wrong_code_falls_back_to_first_contact_pairing() {
+        use crate::secure::SecureConnection;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let host_psk = crate::pairing::psk_from_code("ABCD-EFGH-IJKL-MNOP").unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("first accept");
+            assert!(SecureConnection::accept(stream, &host_psk).is_err());
+            let (stream, _) = listener.accept().expect("second accept");
+            let conn = SecureConnection::accept_pairing(stream, &host_psk).expect("pairing");
+            assert!(conn.pairing());
+        });
+        let wrong = crate::pairing::psk_from_code("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").unwrap();
+        let (conn, _) =
+            connect_session(&addr.to_string(), &Some(wrong), true).expect("fallback to pairing");
+        assert!(conn.pairing());
+        drop(conn);
+        host.join().unwrap();
     }
 }

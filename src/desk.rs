@@ -18,6 +18,7 @@
 
 use std::time::Duration;
 
+use crate::pairing::{MAX_DISPLAY_LEN, display_code, normalize_code};
 use thiserror::Error;
 
 /// Default TCP port for desk mode. The streaming host uses 4252, so both can run side by side.
@@ -25,8 +26,10 @@ pub const DESK_DEFAULT_PORT: u16 = 4260;
 
 /// Version of the desk message format. Version 2 adds `Clipboard`; version 3 changes `Move`
 /// to logical (96-DPI) pixels and absolute pointer positioning on the client; version 4 adds
-/// `ApproveCode` and `ApprovalDenied` (the user on the sharing PC approves each connection).
-pub const DESK_PROTOCOL_VERSION: u16 = 4;
+/// `ApproveCode` and `ApprovalDenied` (the user on the sharing PC approves each connection);
+/// version 5 adds `Paired`, sent after the sharing PC approves a connection that had no
+/// pairing code.
+pub const DESK_PROTOCOL_VERSION: u16 = 5;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -113,6 +116,12 @@ pub enum DeskEvent {
     /// PCs.
     ApprovalCode {
         /// Short code in display form, for example `482 913`.
+        code: String,
+    },
+    /// The client paired without a code and the sharing PC approved it; the pairing code is
+    /// saved for the next connection.
+    Paired {
+        /// Pairing code in display form, for example `ABCD-EFGH-IJKL-MNOP`.
         code: String,
     },
     /// The user on the sharing PC declined this connection.
@@ -299,6 +308,7 @@ const TAG_PONG: u8 = 8;
 const TAG_CLIPBOARD: u8 = 9;
 const TAG_APPROVE_CODE: u8 = 10;
 const TAG_APPROVAL_DENIED: u8 = 11;
+const TAG_PAIRED: u8 = 12;
 
 /// A message on the encrypted desk link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +337,12 @@ pub enum DeskMessage {
     },
     /// Server to client: the user on the server denied the connection.
     ApprovalDenied,
+    /// Server to client after approving a first-contact connection: the server's pairing code
+    /// in display form, so the client can save it and reconnect without another approval.
+    Paired {
+        /// Pairing code in display form, for example `ABCD-EFGH-IJKL-MNOP`.
+        code: String,
+    },
     /// Server to client: the pointer moved onto the client's screen.
     Enter {
         /// Edge of the client where the pointer enters.
@@ -373,6 +389,19 @@ fn valid_approval_code(code: &str) -> Result<(), DeskError> {
         return Err(DeskError::format("approval code must be digits"));
     }
     Ok(())
+}
+
+/// Validates a pairing code from a `Paired` message and returns it in display form.
+fn valid_pairing_code(code: &str) -> Result<String, DeskError> {
+    if code.is_empty() || code.len() > MAX_DISPLAY_LEN {
+        return Err(DeskError::format(format!(
+            "pairing code is {} bytes (1 to {MAX_DISPLAY_LEN})",
+            code.len()
+        )));
+    }
+    let canonical = normalize_code(code)
+        .map_err(|e| DeskError::format(format!("pairing code is invalid: {e}")))?;
+    Ok(display_code(&canonical))
 }
 
 fn valid_text(text: &str, max: usize, what: &str) -> Result<(), DeskError> {
@@ -510,6 +539,11 @@ impl DeskMessage {
                 put_text(&mut out, code);
             }
             DeskMessage::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
+            DeskMessage::Paired { code } => {
+                let display = valid_pairing_code(code)?;
+                out.push(TAG_PAIRED);
+                put_text(&mut out, &display);
+            }
             DeskMessage::Enter { edge } => {
                 out.push(TAG_ENTER);
                 out.push(edge.to_byte());
@@ -617,6 +651,19 @@ impl DeskMessage {
                 DeskMessage::ApproveCode { code }
             }
             TAG_APPROVAL_DENIED => DeskMessage::ApprovalDenied,
+            TAG_PAIRED => {
+                let len = usize::from(reader.u16()?);
+                if len == 0 || len > MAX_DISPLAY_LEN {
+                    return Err(DeskError::format(format!(
+                        "invalid pairing code length {len}"
+                    )));
+                }
+                let raw = reader.take(len)?;
+                let code = std::str::from_utf8(raw)
+                    .map_err(|_| DeskError::format("pairing code is not valid UTF-8"))?;
+                let display = valid_pairing_code(code)?;
+                DeskMessage::Paired { code: display }
+            }
             TAG_ENTER => DeskMessage::Enter {
                 edge: Edge::from_byte(reader.u8()?)?,
             },
@@ -1519,6 +1566,30 @@ mod tests {
             code: "482 913".into(),
         });
         roundtrip(DeskMessage::ApprovalDenied);
+        roundtrip(DeskMessage::Paired {
+            code: "ABCD-EFGH-IJKL-MNOP".into(),
+        });
+        roundtrip(DeskMessage::Paired {
+            code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
+        });
+        // The paired code is normalized to display form and must be a real base32 code.
+        let bytes = DeskMessage::Paired {
+            code: "abcd efgh ijkl mnop".into(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            DeskMessage::decode(&bytes).unwrap(),
+            DeskMessage::Paired {
+                code: "ABCD-EFGH-IJKL-MNOP".into()
+            }
+        );
+        for code in [String::new(), "SHORT".into(), "1".repeat(40)] {
+            assert!(
+                DeskMessage::Paired { code }.encode().is_err(),
+                "a paired code that is not a pairing code must be rejected"
+            );
+        }
     }
 
     #[test]

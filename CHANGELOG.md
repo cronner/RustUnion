@@ -9,6 +9,38 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2027.1.1] - 2027-01-01
+
+### Added
+
+- **First-contact pairing without typing the pairing code.** Leave the pairing code field
+  empty on **Connect** or **Use input** on a PC that has not paired with the sharing PC yet.
+  The connecting PC runs the Noise handshake with a fixed pairing key (`pairing_psk()`), and
+  both PCs derive the same six-digit confirmation code from the handshake hash
+  (`confirmation_code_from_hash`), so the code in the viewer's title bar or the **Use input**
+  status line matches the prompt on the sharing PC without a code being sent in clear and
+  without randomness. Click **Approve** on the sharing PC: it sends its saved pairing code
+  over the encrypted link (`Message::Paired` / `DeskMessage::Paired`), and the connecting PC
+  saves it to `viewer.txt` and uses it for reconnects and window handoff. **Use input**
+  fills in the code at once; **Connect** shows it when the viewer closes. A **Use input**
+  client saves the streaming port (4252) for that host, not the desk port. The connecting PC
+  always verifies the host's `ApproveCode` against the handshake-derived code and stops
+  with a message to update both PCs on a mismatch. Typing a pairing code still works as
+  before, and a wrong typed code is refused before any prompt. Only a saved code that the
+  host no longer accepts (or an empty code) falls back to pairing on a fresh TCP
+  connection. A host without an
+  approval prompt (the command-line `host` and `desk share`) accepts only the pairing-code
+  key, so it never accepts an anonymous first-contact pairing. `viewer.txt` may now hold an
+  address with an empty `code=` (not paired yet), and the app's **Connect** with an empty
+  code no longer saves an empty profile. Stream protocol version 4 adds `Paired` (tag 14)
+  before `StreamInfo`; desk protocol version 5 adds `Paired` (tag 12) before `Welcome`.
+  Window handoff needs a pairing code (`spawn_viewer` omits `--code` when it is unknown and
+  the session reports that the code is needed once). Unit tests cover the fixed pairing key,
+  the handshake-derived code, first-contact pairing and approval over loopback for the viewer
+  and the desk host (including `Paired`), the code mismatch error, the saved-code fallback to
+  pairing, the refusal of a typed wrong code, and the saved-profile resolution with an empty
+  code. Not yet verified on two real PCs.
+
 ## [2027.1.0] - 2027-01-01
 
 ### Added

@@ -83,9 +83,9 @@ cargo build --release
 | `src/desk.rs` | Cross-platform desk mode: message format, edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
 | `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
 | `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions, window handoff stream and restore, loopback link tests |
-| `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display, six-digit `confirmation_code` for approval, and key derivation; older 24-character codes are still accepted |
-| `src/protocol.rs` | Wire messages (including the approval messages of protocol version 3), chunking, reassembly, frame gate, keepalive timing |
-| `src/secure.rs` | Noise handshake and encrypted transport over TCP |
+| `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display, fixed `pairing_psk()` for first-contact pairing, six-digit `confirmation_code_from_hash()` derived from the Noise handshake hash, and key derivation; older 24-character codes are still accepted |
+| `src/protocol.rs` | Wire messages (protocol version 4: the approval messages and `Paired`), chunking, reassembly, frame gate, keepalive timing |
+| `src/secure.rs` | Noise handshake and encrypted transport over TCP; `connect`/`accept` with a pairing code, `connect_pairing`/`accept_pairing` for first-contact pairing |
 | `src/snapshot.rs` | PNG snapshot writer |
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s |
@@ -192,26 +192,56 @@ cargo build --release
   the 150 ms poll retries `start_sharing` every 5 s (`AUTO_START_RETRY`) while no host runs
   until `host_phase_active` sees the host listening, and a manual start, Stop or turning
   Start with Windows off clears the pending retry.
-- **Connection approval:** `crate::approval::ApprovalCenter` is the queue between the host
-  threads and the app window. `HostOptions::approval` and `DeskHostOptions::approval` are
-  `Some(Arc<ApprovalCenter>)` in the app (`start_sharing`, `start_desk_host`) and `None` in
-  the CLI and tests (accept after the handshake). The host creates a six-digit code with
-  `pairing::confirmation_code`, sends it to the connecting PC, prints it and blocks in
+- **Connection approval and first-contact pairing:** `crate::approval::ApprovalCenter` is
+  the queue between the host threads and the app window. `HostOptions::approval` and
+  `DeskHostOptions::approval` are `Some(Arc<ApprovalCenter>)` in the app
+  (`start_sharing`, `start_desk_host`) and `None` in the CLI and tests. The Noise handshake
+  uses either a pairing-code PSK (`SecureConnection::connect` / `accept`) or, when the
+  connecting PC has no code yet, the fixed `pairing::pairing_psk()` (`connect_pairing` /
+  `accept_pairing`, tag in `secure::SecureConnection::pairing()`). A host with approval on
+  calls `accept_pairing(stream, &psk)`: it tries the host's own pairing-code PSK first and
+  then the fixed pairing key on a fresh handshake. A host without approval accepts only the
+  pairing-code PSK (`accept`), so a CLI host never accepts an anonymous first-contact
+  pairing. Both sides derive the six-digit confirmation code from the Noise handshake
+  hash (`pairing::confirmation_code_from_hash(handshake.get_handshake_hash())`,
+  `SecureConnection::confirmation_code()`, for example `482 913`), so the prompt code is
+  not random; the connecting PC always verifies the host's `ApproveCode` against it and
+  fails with an update-both-PCs hint on a mismatch. The host prints the code and blocks in
   `ApprovalCenter::ask` (checks its stop flag every 50 ms). The app's 150 ms poll mirrors
   `ApprovalCenter::pending()` into `AppState::pending_approval`, brings the window forward
   (`restore_from_tray`) and shows a modal prompt (`app_view::paint_approval`: Approve and
   Deny buttons, `Target::ApprovalApprove` / `Target::ApprovalDeny`). While a prompt is open
   `targets()` returns only the two buttons and `focus_order` only those two; `Esc` denies,
   Space/Enter activates the focused Approve button, and `answer_approval` answers the center
-  and moves on to the next pending request. Stream protocol version 3: the viewer first
+  and moves on to the next pending request. Stream protocol version 4: the viewer first
   sends `ConnectRequest { name }`; with approval on, the host answers `ApproveCode { code }`
-  and sends `StreamInfo` only after approval, or `ApprovalDenied`. A denied viewer ends with
-  `ViewerExit::Denied` and the GUI and headless loops do not retry. Desk protocol version 4:
-  after `Hello` and the version check the host sends `ApproveCode { code }` and then
-  `Welcome` only after approval, or `ApprovalDenied`; the client emits
-  `DeskEvent::ApprovalCode` (shown as `DeskPhase::WaitingApproval { code }` on **Use input**)
-  and `DeskEvent::ConnectionDenied`, which ends the client (`ClientOnce::Denied`, no
-  reconnect). Handed-off window streams and the CLI leave `approval` as `None`.
+  and, on a pairing connection after approval, `Paired { code }` with its saved pairing
+  code before `StreamInfo`, or `ApprovalDenied`. A denied viewer ends with
+  `ViewerExit::Denied` and the GUI and headless loops do not retry. Desk protocol version
+  5: after `Hello` and the version check the host sends `ApproveCode { code }`, then on
+  approval `Paired { code }` when the client paired on first contact, then `Welcome`, or
+  `ApprovalDenied`; the client emits `DeskEvent::ApprovalCode` (shown as
+  `DeskPhase::WaitingApproval { code }` on **Use input**) and `DeskEvent::Paired` (its
+  `DeskLive::paired_code` is copied into the code fields by the poll loop) and
+  `DeskEvent::ConnectionDenied`, which ends the client (`ClientOnce::Denied`, no reconnect).
+  The viewer and desk client save a received `Paired` code with
+  `config::save_viewer_profile` and update their PSK for later reconnects. The desk client
+  saves the host with the streaming port (`DEFAULT_STREAM_PORT`, 4252), keeping an existing
+  `viewer.txt` address for the same host, never the desk port (`viewer_profile_address`);
+  the viewer saves the address it connected to. The app fills `FieldId::Code` with the saved
+  code when the viewer process ends and from `DeskEvent::Paired` for **Use input**.
+  `ViewerOptions::allow_pairing_fallback` is false for a typed `--code`: a refused typed code
+  is reported; a saved code that the host no longer accepts (or an empty/omitted code) falls
+  back to pairing on a fresh TCP connection. `desk_win::run_client_once` has the same rule
+  via `allow_pairing_fallback` (true when `--code` is omitted). Empty code fields mean "not
+  paired yet": `config::resolve_viewer_profile` returns `ViewerProfile { address, code: "" }`
+  without saving, and `desk_win::resolve_client_code` returns `None` unless the saved viewer
+  profile matches the host and has a non-empty code. The app's **Connect** omits `--code`
+  when the field holds the saved code for that address, so a stale saved code can fall back
+  to pairing.
+  Window handoff needs the code (`spawn_viewer` passes `--code` only when it is known);
+  `run_client_session` emits a `DeskEvent::Error` when the code is missing. Handed-off
+  window streams and the CLI leave `approval` as `None`.
 - **Remote input on a window source:** before a remote mouse button press or wheel event
   (with no button held), `InputHandler::focus_target` calls `winutil::force_foreground`
   when the shared window is not the foreground window (`activation_needed`, unit-tested).
@@ -236,7 +266,10 @@ cargo build --release
   `release_all` sends all held-button releases in one batch. `send_inputs` counts a call as
   failed when Windows accepted fewer inputs than sent.
 - **Desk mode:** `desk::DeskMessage` on the existing Noise `SecureConnection` with the saved
-  pairing code   (`host-code.txt`; the client falls back to `viewer.txt`). Key injection on
+  pairing code (`host-code.txt`). The client (`resolve_client_code`) uses an explicit
+  `--code` or a saved `viewer.txt` code whose host matches the address; otherwise it pairs
+  on first contact (`connect_pairing`) and saves the code the host sends after approval.
+  Key injection on
   both the remote desktop host (`input.rs::inject_key`) and the desk host
   (`desk_win.rs::key_input`) uses the shared `input::key_data`/`keyboard_input` builder: it
   sends the virtual key for the keyboard layout of the foreground window's thread
@@ -273,8 +306,8 @@ cargo build --release
   entry edge and resets the emulator's tracked cursor; `Leave` and disconnects release all
   held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
   keep hooks and `SendInput` in `desk_win.rs` with `// SAFETY:` comments. Injected events
-  always pass through the hooks untouched. Desk protocol version 4 is required (logical
-  `Move` units and the approval messages).
+  always pass through the hooks untouched. Desk protocol version 5 is required (logical
+  `Move` units, the approval messages and `Paired`).
 - **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
   `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
   `DESK_DISCOVERY_PORT` (4260); a service whose TCP listener is not loopback-only answers
@@ -327,8 +360,11 @@ cargo build --release
   client reconnect error path emits `DeskEvent::Disconnected` so **Use input** leaves the
   connected phase while it retries. Windows Graphics Capture was checked to capture alpha-0
   layered windows; only one handoff at a time.
-- **Viewer from the app:** Connect saves `viewer.txt` and spawns the current executable with
-  `view HOST:PORT --code CODE [--software] [--fullscreen]` as a child process with null stdio.
+- **Viewer from the app:** Connect saves `viewer.txt` (unless the field holds the saved code
+  for that address, or is empty) and spawns the current executable with
+  `view HOST:PORT [--code CODE] [--software] [--fullscreen]` as a child process with null
+  stdio. When the viewer closes, the poll loop reloads `viewer.txt` and fills in the code
+  for the same address.
   Until the host user approves, the viewer title bar shows `waiting for approval — code ...`
   (`ViewerStatus::WaitingApproval`).
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and

@@ -124,6 +124,14 @@ wheel events (with the short wait, the Alt-tap retry, the warning in the host lo
 pointer move and click in one `SendInput` call), and the desk-mode edge bounce fix (300 ms
 handover grace, cursor put back inside the edge when a session ends during remote control).
 
+**Changes in 2027.1.1, not yet tested on two PCs:** first-contact pairing without typing the
+pairing code (leave the code field empty on **Connect** or **Use input**; both PCs show the
+same confirmation code derived from the handshake, and after **Approve** the sharing PC
+sends its pairing code, which the other PC saves; **Use input** shows it at once and
+**Connect** shows it when the viewer closes), the mismatch error when the PCs run
+different builds, and window handoff now needing a pairing code (it works after the first
+**Approve**).
+
 ## Before you start
 
 - Both PCs: Windows 10 version 1903 or newer and the same RustUnion release
@@ -157,14 +165,17 @@ handover grace, cursor put back inside the edge when a session ends during remot
    Command line: `rustunion.exe desk share --edge right`.
 2. Other PC: open **Use input** and click **Find** next to the address: the sharing PC's
    address is filled in and the footer shows its name, address and edge (click **Find** again
-   to step through several PCs). Enter the pairing code and click **Connect**. The sharing PC
-   now shows a prompt with this PC's name and a six-digit code, and the Use input status
-   line shows `Waiting for approval on the other PC. Code: ...`. Click **Approve** on the
-   sharing PC when the codes match; the status then shows the connected PC. Command line:
+   to step through several PCs). Leave the pairing code empty on the first connection (or
+   enter it) and click **Connect**. The sharing PC now shows a prompt with this PC's name and
+   a six-digit code, and the Use input status line shows `Waiting for approval on the other
+   PC. Code: ...`. Click **Approve** on the sharing PC when the codes match; the status then
+   shows the connected PC, and the Use input pairing code field is filled in with the code
+   received from the sharing PC. Command line:
    `rustunion.exe discover` lists the sharing PC, and
    `rustunion.exe desk connect --code CODE` finds the only sharing PC on the local network
    by itself (or pass the address: `rustunion.exe desk connect 192.168.1.20:4260 --code
-   CODE`).
+   CODE`). A state folder without a saved code pairs on first contact (`desk connect` without
+   `--code`, app host only).
 3. If the connection is refused or the pairing code is wrong, check the code, the address
    and the firewall rule, then try again. If **Find** finds no PC, check UDP 4260 on the
    sharing PC's firewall and that both PCs are on the same network (not guest Wi-Fi).
@@ -178,7 +189,7 @@ On the sharing PC:
 - [ ] Move the pointer on the other PC at a normal pace and across the screen: the speed
       matches the sharing PC's pointer (also when the PCs have different display scaling, for
       example 150% and 100%, or different Windows pointer-speed settings). Small slow moves
-      are smooth and do not jump. Both PCs must run the same build (desk protocol version 4).
+      are smooth and do not jump. Both PCs must run the same build (desk protocol version 5).
 - [ ] Click, double-click, right-click and drag on the other PC.
 - [ ] Use the wheel (and a tilt wheel or horizontal wheel, if the mouse has one).
 - [ ] Type on the other PC: letters, capital letters, symbols, `Enter`, `Tab`, `Backspace`,
@@ -226,6 +237,12 @@ On the sharing PC:
 
 ## Check connection approval
 
+- [ ] Delete `viewer.txt` on the other PC (or use a fresh data folder), start **Share
+      input** on the sharing PC, and click **Connect** on the other PC's **Use input** page
+      with the pairing code field empty: the sharing PC's app window comes forward with a
+      prompt and a six-digit code, and the Use input status line shows the same code. Click
+      **Approve**: Use input connects, the pairing code field is filled in with the sharing
+      PC's code, and a second connection (and window handoff) works without typing a code.
 - [ ] With **Share input** running on the sharing PC, click **Connect** on the other PC's
       **Use input** page with the right pairing code: the sharing PC's app window comes
       forward with a prompt `Allow "<name>" to use this PC's mouse and keyboard?` and a
@@ -240,11 +257,18 @@ On the sharing PC:
       activates the focused button, and the rest of the window cannot be clicked.
 - [ ] Minimize the app to the notification area, then click **Connect** on the other PC: the
       app window comes back with the prompt.
+- [ ] On the **Connect** page with the pairing code field empty and no saved code for that
+      host: click **Connect**, see the same six-digit code in the viewer title bar and on the
+      sharing PC, click **Approve**, and the stream starts while the pairing code is saved;
+      close the viewer and check that **Connect** now shows the saved code.
 - [ ] On the **Connect** page, click **Connect** with the right pairing code: the viewer
       window's title bar shows `waiting for approval — code ...`, and the sharing PC shows
       `Allow "<name>" to view and control this PC?` with the same code. **Approve** starts
       the stream; **Deny** leaves the viewer window open with `The other PC declined the
       connection.` in its title and it does not reconnect (close the window yourself).
+- [ ] Run an older build on one PC and try to pair (empty code): the connection stops
+      without a session (a handshake or protocol version error); update RustUnion on both
+      PCs and connect again.
 - [ ] Enter a wrong pairing code on **Connect** or **Use input**: the connection is refused
       as before and no prompt appears on the sharing PC.
 - [ ] With the viewer connected to a shared **window** that another window covers on the
@@ -277,14 +301,14 @@ On the sharing PC:
 
 ## Check the installer
 
-- [ ] Run `rustunion-2027.1.0-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.1-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
 - [ ] With the **Start with Windows** task selected, `RustUnionHost` under
       `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
       `rustunion.exe --tray`.
-- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.0`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.1`.
 - [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
       removed, `RustUnionHost` is removed when it pointed to the installed copy, and
       `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
@@ -329,8 +353,8 @@ While both PCs show connected (control can be on either PC):
 |---|---|
 | `waiting for the other PC` never changes | Address and port 4260, the firewall rule on the sharing PC, and that both PCs are on the same network. |
 | **Find** finds no PC, or `desk connect` without an address reports none | UDP 4260 must be allowed on the sharing PC (Windows Firewall, Private network); the sharing PC must be sharing input (**Share input → Share**) with **Allow another PC on the network** on (or `--bind 0.0.0.0`); both PCs must be on the same network and not on guest Wi-Fi or VLAN isolation. Typing the address always works. |
-| Pairing or handshake errors | The pairing code must be identical on both PCs; copy it from the sharing PC. |
-| The other PC waits for approval and no prompt appears | The prompt shows in the app window on the sharing PC, which comes forward when the request arrives. The command-line `host` and `desk share` accept connections without a prompt. |
+| Pairing or handshake errors | Leave the code field empty on first contact (and click **Approve** on the sharing PC), or copy the pairing code from the sharing PC. Both PCs must run the same version. |
+| The other PC waits for approval and no prompt appears | The prompt shows in the app window on the sharing PC, which comes forward when the request arrives. The command-line `host` and `desk share` accept connections with the pairing code without a prompt. |
 | The pointer crosses the edge, but nothing happens | Some security tools block Windows hooks. Close games and overlays and start RustUnion normally. |
 | The pointer is much too fast on the other PC | Both PCs must run the same build with the protocol-version-3 pointer fix; older builds use physical pixels and relative injection. Also check Windows' pointer speed and acceleration settings on the PC with the physical mouse, since the other PC follows the sharing PC's pointer speed. |
 | The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. |

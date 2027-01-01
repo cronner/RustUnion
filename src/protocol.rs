@@ -7,11 +7,14 @@
 
 use std::time::{Duration, Instant};
 
+use crate::pairing::{MAX_DISPLAY_LEN, display_code, normalize_code};
 use thiserror::Error;
 
-/// Version sent in [`StreamInfo`]. Version 3 adds the approval messages sent before the
-/// stream starts (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Version sent in [`StreamInfo`]. Version 4 adds [`Message::Paired`], sent when the host
+/// approves a connection that had no pairing code.
+pub const PROTOCOL_VERSION: u16 = 4;
+/// Default TCP port of the streaming host (and of the viewer profile address).
+pub const DEFAULT_STREAM_PORT: u16 = 4252;
 /// Largest computer name in a [`Message::ConnectRequest`], in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 /// Largest approval code in a [`Message::ApproveCode`], in bytes.
@@ -47,6 +50,7 @@ const TAG_KEEP_ALIVE: u8 = 10;
 const TAG_CONNECT_REQUEST: u8 = 11;
 const TAG_APPROVE_CODE: u8 = 12;
 const TAG_APPROVAL_DENIED: u8 = 13;
+const TAG_PAIRED: u8 = 14;
 const FLAG_KEYFRAME: u8 = 0x01;
 const STREAM_FLAG_INPUT: u8 = 0x01;
 
@@ -351,6 +355,12 @@ pub enum Message {
     },
     /// Host to viewer: the user on the host denied the connection.
     ApprovalDenied,
+    /// Host to viewer after approving a first-contact connection: the host's pairing code in
+    /// display form, so the viewer can save it and reconnect without another approval.
+    Paired {
+        /// Pairing code in display form, for example `ABCD-EFGH-IJKL-MNOP`.
+        code: String,
+    },
 }
 
 /// True for a set-1 scan code this protocol can carry: a non-zero low byte and a high byte of
@@ -559,6 +569,12 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             out.extend_from_slice(code.as_bytes());
         }
         Message::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
+        Message::Paired { code } => {
+            let display = valid_pairing_code(code)?;
+            out.push(TAG_PAIRED);
+            put_u16(&mut out, display.len() as u16);
+            out.extend_from_slice(display.as_bytes());
+        }
     }
     if out.len() > MAX_CHUNK_DATA + 64 {
         return Err(ProtocolError::MessageTooLarge(out.len()));
@@ -704,6 +720,18 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
             Message::ApproveCode { code }
         }
         TAG_APPROVAL_DENIED => Message::ApprovalDenied,
+        TAG_PAIRED => {
+            let len = usize::from(reader.u16()?);
+            if len == 0 || len > MAX_DISPLAY_LEN {
+                return Err(ProtocolError::Invalid(format!(
+                    "pairing code is {len} bytes (1 to {MAX_DISPLAY_LEN})"
+                )));
+            }
+            let code = String::from_utf8(reader.take(len)?.to_vec())
+                .map_err(|_| ProtocolError::Invalid("pairing code is not UTF-8".into()))?;
+            let display = valid_pairing_code(&code)?;
+            Message::Paired { code: display }
+        }
         other => return Err(ProtocolError::UnknownTag(other)),
     };
     reader.finish()?;
@@ -735,6 +763,19 @@ fn valid_approval_code(code: &str) -> Result<(), ProtocolError> {
         ));
     }
     Ok(())
+}
+
+/// Validates a pairing code from a `Paired` message and returns it in display form.
+fn valid_pairing_code(code: &str) -> Result<String, ProtocolError> {
+    if code.is_empty() || code.len() > MAX_DISPLAY_LEN {
+        return Err(ProtocolError::Invalid(format!(
+            "pairing code is {} bytes (1 to {MAX_DISPLAY_LEN})",
+            code.len()
+        )));
+    }
+    let canonical = normalize_code(code)
+        .map_err(|e| ProtocolError::Invalid(format!("pairing code is invalid: {e}")))?;
+    Ok(display_code(&canonical))
 }
 
 fn read_flag(reader: &mut Reader<'_>) -> Result<bool, ProtocolError> {
@@ -1126,9 +1167,32 @@ mod tests {
                 code: "482 913".into(),
             },
             Message::ApprovalDenied,
+            Message::Paired {
+                code: "ABCD-EFGH-IJKL-MNOP".into(),
+            },
+            Message::Paired {
+                code: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX".into(),
+            },
         ] {
             let bytes = encode_message(&message).unwrap();
             assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        // The paired code is normalized to display form and must be a real base32 code.
+        let bytes = encode_message(&Message::Paired {
+            code: "abcd efgh ijkl mnop".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            decode_message(&bytes).unwrap(),
+            Message::Paired {
+                code: "ABCD-EFGH-IJKL-MNOP".into()
+            }
+        );
+        for code in [String::new(), "SHORT".into(), "1".repeat(40)] {
+            assert!(
+                encode_message(&Message::Paired { code }).is_err(),
+                "paired code should be rejected"
+            );
         }
         // An empty, overlong or control-character name cannot be sent or decoded.
         for name in [

@@ -15,6 +15,10 @@ const CODE_CHARS: usize = 16;
 const LEGACY_CODE_CHARS: usize = 24;
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const PSK_DOMAIN: &[u8] = b"rustunion pairing psk v1\0";
+/// Fixed pre-shared key for first contact with a host that asks its user to approve a new PC.
+const PAIRING_DOMAIN: &[u8] = b"rustunion pairing first contact v1\0";
+/// Longest pairing code in display form accepted from the other PC (`Paired` message).
+pub const MAX_DISPLAY_LEN: usize = 32;
 
 /// Errors from parsing or generating a pairing code.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -88,13 +92,25 @@ pub fn generate_code() -> Result<String, PairingError> {
     Ok(display_code(&code))
 }
 
-/// Six random digits in two groups of three (for example `482 913`). The host shows the code
-/// on both PCs while the user there approves an incoming connection when the codes match.
-pub fn confirmation_code() -> Result<String, PairingError> {
-    let mut bytes = [0u8; 4];
-    getrandom::fill(&mut bytes).map_err(|e| PairingError::Random(e.to_string()))?;
-    let value = u32::from_be_bytes(bytes) % 1_000_000;
-    Ok(format!("{:03} {:03}", value / 1_000, value % 1_000))
+/// Fixed pre-shared key for the first contact between two PCs. The host only accepts it while
+/// it shows an approval prompt, and the user on the host approves the connection only when the
+/// confirmation code on both PCs matches.
+pub fn pairing_psk() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(PAIRING_DOMAIN);
+    hasher.finalize().into()
+}
+
+/// Six digits in two groups of three (for example `482 913`) derived from the Noise handshake
+/// hash. Both PCs see the same hash, so both show the same code while the user there approves
+/// an incoming connection.
+pub fn confirmation_code_from_hash(hash: &[u8]) -> String {
+    let value = hash
+        .first_chunk::<4>()
+        .map(|bytes| u32::from_be_bytes(*bytes))
+        .unwrap_or(0)
+        % 1_000_000;
+    format!("{:03} {:03}", value / 1_000, value % 1_000)
 }
 
 /// Derives the 32-byte Noise pre-shared key from an already normalized code.
@@ -198,17 +214,27 @@ mod tests {
 
     #[test]
     fn confirmation_codes_are_six_digits_in_two_groups() {
-        for _ in 0..20 {
-            let code = confirmation_code().unwrap();
-            assert_eq!(code.len(), 7, "{code}");
-            assert_eq!(code.as_bytes()[3], b' ', "{code}");
-            assert!(
-                code.chars()
-                    .enumerate()
-                    .all(|(i, c)| i == 3 || c.is_ascii_digit()),
-                "{code}"
-            );
-        }
+        let hash = Sha256::digest(b"rustunion handshake hash sample");
+        let code = confirmation_code_from_hash(&hash);
+        assert_eq!(code.len(), 7, "{code}");
+        assert_eq!(code.as_bytes()[3], b' ');
+        assert!(
+            code.chars()
+                .enumerate()
+                .all(|(i, c)| i == 3 || c.is_ascii_digit()),
+            "{code}"
+        );
+        // Same handshake hash on both PCs gives the same code; a different hash gives another.
+        assert_eq!(confirmation_code_from_hash(&hash), code);
+        let other = Sha256::digest(b"another handshake");
+        assert_ne!(confirmation_code_from_hash(&other), code);
+    }
+
+    #[test]
+    fn pairing_psk_is_fixed_and_distinct_from_code_keys() {
+        assert_eq!(pairing_psk(), pairing_psk());
+        assert_ne!(pairing_psk(), [0u8; 32]);
+        assert_ne!(pairing_psk(), psk_from_code("ABCD-EFGH-IJKL-MNOP").unwrap());
     }
 
     #[test]

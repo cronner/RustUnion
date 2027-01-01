@@ -47,11 +47,16 @@ flowchart LR
   Frames are Annex B access units with SPS/PPS before every IDR and no B-frames.
 - **Transport** is a separate TCP connection. Before any stream data, both sides run the Noise
   protocol pattern `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` with a 32-byte key derived from the
-  80-bit pairing code (16 characters; older 24-character codes are still accepted). Every
+  80-bit pairing code (16 characters; older 24-character codes are still accepted) or, when
+  the connecting PC has no code yet, the fixed first-contact pairing key while the sharing
+  PC shows its approval prompt. Both sides derive the six-digit confirmation code from the
+  handshake hash, so they show the same code without a code being sent in clear. Every
   later message is encrypted and authenticated. H.264 access units
   are split into chunks of at most 60,000 bytes so each fits one Noise message (65,535 bytes).
   Protocol version 2 adds remote input messages and keepalives; version 3 adds the approval
-  messages (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`) sent before `StreamInfo`.
+  messages (`ConnectRequest`, `ApproveCode`, `ApprovalDenied`) sent before `StreamInfo`;
+  version 4 adds `Paired`, which carries the sharing PC's pairing code to a PC that paired on
+  first contact after **Approve**.
 - **Backpressure**: a bounded queue holds two encoded frames between the capture thread and the
   network thread. When it is full, whole frames are dropped and a fresh IDR is requested; the
   viewer never receives a frame that references a dropped one. Keyframes are sent at the
@@ -89,7 +94,9 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
   (`desk connect HOST:PORT`, or **Use input → Connect**) and learns from the greeting which
   edge of the sharing PC the client sits at; its own barrier is the opposite edge. The
   sharing PC first asks its user to approve the session with a six-digit code (see
-  **Approving an incoming connection** above). **New
+  **Approving an incoming connection** above). A PC without a saved code for that sharing
+  PC pairs on first contact and saves the code the sharing PC sends after **Approve**.
+  **New
   code** on **Share** or **Share input** saves a fresh 16-character code in `host-code.txt`
   and makes both the remote desktop host and a running **Share input** restart with it; enter
   the new code on the other PC. A running **Use input** keeps its session until it stops.
@@ -217,7 +224,8 @@ A PC that shares does not have to be looked up by IP address:
   and prints `Found "NAME" at IP:PORT; the other PC sits at the right edge.`; with none or
   several it prints an error and asks for `HOST:PORT`. `rustunion view` without an address
   uses the saved `viewer.txt`; if there is none, it falls back to discovery the same way
-  (exactly one streaming host; then a missing `--code` still reports the saved-code error).
+  (exactly one streaming host; without `--code` and without a saved code the viewer pairs on
+  first contact, and the app host asks for **Approve**).
   A corrupt or incomplete `viewer.txt` keeps its own error and does not start a search.
 - **Result order.** Results from this PC (its default-route address or loopback) sort after
   other PCs, so a PC that shares and searches at the same time still picks the other PC
@@ -236,7 +244,7 @@ A PC that shares does not have to be looked up by IP address:
 
 ## Install on Windows
 
-Download `rustunion-2027.1.0-windows-x64-setup.exe` from the GitHub releases page and run
+Download `rustunion-2027.1.1-windows-x64-setup.exe` from the GitHub releases page and run
 it as a normal user. The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\RustUnion`. It creates a Start menu shortcut and offers two
 unchecked options: a desktop shortcut and **Start RustUnion with Windows in the notification
@@ -249,9 +257,9 @@ The installer is not code-signed, so Windows SmartScreen may show a warning; cho
 **More info → Run anyway**. To install without the wizard:
 
 ```sh
-.\rustunion-2027.1.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\rustunion-2027.1.1-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # Also turn on Start with Windows:
-.\rustunion-2027.1.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
+.\rustunion-2027.1.1-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
 ```
 
 Uninstall **RustUnion** from Windows Settings → Apps (or run `unins000.exe` in the install
@@ -286,7 +294,7 @@ ISCC.exe installer\rustunion.iss
 ```
 
 It reads `target\release\rustunion.exe` and writes
-`dist\rustunion-2027.1.0-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.1-windows-x64-setup.exe`.
 
 ## Saved pairing code, viewer profile and app settings
 
@@ -300,8 +308,12 @@ environment variable `RUSTUNION_DATA_DIR`):
   app writes a fresh 16-character code and restarts a running remote desktop host or **Share
   input** with it. `--code` uses the given code for this run and does not change the saved file.
 - `viewer.txt` — the last viewer address and pairing code, saved when both values are given on
-the command line (before the first connection attempt) or when Connect is used in the app.
-  Afterwards `rustunion view` without arguments reuses them.
+  the command line (before the first connection attempt) or when Connect is used in the app,
+  and by a viewer or **Use input** client after first-contact pairing receives the code
+  from the sharing PC. A **Use input** client saves the streaming port (4252) for that host
+  unless `viewer.txt` already holds the same host. Afterwards `rustunion view` without
+  arguments reuses them. An address saved without a code (empty `code=`) means the PCs have
+  not paired yet.
 - `settings.txt` — the app's saved settings as `key=value` lines: `port`, `fps`,
   `bitrate_mbps`, `max_size`, `allow_lan` (remote desktop host), `desk_allow_lan` (mouse &
   keyboard host on **Share input**), `remote_input`, `show_cursor`, `software_encoder`,
@@ -407,9 +419,11 @@ and demo windows carry the same icon:
 - **Connect** — the host address and pairing code fields, a **Find** button next to the
   host address that locates a host on the local network and fills in its address, an **Open
   in full screen** switch and **Connect**. A pasted 16-character code (or an older
-  24-character one) is grouped with dashes automatically; the code
-  and address are saved to `viewer.txt`. **Connect** opens the viewer in its own window (a
-  separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
+  24-character one) is grouped with dashes automatically; a non-empty code and the address
+  are saved to `viewer.txt`. Leave the code empty for the first connection: the viewer then
+  pairs on first contact, both PCs show the same code, and after **Approve** on the sharing
+  PC its pairing code arrives and is saved. **Connect** opens the viewer in its own window
+  (a separate `rustunion.exe view` process) and the rest of the page shows the viewing tips
   while it is open.
 - **Share input** (under **MOUSE & KEYBOARD**) — share this PC's mouse, keyboard and copied
   text: a screen layout diagram shows this PC's monitors as one desktop (from the real
@@ -429,10 +443,12 @@ and demo windows carry the same icon:
   PC, since both use the shared code).
 - **Use input** (under **MOUSE & KEYBOARD**) — use another PC's mouse, keyboard and copied
   text: address field with a **Find** button that fills in a sharing PC found on the local
-  network, pairing code field (empty uses the saved code) and **Connect** / **Stop**; the
-  status line shows connecting, waiting for approval with the code, connected, control on
-  either PC, stopped after a denial, or retrying. While connected, the Share input page
-  says to stop it first.
+  network, pairing code field (empty uses the saved code for that sharing PC, or pairs on
+  first contact when there is none) and **Connect** / **Stop**; the status line shows
+  connecting, waiting for approval with the code, connected, control on either PC, stopped
+  after a denial, or retrying. After a first-contact pairing the code received from the
+  sharing PC is saved in `viewer.txt` and shown in the code field when the viewer closes.
+  While connected, the Share input page says to stop it first.
 - **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
   sizes, main display marked). Click a display tile to make it the shared source, then use
   **Share this display** / **Stop sharing**.
@@ -455,16 +471,32 @@ and demo windows carry the same icon:
 **Approving an incoming connection:** when another PC presses **Connect** (remote desktop)
 or **Use input → Connect**, the app window comes forward (also from the notification area)
 and shows a prompt over the current page: the other PC's name, the question and a six-digit
-code such as `482 913`. The connecting PC shows the same code (in the viewer window's title
-bar for **Connect**, in the Use input status line `Waiting for approval on the other PC.
-Code: ...` for **Use input**). Click **Approve** when the codes match; **Deny**, `Esc` or
-closing the app rejects the connection, and the connecting PC stops instead of retrying (the
-viewer window stays open with `The other PC declined the connection.` in its title until it
-is closed; **Use input** shows `Stopped: The other PC declined the connection.`).
-While the prompt is open it blocks the rest of the window; Space or Enter activates the
-focused **Approve** button and Tab moves between **Approve** and **Deny**. The pairing code
-is still required for the encrypted handshake, so a wrong code never reaches the prompt.
-The command-line `host` and `desk share` accept connections without asking.
+confirmation code such as `482 913`. Both PCs derive this code from the encrypted
+handshake, so the connecting PC shows the same code (in the viewer window's title bar for
+**Connect**, in the Use input status line `Waiting for approval on the other PC. Code: ...`
+for **Use input**). Click **Approve** when the codes match; **Deny**, `Esc` or closing the
+app rejects the connection, and the connecting PC stops instead of retrying (the viewer
+window stays open with `The other PC declined the connection.` in its title until it is
+closed; **Use input** shows `Stopped: The other PC declined the connection.`). If the code
+shown on the connecting PC does not match the one from the sharing PC, the connecting PC
+stops with a message asking to update RustUnion on both PCs. While the prompt is open it
+blocks the rest of the window; Space or Enter activates the focused **Approve** button and
+Tab moves between **Approve** and **Deny**.
+
+**First-contact pairing without typing the pairing code:** leave the pairing code field
+empty on **Connect** or **Use input** on a PC that has not paired with the sharing PC yet.
+The connecting PC then runs the handshake with the fixed pairing key, both PCs show the
+same confirmation code, and after **Approve** on the sharing PC it sends its pairing code
+over the encrypted link (`Paired`). The connecting PC saves the code to `viewer.txt`, so
+later connections, reconnects and window handoff use the normal pairing code without any
+typing. Typing a pairing code still works as before, and a wrong typed code is refused
+before any prompt appears; only a saved code the sharing PC no longer accepts (or an empty
+field) falls back to first-contact pairing. The connecting PC checks the sharing PC's
+approval code against its own handshake-derived code and stops with a message asking to
+update RustUnion on both PCs if they differ; only **Approve** on the sharing PC starts the
+session. The command-line `host` and `desk share` have no approval prompt: they accept only
+a PC that already has the pairing code, so a first-contact connection to a command-line
+host is refused.
 
 The remote desktop pages (**Share**, **Connect**, **Displays**) and the mouse & keyboard
 pages (**Share input**, **Use input**) are separate tasks. Starting or stopping the screen
@@ -595,15 +627,16 @@ Input mapping details and limits:
 
 Without `--window` and `--id`, the host shares the primary display (`monitor:0`). Without
 `--code`, it loads or creates the pairing code in `host-code.txt`. The command-line host
-accepts viewers after the encrypted handshake without the six-digit approval prompt; the
-app window asks.
+accepts viewers with the pairing code after the encrypted handshake without the six-digit
+approval prompt, and refuses a first-contact pairing without a code; the app window asks and
+pairs a PC without a code after **Approve**.
 
 ### Viewer
 
 | Option | Default | Meaning |
 |---|---|---|
 | `<HOST:PORT>` | saved `viewer.txt` address, else a streaming host found on the local network | Host address, for example `192.168.1.20:4252` |
-| `--code <code>` | saved code | Pairing code shown by the host (dashes and spaces are optional) |
+| `--code <code>` | saved code | Pairing code shown by the host (dashes and spaces are optional); without one the viewer pairs on first contact with an app host |
 | `--headless` | off | Decode and count frames without opening a window |
 | `--exit-after-frames <n>` | – | Stop after `n` decoded frames |
 | `--snapshot <file.png>` | – | Save the last decoded frame as a PNG |
@@ -628,13 +661,14 @@ total frames across all sessions and the number of reconnects.
 | `--port <port>` | `4260` | TCP port of the desk link |
 | `--edge <edge>` | `right` | Screen edge of the sharing PC where the other PC sits (`left`, `right`, `top`, `bottom`) |
 | `desk connect [HOST:PORT]` | local discovery | Use the other PC's mouse and keyboard; copied text is shared both ways automatically; port defaults to 4260; without `HOST:PORT` the only sharing PC that answers discovery is used |
-| `--code <code>` | saved code | Pairing code: `desk share` uses `host-code.txt`; `desk connect` tries `viewer.txt`, then `host-code.txt` |
+| `--code <code>` | saved code | Pairing code: `desk share` uses `host-code.txt`; `desk connect` uses `--code`, else a saved `viewer.txt` code for that sharing PC, else pairs on first contact (app host only) |
 | `--no-reconnect` | off (connect retries) | Exit instead of retrying when the connection fails or ends |
 | `--name <name>` | Windows computer name | Name shown on the other PC |
 
 Desk mode keeps the pairing code from `host-code.txt` across restarts, like the streaming
-host. The command-line `desk share` accepts clients without the approval prompt; the app
-window asks. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep TCP port 4260
+host. The command-line `desk share` accepts clients with the pairing code without the
+approval prompt and refuses first-contact pairing; the app window asks and sends its code
+after **Approve**. The client retries with delays of 0.25, 0.5, 1, 2, 4, then 5 seconds. Keep TCP port 4260
 open in Windows Firewall on the sharing PC, and UDP 4260 (desk sharing) and UDP 4252
 (streaming host) for discovery. `desk share` and `host` print `Findable on the local network
 ... (UDP 4260)` / `(UDP 4252)` while they answer discovery, and `LAN discovery is off: ...`
@@ -723,6 +757,12 @@ legacy `host` entry. You can also run `autostart on` again after moving `rustuni
   In the app window the user on the host must also approve each incoming connection when the
   shown six-digit code matches the one on the connecting PC; the command-line `host` and
   `desk share` do not ask.
+  First-contact pairing trusts the first approved connection (TOFU): the fixed pairing key
+  is public, so any PC on the network can reach the approval prompt on an app host, and the
+  six-digit confirmation code (about 20 bits) only lets the two PCs detect a mismatch or an
+  active man-in-the-middle before **Approve**. Approve only when you expected a connection
+  and the codes match; deny unexpected prompts. The host's pairing code itself is not shown
+  to the connecting PC before approval.
   The host code and the viewer profile are saved in plain text under
   `%LOCALAPPDATA%\RustUnion`; delete those files to reset them. There are no long-term
   identities, certificate pairing or per-client authorisation list.
@@ -814,12 +854,13 @@ pairing code; the idea follows the discovery in DeskUnion and similar KVM tools,
 format is RustUnion's own.
 
 Desk mode reuses the same encrypted connection and pairing code on a second TCP port (4260)
-with a small message format (`src/desk.rs`, protocol version 4: `Hello`, `Welcome`, `Enter`,
+with a small message format (`src/desk.rs`, protocol version 5: `Hello`, `Welcome`, `Enter`,
 `Leave`, `Input`, `WindowEnter`, `WindowReturn`, `Ping`, `Pong`, `Clipboard`, `ApproveCode`,
-`ApprovalDenied`). Version 2 added `Clipboard`; version 3 changed `Move` to logical (96-DPI)
-pixels and absolute pointer placement on the client; version 4 adds the approval messages,
-sent after `Hello` and before `Welcome`. Both PCs must run the same RustUnion build for desk
-mode. The low-level
+`ApprovalDenied`, `Paired`). Version 2 added `Clipboard`; version 3 changed `Move` to logical
+(96-DPI) pixels and absolute pointer placement on the client; version 4 added the approval
+messages, sent after `Hello` and before `Welcome`; version 5 adds `Paired`, which carries the
+sharing PC's pairing code to a PC that paired on first contact after **Approve**. Both PCs
+must run the same RustUnion build for desk mode. The low-level
 hook flow (edge crossing,
 cursor parking in the display center, entry warp inside the edge, release on disconnect) is
 adapted from DeskUnion (GPL-3.0-or-later), a hard fork of lan-mouse; `src/desk.rs` and
@@ -872,7 +913,22 @@ loopback, release build 2026.12.4 for the split, desk and discovery checks and 2
 for the installer check, 2026.12.2 for the earlier desk checks), unless a bullet says it was
 run on two real PCs:
 
-- **Approval code (2027.1.0):** `cargo test` — 151 unit tests, adding:
+- **First-contact pairing (2027.1.1):** `cargo test` — 162 unit tests, adding:
+  the fixed `pairing_psk()`, the handshake-derived confirmation code (same on both sides, six
+  digits), `accept_pairing` accepting both a known pairing code and the fixed first-contact
+  key and rejecting unknown codes, `Paired` encode/decode and validation in the stream
+  protocol (tag 14) and desk protocol (tag 12), the viewer verifying a mismatching
+  `ApproveCode` and failing, a viewer first-contact pairing receiving `Paired` after
+  approval over an encrypted loopback pair, an empty saved profile pairing on first contact
+  (`saved_profile_without_a_code_pairs_on_first_contact`), the saved-code fallback to
+  pairing and the refusal of a typed wrong code without fallback, a desk host with approval
+  on over loopback sending its code to a first-contact client
+  (`loopback_first_contact_pairing_receives_host_code`), and that a **Use input** client
+  saves the streaming port and not the desk port. Not yet verified: the two-PC flow with
+  the real host and viewer or Use input (empty code field, matching codes, **Approve**,
+  saved code shown on **Connect** after the viewer closes, reconnect and window handoff
+  without typing), and the code-mismatch message with two different builds.
+- **Approval code (2027.1.0):** `cargo test` — 151 unit tests at that release, adding:
   the six-digit `confirmation_code` format, the approval queue (approve, deny, stop, arrival
   order, stale answers ignored), `ConnectRequest`/`ApproveCode`/`ApprovalDenied`
   encode/decode and validation in the stream protocol and `ApproveCode`/`ApprovalDenied` in

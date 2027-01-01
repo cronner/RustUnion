@@ -491,6 +491,9 @@ pub(crate) struct DeskLive {
     pub edge: Edge,
     pub last_error: Option<String>,
     pub notice: Option<Notice>,
+    /// Pairing code received from the sharing PC after a first-contact pairing; the poll loop
+    /// copies it into the pairing code fields and then clears it here.
+    pub paired_code: Option<String>,
     pub version: u64,
 }
 
@@ -503,6 +506,7 @@ impl DeskLive {
             edge: Edge::Right,
             last_error: None,
             notice: None,
+            paired_code: None,
             version: 0,
         }
     }
@@ -522,6 +526,13 @@ impl DeskLive {
             DeskEvent::ApprovalCode { code } => {
                 self.last_error = None;
                 self.phase = DeskPhase::WaitingApproval { code };
+            }
+            DeskEvent::Paired { code } => {
+                self.last_error = None;
+                self.paired_code = Some(code.clone());
+                self.notice = Some(Notice::info(format!(
+                    "Paired with the other PC. Saved pairing code: {code}"
+                )));
             }
             DeskEvent::ConnectionDenied => {
                 let message = "The other PC declined the connection.".to_string();
@@ -1660,25 +1671,52 @@ fn connect_viewer(state: &mut AppState) {
     } else {
         format!("{raw_address}:{}", state.settings.port)
     };
-    let raw_code = state.field(FieldId::Code).text();
-    let canonical = match normalize_code(&raw_code) {
-        Ok(code) => code,
-        Err(error) => {
-            state.notice = Some(Notice::error(format!("Invalid pairing code: {error}")));
-            state.focus = Focus::Field(FieldId::Code);
-            return;
-        }
-    };
-    let profile =
-        match config::save_viewer_profile(&state.data_dir, &address, &display_code(&canonical)) {
-            Ok(profile) => profile,
+    // An empty code means the PCs have not paired yet: the viewer pairs on first contact, both
+    // PCs show the same confirmation code, and the host's pairing code is saved after approval.
+    let raw_code = state.field(FieldId::Code).text().trim().to_string();
+    let (address, code) = if raw_code.is_empty() {
+        state.field_mut(FieldId::Address).set_text(&address);
+        (address, None)
+    } else {
+        let canonical = match normalize_code(&raw_code) {
+            Ok(code) => code,
             Err(error) => {
-                state.notice = Some(Notice::error(error));
+                state.notice = Some(Notice::error(format!("Invalid pairing code: {error}")));
+                state.focus = Focus::Field(FieldId::Code);
                 return;
             }
         };
-    state.field_mut(FieldId::Address).set_text(&profile.address);
-    state.field_mut(FieldId::Code).set_text(&profile.code);
+        let shown = display_code(&canonical);
+        // A field that still holds the saved code for this address uses the saved profile
+        // without --code, so the viewer can fall back to pairing when the host no longer
+        // accepts that code (for example after New code). A different typed code is passed
+        // as given and saved.
+        let saved = config::load_viewer_profile(&state.data_dir)
+            .ok()
+            .flatten()
+            .filter(|profile| {
+                profile.address.eq_ignore_ascii_case(&address)
+                    && normalize_code(&profile.code)
+                        .map(|c| display_code(&c) == shown)
+                        .unwrap_or(false)
+            });
+        if let Some(profile) = saved {
+            state.field_mut(FieldId::Address).set_text(&profile.address);
+            state.field_mut(FieldId::Code).set_text(&profile.code);
+            (profile.address, None)
+        } else {
+            let profile = match config::save_viewer_profile(&state.data_dir, &address, &shown) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    state.notice = Some(Notice::error(error));
+                    return;
+                }
+            };
+            state.field_mut(FieldId::Address).set_text(&profile.address);
+            state.field_mut(FieldId::Code).set_text(&profile.code);
+            (profile.address, Some(profile.code))
+        }
+    };
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -1691,12 +1729,13 @@ fn connect_viewer(state: &mut AppState) {
     let mut command = Command::new(exe);
     command
         .arg("view")
-        .arg(&profile.address)
-        .arg("--code")
-        .arg(&profile.code)
+        .arg(&address)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(code) = &code {
+        command.arg("--code").arg(code);
+    }
     if state.settings.software_decoder {
         command.arg("--software");
     }
@@ -2430,10 +2469,21 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
         dirty = true;
     }
     {
-        let mut live = state.desk.live.lock().unwrap_or_else(|e| e.into_inner());
-        if live.version != state.desk.seen_version {
-            state.desk.seen_version = live.version;
-            if let Some(notice) = live.notice.take() {
+        let (paired_code, notice, changed) = {
+            let mut live = state.desk.live.lock().unwrap_or_else(|e| e.into_inner());
+            if live.version != state.desk.seen_version {
+                state.desk.seen_version = live.version;
+                (live.paired_code.take(), live.notice.take(), true)
+            } else {
+                (None, None, false)
+            }
+        };
+        if changed {
+            if let Some(code) = paired_code {
+                state.field_mut(FieldId::DeskCode).set_text(&code);
+                state.field_mut(FieldId::Code).set_text(&code);
+            }
+            if let Some(notice) = notice {
                 state.notice = Some(notice);
             }
             dirty = true;
@@ -2453,6 +2503,16 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
             Some(0) | None => Notice::info("Viewer closed."),
             Some(other) => Notice::error(format!("Viewer ended with exit code {other}.")),
         });
+        // The viewer saves the pairing code received after a first-contact pairing; show it on
+        // the Connect page once the viewer closes.
+        let address = state.field(FieldId::Address).text().trim().to_string();
+        if let Ok(Some(profile)) = config::load_viewer_profile(&state.data_dir)
+            && profile.address.eq_ignore_ascii_case(&address)
+            && !profile.code.is_empty()
+            && state.field(FieldId::Code).text() != profile.code
+        {
+            state.field_mut(FieldId::Code).set_text(&profile.code);
+        }
         dirty = true;
     }
     if state

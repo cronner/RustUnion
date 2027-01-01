@@ -29,9 +29,7 @@ use crate::approval::{ApprovalCenter, ApprovalKind, ApprovalOutcome, drain_after
 use crate::config;
 use crate::discovery;
 use crate::input::{InputHandler, InputMode, InputTarget};
-use crate::pairing::{
-    confirmation_code, display_code, normalize_code, psk_from_code, psk_from_normalized,
-};
+use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::{
     Codec, FrameMeta, Liveness, MAX_TITLE_LEN, Message, StreamInfo, decode_message,
     encode_frame_chunks, encode_message,
@@ -519,7 +517,14 @@ fn run_host_loop(
             continue;
         }
         println!("Viewer connection from {peer}");
-        let mut conn = match SecureConnection::accept(stream, &psk) {
+        let accepted = if options.approval.is_some() {
+            // A PC that found this host on the network may pair without a code; its user sees
+            // the same confirmation code and this host's user approves or denies it below.
+            SecureConnection::accept_pairing(stream, &psk)
+        } else {
+            SecureConnection::accept(stream, &psk)
+        };
+        let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
                 eprintln!("Handshake from {peer} rejected: {e}");
@@ -546,16 +551,9 @@ fn run_host_loop(
             }
         };
         if let Some(center) = &options.approval {
-            let code = match confirmation_code() {
-                Ok(code) => code,
-                Err(e) => {
-                    let message = format!("could not create a confirmation code: {e}");
-                    eprintln!("{message}");
-                    emit(HostEvent::SessionError(message));
-                    emit(HostEvent::ViewerDisconnected);
-                    continue;
-                }
-            };
+            // Both PCs derived this code from the Noise handshake, so the viewer can verify
+            // that the approval it receives comes from this host.
+            let code = conn.confirmation_code().to_string();
             let request = match encode_message(&Message::ApproveCode { code: code.clone() }) {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -581,6 +579,31 @@ fn run_host_loop(
             let stop_ref = stop.as_deref().unwrap_or(&never_stop);
             match center.ask(ApprovalKind::Viewer, &viewer_name, &code, stop_ref) {
                 ApprovalOutcome::Approved => {
+                    if conn.pairing() {
+                        // First contact: give the viewer this host's pairing code so it can
+                        // reconnect later without another approval.
+                        match encode_message(&Message::Paired {
+                            code: code_display.clone(),
+                        }) {
+                            Ok(paired) => {
+                                if let Err(e) = conn.send(&paired) {
+                                    eprintln!("Could not send the pairing code to {peer}: {e}");
+                                    emit(HostEvent::SessionError(format!(
+                                        "a viewer from {peer} lost the connection after approval"
+                                    )));
+                                    emit(HostEvent::ViewerDisconnected);
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                let message = format!("protocol error: {e}");
+                                eprintln!("{message}");
+                                emit(HostEvent::SessionError(message));
+                                emit(HostEvent::ViewerDisconnected);
+                                continue;
+                            }
+                        }
+                    }
                     println!("Viewer \"{viewer_name}\" at {peer} was approved");
                 }
                 ApprovalOutcome::Denied => {

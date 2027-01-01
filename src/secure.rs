@@ -5,6 +5,7 @@
 //! the pre-shared key authenticates the handshake and every later frame is encrypted. There are
 //! no long-term keys and no forward secrecy beyond the ephemeral handshake keys.
 
+use crate::pairing::{confirmation_code_from_hash, pairing_psk};
 use snow::{Builder, HandshakeState, TransportState};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -159,6 +160,8 @@ fn handshake_io(context: &str, error: SecureError) -> SecureError {
 fn finish_stream(
     stream: TcpStream,
     transport: TransportState,
+    pairing: bool,
+    confirmation_code: String,
 ) -> Result<SecureConnection, SecureError> {
     stream.set_read_timeout(Some(STREAM_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
@@ -166,7 +169,25 @@ fn finish_stream(
         stream,
         transport,
         read_buf: Vec::new(),
+        pairing,
+        confirmation_code,
     })
+}
+
+/// Takes the handshake hash and code before the handshake becomes a transport state.
+fn finish_handshake(
+    stream: TcpStream,
+    handshake: HandshakeState,
+    pairing: bool,
+) -> Result<SecureConnection, SecureError> {
+    if !handshake.is_handshake_finished() {
+        return Err(SecureError::Handshake(
+            "handshake did not finish after two messages".into(),
+        ));
+    }
+    let confirmation_code = confirmation_code_from_hash(handshake.get_handshake_hash());
+    let transport = handshake.into_transport_mode().map_err(noise_error)?;
+    finish_stream(stream, transport, pairing, confirmation_code)
 }
 
 /// One side of an encrypted, authenticated stream connection.
@@ -174,6 +195,8 @@ pub struct SecureConnection {
     stream: TcpStream,
     transport: TransportState,
     read_buf: Vec<u8>,
+    pairing: bool,
+    confirmation_code: String,
 }
 
 impl std::fmt::Debug for SecureConnection {
@@ -185,9 +208,23 @@ impl std::fmt::Debug for SecureConnection {
 }
 
 impl SecureConnection {
-    /// Dials a host, runs the initiator half of the Noise handshake and switches to streaming
-    /// I/O timeouts.
-    pub fn connect(mut stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
+    /// Dials a host with the known pairing-code key, runs the initiator half of the Noise
+    /// handshake and switches to streaming I/O timeouts.
+    pub fn connect(stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
+        Self::connect_inner(stream, psk, false)
+    }
+
+    /// Dials a host for first contact without a pairing code. The host must approve the
+    /// connection, and both PCs show the same confirmation code for the user to compare.
+    pub fn connect_pairing(stream: TcpStream) -> Result<Self, SecureError> {
+        Self::connect_inner(stream, &pairing_psk(), true)
+    }
+
+    fn connect_inner(
+        mut stream: TcpStream,
+        psk: &[u8; 32],
+        pairing: bool,
+    ) -> Result<Self, SecureError> {
         configure_handshake(&stream)?;
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let mut handshake = handshake_state(psk, true)?;
@@ -205,41 +242,82 @@ impl SecureConnection {
                 "could not verify the host (wrong pairing code?): {e}"
             ))
         })?;
-        if !handshake.is_handshake_finished() {
-            return Err(SecureError::Handshake(
-                "handshake did not finish after two messages".into(),
-            ));
-        }
-        let transport = handshake.into_transport_mode().map_err(noise_error)?;
-        finish_stream(stream, transport)
+        finish_handshake(stream, handshake, pairing)
     }
 
-    /// Accepts the responder half of the Noise handshake on an accepted TCP stream.
-    pub fn accept(mut stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
-        configure_handshake(&stream)?;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    /// Accepts the responder half of the Noise handshake when the client knows the host's
+    /// pairing code.
+    pub fn accept(stream: TcpStream, psk: &[u8; 32]) -> Result<Self, SecureError> {
+        Self::accept_inner(stream, psk, false)
+    }
+
+    /// Accepts a first-contact client that used [`pairing_psk`], or a client that already knows
+    /// the host's pairing code (`host_psk`). The first handshake message is read once and tried
+    /// with both keys. The caller must still ask its user to approve a `pairing()` connection.
+    pub fn accept_pairing(stream: TcpStream, host_psk: &[u8; 32]) -> Result<Self, SecureError> {
+        let (stream, message, deadline) = Self::begin_accept(stream)?;
+        let mut payload = vec![0u8; MAX_NOISE_MESSAGE - TAG_LEN];
+        let mut pairing = false;
+        let mut handshake = handshake_state(host_psk, false)?;
+        if handshake.read_message(&message, &mut payload).is_err() {
+            handshake = handshake_state(&pairing_psk(), false)?;
+            handshake
+                .read_message(&message, &mut payload)
+                .map_err(|e| {
+                    SecureError::Handshake(format!("wrong pairing code or incompatible peer: {e}"))
+                })?;
+            pairing = true;
+        }
+        Self::finish_accept(stream, handshake, deadline, pairing)
+    }
+
+    fn accept_inner(stream: TcpStream, psk: &[u8; 32], pairing: bool) -> Result<Self, SecureError> {
+        let (stream, message, deadline) = Self::begin_accept(stream)?;
         let mut handshake = handshake_state(psk, false)?;
-        let message =
-            read_raw(&mut stream, deadline).map_err(|e| handshake_io("read handshake", e))?;
         let mut payload = vec![0u8; MAX_NOISE_MESSAGE - TAG_LEN];
         handshake
             .read_message(&message, &mut payload)
             .map_err(|e| {
                 SecureError::Handshake(format!("wrong pairing code or incompatible peer: {e}"))
             })?;
+        Self::finish_accept(stream, handshake, deadline, pairing)
+    }
+
+    fn begin_accept(stream: TcpStream) -> Result<(TcpStream, Vec<u8>, Instant), SecureError> {
+        configure_handshake(&stream)?;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut stream = stream;
+        let message =
+            read_raw(&mut stream, deadline).map_err(|e| handshake_io("read handshake", e))?;
+        Ok((stream, message, deadline))
+    }
+
+    fn finish_accept(
+        mut stream: TcpStream,
+        mut handshake: HandshakeState,
+        deadline: Instant,
+        pairing: bool,
+    ) -> Result<Self, SecureError> {
         let mut out = vec![0u8; MAX_NOISE_MESSAGE];
         let written = handshake
             .write_message(&[], &mut out)
             .map_err(noise_error)?;
         write_raw(&mut stream, &out[..written], deadline)
             .map_err(|e| handshake_io("send handshake reply", e))?;
-        if !handshake.is_handshake_finished() {
-            return Err(SecureError::Handshake(
-                "handshake did not finish after two messages".into(),
-            ));
-        }
-        let transport = handshake.into_transport_mode().map_err(noise_error)?;
-        finish_stream(stream, transport)
+        finish_handshake(stream, handshake, pairing)
+    }
+
+    /// True when the client connected for first contact with [`pairing_psk`] instead of a known
+    /// pairing code. The host must not accept such a connection without its user's approval.
+    pub fn pairing(&self) -> bool {
+        self.pairing
+    }
+
+    /// Six-digit code derived from the handshake hash. Both PCs show the same code while the
+    /// user on the host approves the connection; the client verifies the host's approval
+    /// message against it.
+    pub fn confirmation_code(&self) -> &str {
+        &self.confirmation_code
     }
 
     /// Encrypts and sends one plaintext message. Blocks for at most the write timeout.
@@ -428,6 +506,71 @@ mod tests {
         let server = thread::spawn(move || -> bool {
             let (stream, _) = listener.accept().unwrap();
             SecureConnection::accept(stream, &server_psk).is_err()
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let client = SecureConnection::connect(stream, &client_psk);
+        assert!(matches!(client, Err(SecureError::Handshake(_))));
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn first_contact_pairing_uses_pairing_psk_and_same_confirmation_code() {
+        let host_psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (code_tx, code_rx) = mpsc::channel();
+        let server = thread::spawn(move || -> Result<(), SecureError> {
+            let (stream, _) = listener.accept()?;
+            let mut conn = SecureConnection::accept_pairing(stream, &host_psk)?;
+            assert!(conn.pairing());
+            code_tx.send(conn.confirmation_code().to_string()).unwrap();
+            let got = recv_until(&mut conn, 1, Duration::from_secs(5));
+            assert_eq!(got, vec![b"hi".to_vec()]);
+            conn.send(b"ok")?;
+            Ok(())
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = SecureConnection::connect_pairing(stream).unwrap();
+        assert!(client.pairing());
+        let host_code = code_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(client.confirmation_code(), host_code);
+        client.send(b"hi").unwrap();
+        let reply = recv_until(&mut client, 1, Duration::from_secs(5));
+        assert_eq!(reply, vec![b"ok".to_vec()]);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn accept_pairing_still_accepts_a_known_pairing_code() {
+        let host_psk = psk_from_code(CODE_A).unwrap();
+        let client_psk = psk_from_code(CODE_A).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (code_tx, code_rx) = mpsc::channel();
+        let server = thread::spawn(move || -> Result<(), SecureError> {
+            let (stream, _) = listener.accept()?;
+            let conn = SecureConnection::accept_pairing(stream, &host_psk)?;
+            assert!(!conn.pairing());
+            code_tx.send(conn.confirmation_code().to_string()).unwrap();
+            Ok(())
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let client = SecureConnection::connect(stream, &client_psk).unwrap();
+        assert!(!client.pairing());
+        let host_code = code_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(client.confirmation_code(), host_code);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn accept_pairing_rejects_an_unknown_code() {
+        let host_psk = psk_from_code(CODE_A).unwrap();
+        let client_psk = psk_from_code(CODE_B).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || -> bool {
+            let (stream, _) = listener.accept().unwrap();
+            SecureConnection::accept_pairing(stream, &host_psk).is_err()
         });
         let stream = TcpStream::connect(addr).unwrap();
         let client = SecureConnection::connect(stream, &client_psk);

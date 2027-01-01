@@ -132,6 +132,14 @@ pub fn load_viewer_profile(dir: &Path) -> Result<Option<ViewerProfile>, String> 
             path.display()
         ));
     }
+    // An empty code means the PC has not paired with this host yet; it pairs on first contact
+    // and saves the code the host sends after the user there approves it.
+    if code.is_empty() {
+        return Ok(Some(ViewerProfile {
+            address,
+            code: String::new(),
+        }));
+    }
     let canonical = normalize_code(&code).map_err(|e| {
         format!(
             "saved pairing code in {} is invalid ({e}); pass --code to replace it",
@@ -166,8 +174,9 @@ pub fn save_viewer_profile(dir: &Path, address: &str, code: &str) -> Result<View
 /// Resolves the address and code from command line values and the saved profile.
 ///
 /// Both given: uses and saves them. Only the address given: reuses the saved code when the saved
-/// address is the same. Only the code given: reuses the saved address. Neither given: reloads the
-/// saved connection. Returns the profile and whether saved values were used.
+/// address is the same, otherwise returns the address with an empty code (first contact pairing).
+/// Only the code given: reuses the saved address. Neither given: reloads the saved connection.
+/// Returns the profile and whether a saved code or address was used.
 pub fn resolve_viewer_profile(
     dir: &Path,
     address: Option<&str>,
@@ -178,44 +187,45 @@ pub fn resolve_viewer_profile(
     } else {
         None
     };
-    let used_saved = address.is_none() || code.is_none();
-    let profile = match (address, code) {
-        (Some(address), Some(code)) => save_viewer_profile(dir, address, code)?,
+    match (address, code) {
+        (Some(address), Some(code)) => Ok((save_viewer_profile(dir, address, code)?, false)),
         (None, Some(code)) => {
             let Some(saved) = saved else {
                 return Err(
-                    "no saved view address; pass <HOST:PORT> the first time (for example view 192.168.1.20:4252 --code ...)"
+                    "no saved view address; pass <HOST:PORT> the first time (for example view 192.168.1.20:4252)"
                         .into(),
                 );
             };
-            save_viewer_profile(dir, &saved.address, code)?
+            Ok((save_viewer_profile(dir, &saved.address, code)?, true))
         }
         (Some(address), None) => {
-            let Some(saved) = saved else {
-                return Err(
-                    "no saved pairing code; pass --code <code> the first time (shown by the host)"
-                        .into(),
-                );
-            };
-            if !saved.address.eq_ignore_ascii_case(address.trim()) {
-                return Err(format!(
-                    "the saved pairing code belongs to {}, not {}; pass --code for the new host",
-                    saved.address,
-                    address.trim()
-                ));
+            let address = address.trim();
+            if !valid_address(address) {
+                return Err("the host address must not be empty or contain spaces".into());
             }
-            save_viewer_profile(dir, address, &saved.code)?
+            if let Some(saved) = &saved
+                && saved.address.eq_ignore_ascii_case(address)
+                && !saved.code.is_empty()
+            {
+                return Ok((saved.clone(), true));
+            }
+            // No saved code for this host: pair on first contact. The code the host sends
+            // after approval is saved by the viewer.
+            Ok((
+                ViewerProfile {
+                    address: address.to_string(),
+                    code: String::new(),
+                },
+                false,
+            ))
         }
         (None, None) => {
             let Some(saved) = saved else {
-                return Err(
-                    "no saved connection; pass <HOST:PORT> --code <code> the first time".into(),
-                );
+                return Err("no saved connection; pass <HOST:PORT> the first time".into());
             };
-            saved
+            Ok((saved, true))
         }
-    };
-    Ok((profile, used_saved))
+    }
 }
 
 #[cfg(test)]
@@ -308,10 +318,37 @@ mod tests {
         let reloaded = load_viewer_profile(&dir).unwrap().unwrap();
         assert_eq!(reloaded, profile);
 
-        // A different address without a code is rejected instead of using another host's code.
-        let error = resolve_viewer_profile(&dir, Some("192.168.1.99:4252"), None).unwrap_err();
-        assert!(error.contains("belongs to"), "{error}");
+        // A different address without a code pairs on first contact with an empty code and does
+        // not touch the saved profile.
+        let (profile, used_saved) =
+            resolve_viewer_profile(&dir, Some(" 192.168.1.99:4252 "), None).unwrap();
+        assert!(!used_saved);
+        assert_eq!(profile.address, "192.168.1.99:4252");
+        assert!(profile.code.is_empty());
+        let still_saved = load_viewer_profile(&dir).unwrap().unwrap();
+        assert_eq!(still_saved.address, "192.168.1.20:4252");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn saved_profile_without_a_code_pairs_on_first_contact() {
+        let dir = temp_dir("viewer-pairing");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(VIEWER_PROFILE_FILE),
+            "address=192.168.1.20:4252\ncode=\n",
+        )
+        .unwrap();
+        let saved = load_viewer_profile(&dir).unwrap().unwrap();
+        assert_eq!(saved.address, "192.168.1.20:4252");
+        assert!(saved.code.is_empty());
+        let (profile, used_saved) =
+            resolve_viewer_profile(&dir, Some("192.168.1.20:4252"), None).unwrap();
+        assert!(!used_saved);
+        assert!(profile.code.is_empty());
+        // An empty code still cannot be saved explicitly: only the host sends a real code.
+        assert!(save_viewer_profile(&dir, "192.168.1.20:4252", "").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

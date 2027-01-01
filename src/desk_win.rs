@@ -83,11 +83,9 @@ use crate::desk::{
 };
 use crate::displays;
 use crate::host::{self, HostOptions, SourceChoice};
-use crate::pairing::{
-    confirmation_code, display_code, normalize_code, psk_from_code, psk_from_normalized,
-};
+use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::Liveness;
-use crate::secure::SecureConnection;
+use crate::secure::{SecureConnection, SecureError};
 
 /// Callback that receives desk session events.
 pub type DeskCallback = Box<dyn Fn(DeskEvent) + Send>;
@@ -129,8 +127,8 @@ impl Default for DeskHostOptions {
 pub struct DeskClientOptions {
     /// Address of the sharing PC as `HOST` or `HOST:PORT` (default port 4260).
     pub address: String,
-    /// Pairing code of the sharing PC; `None` uses the saved viewer code, then the local host
-    /// code.
+    /// Pairing code of the sharing PC; `None` uses the saved viewer code for that host, or
+    /// pairs on first contact with an app host.
     pub code: Option<String>,
     /// Retry when the sharing PC is unreachable or disconnects.
     pub reconnect: bool,
@@ -1451,19 +1449,42 @@ fn resolve_host_code(requested: &Option<String>) -> Result<(String, [u8; 32]), S
     }
 }
 
-/// Resolve the client pairing code: explicit value, then the saved viewer code, then the saved
-/// host code.
-fn resolve_client_code(requested: &Option<String>) -> Result<(String, [u8; 32]), String> {
+/// Address saved to `viewer.txt` when a desk client receives a pairing code. A saved viewer
+/// address for the same host is kept (it may use another streaming port); otherwise the
+/// default streaming port is used, never the desk port.
+fn viewer_profile_address(host: &str) -> String {
+    if let Ok(Some(profile)) = config::load_viewer_profile(&config::data_dir())
+        && let Ok((saved_host, _)) = parse_desk_address(&profile.address)
+        && saved_host.eq_ignore_ascii_case(host)
+    {
+        return profile.address;
+    }
+    format_host_port(host, crate::protocol::DEFAULT_STREAM_PORT)
+}
+
+/// Resolve the client pairing code: an explicit value, or the saved viewer code when its host
+/// matches `host`. `None` means this PC has not paired with that host yet: connect for first
+/// contact pairing and save the code the sharing PC sends after approval.
+fn resolve_client_code(
+    requested: &Option<String>,
+    host: &str,
+) -> Result<Option<(String, [u8; 32])>, String> {
     if requested.is_some() {
-        return resolve_host_code(requested);
+        return resolve_host_code(requested).map(Some);
     }
     let dir = config::data_dir();
     if let Ok(Some(profile)) = config::load_viewer_profile(&dir)
+        && !profile.code.trim().is_empty()
+        && let Ok((saved_host, _)) = parse_desk_address(&profile.address)
+        && saved_host.eq_ignore_ascii_case(host)
         && let Ok(canonical) = normalize_code(&profile.code)
     {
-        return Ok((display_code(&canonical), psk_from_normalized(&canonical)));
+        return Ok(Some((
+            display_code(&canonical),
+            psk_from_normalized(&canonical),
+        )));
     }
-    resolve_host_code(&None)
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1595,7 +1616,14 @@ fn run_desk_host_with(
         };
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let mut conn = match SecureConnection::accept(stream, &psk) {
+        let accepted = if options.approval.is_some() {
+            // A PC that found this sharing PC on the network may pair without a code; both
+            // sides show the same confirmation code and the user here approves or denies it.
+            SecureConnection::accept_pairing(stream, &psk)
+        } else {
+            SecureConnection::accept(stream, &psk)
+        };
+        let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
                 eprintln!("A PC at {peer} failed the pairing handshake: {e}");
@@ -1630,27 +1658,36 @@ fn run_desk_host_with(
                     continue;
                 }
                 if let Some(center) = &options.approval {
-                    let code = match confirmation_code() {
-                        Ok(code) => code,
-                        Err(e) => {
-                            let message = format!("could not create a confirmation code: {e}");
-                            eprintln!("{message}");
-                            on_event(DeskEvent::Error(message));
-                            continue;
-                        }
-                    };
-                    if let Err(e) =
-                        send_desk(&mut conn, &DeskMessage::ApproveCode { code: code.clone() })
-                    {
+                    // Both PCs derived this code from the Noise handshake, so the client can
+                    // verify that the approval comes from the sharing PC it reached.
+                    let confirmation = conn.confirmation_code().to_string();
+                    if let Err(e) = send_desk(
+                        &mut conn,
+                        &DeskMessage::ApproveCode {
+                            code: confirmation.clone(),
+                        },
+                    ) {
                         eprintln!("Could not ask \"{name}\" for approval: {e}");
                         on_event(DeskEvent::Error(e));
                         continue;
                     }
                     println!(
-                        "Desk client \"{name}\" from {peer} asks to connect; confirmation code {code}"
+                        "Desk client \"{name}\" from {peer} asks to connect; confirmation code {confirmation}"
                     );
-                    match center.ask(ApprovalKind::Desk, &name, &code, &stop) {
+                    match center.ask(ApprovalKind::Desk, &name, &confirmation, &stop) {
                         ApprovalOutcome::Approved => {
+                            if conn.pairing() {
+                                // First contact: give the client this PC's pairing code so it
+                                // can reconnect later without another approval.
+                                if let Err(e) = send_desk(
+                                    &mut conn,
+                                    &DeskMessage::Paired { code: code.clone() },
+                                ) {
+                                    eprintln!("Could not send the pairing code to \"{name}\": {e}");
+                                    on_event(DeskEvent::Error(e));
+                                    continue;
+                                }
+                            }
                             println!("Desk client \"{name}\" from {peer} was approved");
                         }
                         ApprovalOutcome::Denied => {
@@ -2138,8 +2175,11 @@ pub fn run_desk_client_controlled(
     stop: Arc<AtomicBool>,
     on_event: DeskCallback,
 ) -> Result<(), String> {
-    let (code, psk) = resolve_client_code(&options.code)?;
     let (host, port) = parse_desk_address(&options.address)?;
+    // A typed --code that the sharing PC refuses is reported; a saved or empty code falls back
+    // to first-contact pairing.
+    let allow_pairing_fallback = options.code.is_none();
+    let mut code = resolve_client_code(&options.code, &host)?;
     let client_name = options
         .name
         .as_deref()
@@ -2156,8 +2196,8 @@ pub fn run_desk_client_controlled(
         match run_client_once(
             &host,
             port,
-            &code,
-            &psk,
+            &mut code,
+            allow_pairing_fallback,
             &client_name,
             &stop,
             &mut was_connected,
@@ -2217,19 +2257,46 @@ pub fn run_desk_client_controlled(
 fn run_client_once(
     host: &str,
     port: u16,
-    code: &str,
-    psk: &[u8; 32],
+    code: &mut Option<(String, [u8; 32])>,
+    allow_pairing_fallback: bool,
     client_name: &str,
     stop: &Arc<AtomicBool>,
     was_connected: &mut bool,
     emit: &DeskCallback,
 ) -> Result<ClientOnce, String> {
+    let address_text = format_host_port(host, port);
     let socket = to_socket_addr(host, port)?;
-    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(4))
-        .map_err(|e| format!("could not connect to {}: {e}", format_host_port(host, port)))?;
-    let _ = stream.set_nodelay(true);
-    let mut conn = SecureConnection::connect(stream, psk)
-        .map_err(|e| format!("pairing handshake failed (wrong pairing code?): {e}"))?;
+    let connect_stream = || -> Result<TcpStream, String> {
+        let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(4))
+            .map_err(|e| format!("could not connect to {address_text}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    };
+    let stream = connect_stream()?;
+    let mut conn = match code.as_ref() {
+        Some((_, psk)) => match SecureConnection::connect(stream, psk) {
+            Ok(conn) => conn,
+            Err(SecureError::Handshake(reason)) if allow_pairing_fallback => {
+                // The sharing PC may not know this saved code any more (for example after a
+                // new host code). Pair on first contact on a fresh connection instead.
+                println!(
+                    "Saved pairing code was not accepted ({reason}); pairing on first contact..."
+                );
+                let stream = connect_stream()?;
+                SecureConnection::connect_pairing(stream)
+                    .map_err(|e| format!("pairing handshake failed: {e}"))?
+            }
+            Err(e) => {
+                return Err(format!(
+                    "pairing handshake failed (wrong pairing code?): {e}"
+                ));
+            }
+        },
+        None => SecureConnection::connect_pairing(stream)
+            .map_err(|e| format!("pairing handshake failed: {e}"))?,
+    };
+    let pairing = conn.pairing();
+    let expected_confirmation = conn.confirmation_code().to_string();
     send_desk(
         &mut conn,
         &DeskMessage::Hello {
@@ -2241,6 +2308,7 @@ fn run_client_once(
     // The sharing PC answers with an approval code (and waits for its user) or directly with
     // Welcome when approval is off. The 8-second limit only runs until that first answer.
     let mut waiting_approval = false;
+    let mut paired_received = false;
     let (server_name, server_edge) = loop {
         if stop.load(Ordering::Acquire) {
             return Ok(ClientOnce::Stopped);
@@ -2254,9 +2322,48 @@ fn run_client_once(
                     if waiting_approval {
                         return Err("the sharing PC sent two approval codes".into());
                     }
+                    // Both PCs derive this code from the encrypted handshake. A different code
+                    // means the approval did not come from the sharing PC this PC reached.
+                    if code != expected_confirmation {
+                        return Err(format!(
+                            "confirmation code mismatch: this PC expected {expected_confirmation}, the sharing PC sent {code}; update RustUnion on both PCs to the same version"
+                        ));
+                    }
                     waiting_approval = true;
                     println!("Waiting for approval on {host}. Confirmation code: {code}");
                     emit(DeskEvent::ApprovalCode { code });
+                }
+                DeskMessage::Paired { code: host_code } => {
+                    if !waiting_approval || !pairing || paired_received {
+                        return Err(
+                            "the sharing PC sent a pairing code when no pairing was in progress"
+                                .into(),
+                        );
+                    }
+                    paired_received = true;
+                    let profile_address = viewer_profile_address(host);
+                    let saved = config::save_viewer_profile(
+                        &config::data_dir(),
+                        &profile_address,
+                        &host_code,
+                    );
+                    let shown = match saved {
+                        Ok(profile) => {
+                            println!(
+                                "Paired with {address_text}. Saved pairing code: {}",
+                                profile.code
+                            );
+                            profile.code
+                        }
+                        Err(e) => {
+                            println!("Could not save the pairing code for {address_text}: {e}");
+                            host_code
+                        }
+                    };
+                    if let Ok(psk) = psk_from_code(&shown) {
+                        *code = Some((shown.clone(), psk));
+                        emit(DeskEvent::Paired { code: shown });
+                    }
                 }
                 DeskMessage::ApprovalDenied => {
                     println!("The sharing PC declined the connection.");
@@ -2272,6 +2379,12 @@ fn run_client_once(
                             "the sharing PC uses desk protocol {version}; this RustUnion uses {DESK_PROTOCOL_VERSION}"
                         ));
                     }
+                    if pairing && !paired_received {
+                        return Err(
+                            "the sharing PC approved the connection without sending its pairing code"
+                                .into(),
+                        );
+                    }
                     break (name, edge);
                 }
                 other => {
@@ -2284,7 +2397,6 @@ fn run_client_once(
             Err(e) => return Err(format!("desk link lost during greeting: {e}")),
         }
     };
-    let address_text = format_host_port(host, port);
     println!(
         "Connected to \"{server_name}\" ({address_text}); it sits at this PC's {} edge.",
         server_edge.opposite().name()
@@ -2295,11 +2407,12 @@ fn run_client_once(
         peer: address_text,
     });
     let barrier = server_edge.opposite();
+    let session_code = code.as_ref().map(|(display, _)| display.clone());
     let result = run_client_session(
         &mut conn,
         host,
         barrier,
-        code,
+        session_code.as_deref(),
         &SystemClipboard,
         stop,
         emit.as_ref(),
@@ -2359,19 +2472,18 @@ impl Drop for ViewerChild {
 fn spawn_viewer(
     host: &str,
     port: u16,
-    code: &str,
+    code: Option<&str>,
     placement: Option<(i32, i32, u32, u32)>,
     title: &str,
 ) -> Result<ViewerChild, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find the RustUnion program: {e}"))?;
     let mut command = ProcessCommand::new(exe);
-    command
-        .arg("view")
-        .arg(format_host_port(host, port))
-        .arg("--code")
-        .arg(code)
-        .arg("--no-reconnect");
+    command.arg("view").arg(format_host_port(host, port));
+    if let Some(code) = code {
+        command.arg("--code").arg(code);
+    }
+    command.arg("--no-reconnect");
     if let Some((x, y, width, height)) = placement {
         command.arg("--position").arg(format!("{x},{y}"));
         command.arg("--size").arg(format!("{width}x{height}"));
@@ -2396,7 +2508,7 @@ fn run_client_session(
     conn: &mut SecureConnection,
     host: &str,
     barrier: Edge,
-    code: &str,
+    code: Option<&str>,
     clipboard_io: &dyn ClipboardIo,
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
@@ -2473,7 +2585,19 @@ fn run_client_session(
                             let cursor = cursor_position();
                             let placement =
                                 viewer_placement(&displays_now, barrier, width, height, cursor);
-                            match spawn_viewer(host, stream_port, code, placement, &title) {
+                            let Some(viewer_code) = code else {
+                                let message = "Window handoff needs the pairing code; connect with the code once.";
+                                eprintln!("{message}");
+                                emit(DeskEvent::Error(message.into()));
+                                continue;
+                            };
+                            match spawn_viewer(
+                                host,
+                                stream_port,
+                                Some(viewer_code),
+                                placement,
+                                &title,
+                            ) {
                                 Ok(child) => {
                                     println!("Handed-off window \"{title}\" opened");
                                     emit(DeskEvent::WindowReceived {
@@ -3019,6 +3143,111 @@ mod tests {
         )));
     }
 
+    /// A PC without a saved code pairs on first contact: both sides share the confirmation code
+    /// from the handshake, and after approval the host sends its pairing code before Welcome.
+    #[test]
+    fn loopback_first_contact_pairing_receives_host_code() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        let port = free_port().expect("free port");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let approval = Arc::new(ApprovalCenter::new());
+        let host_events = Arc::clone(&events);
+        let host_stop = Arc::clone(&stop);
+        let host_approval = Arc::clone(&approval);
+        let fake_clip = Arc::new(FakeClipboard::default());
+        let host_clip = Arc::clone(&fake_clip);
+        let host_thread = thread::spawn(move || {
+            run_desk_host_with(
+                DeskHostOptions {
+                    bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    edge: Edge::Right,
+                    code: Some(CODE.into()),
+                    name: Some("Test PC".into()),
+                    approval: Some(host_approval),
+                },
+                host_stop,
+                Box::new(move |event| {
+                    host_events.lock().unwrap().push(event);
+                }),
+                host_clip.as_ref(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Listening { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not start listening");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stream = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .expect("connect");
+        let mut conn = SecureConnection::connect_pairing(stream).expect("pairing handshake");
+        assert!(conn.pairing());
+        let expected = conn.confirmation_code().to_string();
+        send_desk(
+            &mut conn,
+            &DeskMessage::Hello {
+                version: DESK_PROTOCOL_VERSION,
+                name: "New-PC".into(),
+            },
+        )
+        .expect("send hello");
+        let recv = |conn: &mut SecureConnection| -> DeskMessage {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match conn.poll_recv().expect("poll") {
+                    Some(bytes) => break DeskMessage::decode(&bytes).expect("decode"),
+                    None => {
+                        assert!(Instant::now() < until, "no message arrived");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        let DeskMessage::ApproveCode { code } = recv(&mut conn) else {
+            panic!("expected ApproveCode first");
+        };
+        assert_eq!(code, expected);
+        let pending = loop {
+            if let Some(pending) = approval.pending() {
+                break pending;
+            }
+            assert!(Instant::now() < deadline, "no approval prompt appeared");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(pending.code, expected);
+        assert!(approval.answer(pending.id, true));
+        assert_eq!(recv(&mut conn), DeskMessage::Paired { code: CODE.into() });
+        assert_eq!(
+            recv(&mut conn),
+            DeskMessage::Welcome {
+                version: DESK_PROTOCOL_VERSION,
+                edge: Edge::Right,
+                name: "Test PC".into(),
+            }
+        );
+        send_desk(&mut conn, &DeskMessage::Leave).expect("leave");
+        stop.store(true, Ordering::Release);
+        drop(conn);
+        let result = host_thread.join().expect("host thread");
+        assert!(result.is_ok(), "host failed: {result:?}");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DeskEvent::Connected { name, .. } if name == "New-PC"
+        )));
+    }
+
     /// Simulated clipboard for one "PC" in clipboard sync tests; never touches the real one.
     #[derive(Default)]
     struct FakeClipboard {
@@ -3130,5 +3359,12 @@ mod tests {
         assert!(!a.apply_remote("tabt"));
         a_clip.set_busy(false);
         assert_eq!(a.poll(tick(13)), None);
+    }
+
+    #[test]
+    fn paired_desk_client_saves_a_streaming_address_not_the_desk_port() {
+        let address = viewer_profile_address("192.0.2.55");
+        assert_eq!(address, "192.0.2.55:4252");
+        assert!(!address.ends_with(":4260"));
     }
 }

@@ -8,7 +8,7 @@ separate parts that run on their own and can be used at the same time. Everythin
 `rustunion.exe`: capture, H.264 encoding and decoding, encryption, pairing, the viewer
 window, input injection, the app window and Windows autostart.
 
-> **Status:** 2027.1.0. The 2026.12.4 base was verified on one Windows 11 PC over loopback
+> **Status:** 2027.1.1. The 2026.12.4 base was verified on one Windows 11 PC over loopback
 > and on two real Windows 11 PCs on one LAN (remote desktop + mouse & keyboard link at the
 > same time, app **Find** for the desk host, stop independence and viewer reconnect). In the
 > user's 2026.12.4 test, physical edge crossing between two PCs worked but the pointer was
@@ -33,6 +33,12 @@ window, input injection, the app window and Windows autostart.
 > prompt, the screen layout drag and the new window-click handling have not yet been tried on
 > two real PCs.
 >
+> Changes in 2027.1.1 (first-contact pairing: leave the pairing code empty, both PCs show the
+> same code derived from the encrypted handshake, and after **Approve** on the sharing PC its
+> pairing code is sent to the other PC and saved (shown on **Connect** when the viewer closes);
+> stream protocol version 4 and desk protocol version 5) are unit-tested; the two-PC flow has
+> not been tried yet.
+>
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
 > each later release in the same month (for example `2026.12.0`, then `2026.12.1`;
@@ -47,9 +53,11 @@ window, input injection, the app window and Windows autostart.
     source list, see the pairing code and LAN address with copy buttons and **New code**,
     and watch the host status (waiting, viewer connected, streaming).
   - **Connect** — enter the host address and pairing code (or click **Find** to locate a host
-    on your local network) and open the viewer; full-screen toggle and built-in tips. The
-    sharing PC must approve the connection when the code it shows matches the code in the
-    viewer's title bar.
+    on your local network) and open the viewer; full-screen toggle and built-in tips. On the
+    first connection leave the pairing code empty: both PCs show the same six-digit code,
+    and after **Approve** on the sharing PC it sends its pairing code and the connecting PC
+    saves it. The sharing PC must approve the connection when the code it shows matches the
+    code in the viewer's title bar.
   - **Displays** — your real Windows screen arrangement drawn to scale; click a display tile
     to choose what to share and start or stop sharing from there.
   - **Share input** — share this PC's mouse, keyboard and copied text: drag the **Other PC**
@@ -58,9 +66,10 @@ window, input injection, the app window and Windows autostart.
     see the desk status and pairing code with **New code**, and switch **Allow another PC on
     the network**.
   - **Use input** — use another PC's mouse, keyboard and copied text and get windows sent
-    over: address field with **Find**, pairing code field and **Connect** / **Stop**. While
-    it waits for approval the status line shows the code; the sharing PC approves the
-    connection when the codes match.
+    over: address field with **Find**, pairing code field (leave it empty on the first
+    connection) and **Connect** / **Stop**. While it waits for approval the status line
+    shows the code; the sharing PC approves the connection when the codes match, and the
+    connecting PC saves the pairing code it receives.
   - **Settings** — two tabs: **Remote desktop** (port, Allow other PCs, Remote control, Show
     cursor, Software encoder, **Start with Windows** with the sign-in summary and pairing
     code, frame rate 15/24/30/60, bitrate 2–32 Mbit/s, maximum size 720p to 4K, and viewer
@@ -85,15 +94,19 @@ window, input injection, the app window and Windows autostart.
   lines and do not stop each other. Share the screen and share input, or share the screen
   and use another PC's input, at the same time. One mouse & keyboard task runs at a time on
   a PC; the other mouse & keyboard page says to stop the running task first.
-- **Approve each connection with a matching code:** after **Connect** or **Use input →
-  Connect** the sharing PC shows a prompt with the other PC's name and a six-digit code (for
-  example `482 913`), and the connecting PC shows the same code (in the viewer window's
-  title bar for **Connect**, in the **Use input** status line for mouse & keyboard). Click
-  **Approve** on the sharing PC when the codes match; **Deny** or `Esc` rejects the
-  connection and the connecting PC stops instead of retrying. The prompt opens over any
-  page and brings the app window forward, also from the notification area. The pairing code
-  is still required for the encrypted handshake. The command-line `host` and `desk share`
-  accept connections without asking.
+- **Approve each connection with a matching code, without typing the pairing code:** on
+  the first connection between two PCs, leave the pairing code field empty (on **Connect** or
+  **Use input**). Both PCs derive the same six-digit code (for example `482 913`) from the
+  encrypted handshake: the sharing PC shows it in a prompt with the other PC's name, and the
+  connecting PC shows it in the viewer window's title bar (or the **Use input** status line).
+  Click **Approve** on the sharing PC when the codes match; **Deny** or `Esc` rejects the
+  connection and the connecting PC stops instead of retrying. After **Approve**, the sharing
+  PC sends its pairing code over the encrypted link and the connecting PC saves it, so later
+  connections and window handoff need no code. A code shown on the connecting PC that does
+  not match the sharing PC fails with a request to update RustUnion on both PCs. The prompt
+  opens over any page and brings the app window forward, also from the notification area.
+  Typing a pairing code still works, and the command-line `host` and `desk share` accept
+  only a PC that already has the pairing code (no approval prompt).
 - **Mouse & keyboard sharing (desk mode, software KVM):** the PC with the physical mouse and
   keyboard (**Share input**) listens on TCP port 4260 (encrypted with the same Noise handshake
   and pairing code). Move the pointer out
@@ -116,7 +129,8 @@ window, input injection, the app window and Windows autostart.
   sharing). **Find** on the Connect and Use input pages fills in the found PC's address;
   `rustunion discover` lists every RustUnion PC on the local network with its address, and
   `desk connect` and `view` work without an address when exactly one answers. Replies never
-  contain the pairing code, and every connection still needs it.
+  contain the pairing code; a PC without the code pairs on first contact after **Approve**
+  on the sharing PC.
 - **Stream a display or a window** from Windows Graphics Capture, encoded to H.264 through
   Media Foundation (`kessel-video`; hardware encoder preferred, `--software` fallback).
 - **View and control** from another PC with a `winit` + `softbuffer` viewer window: scaled
@@ -127,8 +141,9 @@ window, input injection, the app window and Windows autostart.
   go in one `SendInput` call, so it also works when another window covers it there.
 - **Encrypted connection:** Noise `NNpsk0_25519_ChaChaPoly_BLAKE2s` over TCP (default port
   4252), authenticated by an 80-bit pairing code (16 characters; older 24-character codes
-  are accepted too). The host keeps its code in `host-code.txt` and the viewer remembers
-  the last address and code.
+  are accepted too) or by first-contact pairing with the fixed pairing key and an approval
+  prompt on the sharing PC. The host keeps its code in `host-code.txt`; the viewer saves the
+  last address and the code it paired or connected with.
 - **Reconnects on its own:** when the host is off or the connection drops, the viewer keeps
   the last frame dimmed, shows the retry state in the title bar and reconnects with backoff.
 - **Safe input release:** held keys and buttons are released when the viewer loses focus, the
@@ -150,7 +165,7 @@ window, input injection, the app window and Windows autostart.
 
 ## Download and install
 
-1. Download `rustunion-2027.1.0-windows-x64-setup.exe` from the
+1. Download `rustunion-2027.1.1-windows-x64-setup.exe` from the
    [latest release](https://github.com/cronner/RustUnion/releases/latest) and run it. The
    installer is per-user and needs no administrator rights. It installs to
    `%LOCALAPPDATA%\Programs\RustUnion`, creates a Start menu shortcut and offers an optional
@@ -176,15 +191,17 @@ window, input injection, the app window and Windows autostart.
    display on **Displays** and click **Share this display**). The status card shows the
    address and the pairing code; copy them with the buttons next to each field.
 3. On the other PC, open **Connect**, click **Find** to fill in a host on your local network
-   (or type the address), enter the pairing code, and click **Connect**. The viewer opens in
-   its own window with the approval code in its title bar; on the sharing PC, click
-   **Approve** when the code in the prompt matches. The viewer reconnects by itself if the
-   connection drops.
+   (or type the address), leave the pairing code empty on the first connection (or type the
+   saved code), and click **Connect**. The viewer opens in its own window with the
+   confirmation code in its title bar; on the sharing PC, click **Approve** when the code in
+   the prompt matches. The pairing code is sent to the connecting PC and saved. The viewer
+   reconnects by itself if the connection drops.
 4. For mouse & keyboard sharing, open **Share input** on the PC with the physical mouse and
    keyboard, choose the edge where the other PC sits and click **Share**. On the other PC,
-   open **Use input**, click **Find**, enter the pairing code and click **Connect**. When the
-   sharing PC shows the prompt with the same code as the Use input page, click **Approve**.
-   Remote desktop sharing and viewing keep running on both PCs at the same time.
+   open **Use input**, click **Find**, leave the pairing code empty on the first connection
+   (or type the saved code) and click **Connect**. When the sharing PC shows the prompt with
+   the same code as the Use input page, click **Approve**. Remote desktop sharing and viewing
+   keep running on both PCs at the same time.
 
 ### Try it on one PC (loopback, command line)
 
@@ -250,7 +267,8 @@ disconnect instead of retrying.
 Both PCs need TCP port 4260 open on private networks, and for window handoff the sharing PC
 must allow `rustunion.exe` (it opens a temporary stream port). For discovery allow UDP 4260
 (desk sharing) and UDP 4252 (streaming host) on private networks on the sharing PC. Without
-`--code` the client uses its saved `viewer.txt` code, then its own `host-code.txt`. Without
+`--code` a connecting PC uses its saved `viewer.txt` code for that host; with no saved code
+(for example for a desk host on port 4260) it pairs on first contact with an app host. Without
 `--bind 0.0.0.0` (command line) or **Allow another PC on the network** (on **Share input** or
 **Settings → Mouse & keyboard**) mouse & keyboard sharing only listens on loopback and does
 not answer discovery; **Allow other PCs** belongs to the remote desktop host and does not
@@ -329,7 +347,7 @@ cargo build --release
 
 To build the installer, install Inno Setup 6.3 or newer and run `ISCC.exe installer\rustunion.iss`
 from the repository root after the release build. It writes
-`dist\rustunion-2027.1.0-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.1-windows-x64-setup.exe`.
 
 Checks used for changes:
 
@@ -368,8 +386,9 @@ and discovery checks), unless a bullet says it was run on two real PCs:
   because another RustUnion instance was already running and the project rules forbid real
   desktop interaction; the app window was not inspected visually for this change. Real
   two-PC checks are still open.
-- `cargo test` — 151 unit tests: pairing (including six-digit confirmation codes), protocol
-  (including `ConnectRequest`, `ApproveCode` and `ApprovalDenied`), chunking, Noise handshake over loopback
+- `cargo test` — 162 unit tests: pairing (including six-digit confirmation codes from the
+  handshake hash and first-contact pairing), protocol (including `ConnectRequest`,
+  `ApproveCode`, `ApprovalDenied` and `Paired`), chunking, Noise handshake over loopback
   TCP, snapshot writing, retry timing, viewer titles/shortcuts, input queue, scan-code
   mapping, pointer clamping, window activation before remote clicks (including the Alt-tap
   input builder), batched pointer move + button/wheel input builders, record mode, autostart

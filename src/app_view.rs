@@ -1863,7 +1863,7 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
         l,
         FieldId::Code,
         code_field_rect(l),
-        "ABCD-EFGH-IJKL-MNOP",
+        "Empty when pairing first time",
         false,
     );
 
@@ -1935,7 +1935,7 @@ fn paint_connect(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "Start RustUnion on the other PC and click Find to locate it on your network. Then enter the pairing code from its Share page.",
+        "Start RustUnion on the other PC and click Find to locate it on your network. If the PCs are not paired yet, leave the code empty: both show the same code, then click Approve on the other PC.",
         12,
         400,
         SEGOE,
@@ -2337,7 +2337,7 @@ fn paint_use_input(hdc: HDC, state: &AppState, l: Layout) {
         l,
         FieldId::DeskCode,
         desk_code_field_rect(l),
-        "Saved code",
+        "Empty when pairing first time",
         false,
     );
     let connect_button = desk_connect_button_rect(l);

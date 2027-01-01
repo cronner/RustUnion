@@ -401,7 +401,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 Err(error) => return Err(error),
             };
-            if used_saved {
+            if used_saved && !profile.code.is_empty() {
                 println!(
                     "Using saved connection to {} ({}).",
                     profile.address,
@@ -410,6 +410,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         "saved address"
                     }
+                );
+            } else if profile.code.is_empty() {
+                println!(
+                    "No pairing code for {}. Both PCs show a code; approve the connection on the other PC when the codes match.",
+                    profile.address
                 );
             }
             let reconnect = if args.no_reconnect {
@@ -435,6 +440,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 fullscreen: args.fullscreen,
                 position: args.position,
                 size: args.size,
+                // A typed --code that the host refuses is reported; a saved or empty code falls
+                // back to first-contact pairing.
+                allow_pairing_fallback: args.code.is_none(),
             };
             viewer::run_viewer(options)
         }
