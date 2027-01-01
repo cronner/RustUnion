@@ -323,7 +323,12 @@ cargo build --release
   last. The app's `ScanUi` runs one search thread at a time (150 ms timer poll joins it);
   fresh results for the same kind are reused and **Find** steps through them. `find_decision`
   (pure, unit-tested) decides scan versus step; a finished search does not overwrite an
-  address typed while it ran (`field_before`). `view` falls back to discovery only when
+  address typed while it ran (`field_before`). When **Find** filled in the address and
+  exactly one PC was found, `auto_connect_after_find` clears the leftover code field and
+  starts the desk client (`start_desk_client`) or the viewer (`connect_viewer`) at once
+  (empty code = saved viewer code for that host or first-contact pairing, never a typed
+  code); with several results **Find** only steps and **Connect** starts. `view` falls back
+  to discovery only when
   `viewer.txt` is absent (`Ok(None)`); a corrupt or incomplete profile keeps its error.
 - **Clipboard sync (desk mode):** `DeskMessage::Clipboard { text }` (protocol version 2, tag
   9, 1..=65 000 bytes UTF-8, no NUL, allowed above the 1024-byte limit of other messages)

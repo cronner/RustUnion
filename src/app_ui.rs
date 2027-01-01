@@ -1516,7 +1516,9 @@ fn find_pc(state: &mut AppState, kind: ServiceKind) {
         FindDecision::Step(next) => {
             state.scan.next = next;
             // The user asked for the next found PC, so replace whatever is in the field.
-            fill_from_found(state, kind, next, false);
+            if fill_from_found(state, kind, next, false) {
+                auto_connect_after_find(state, kind);
+            }
         }
         FindDecision::Scan => {
             let field_before = state.field(address_field_for(kind)).text();
@@ -1589,16 +1591,22 @@ fn kept_edit_notice(found: &Found) -> String {
 }
 
 /// Put a found PC's address into the matching address field and tell the user what was filled in.
-/// With `keep_typed`, an address typed while the search ran is kept instead.
-fn fill_from_found(state: &mut AppState, kind: ServiceKind, index: usize, keep_typed: bool) {
+/// With `keep_typed`, an address typed while the search ran is kept instead. Returns true when
+/// the address was filled in.
+fn fill_from_found(
+    state: &mut AppState,
+    kind: ServiceKind,
+    index: usize,
+    keep_typed: bool,
+) -> bool {
     let Some(found) = state.scan.found.get(index).cloned() else {
-        return;
+        return false;
     };
     let field = address_field_for(kind);
     let current = state.field(field).text();
     if keep_typed && !current.trim().is_empty() && current != state.scan.field_before {
         state.notice = Some(Notice::info(kept_edit_notice(&found)));
-        return;
+        return false;
     }
     state.field_mut(field).set_text(&found.address());
     state.notice = Some(Notice::info(found_notice(
@@ -1606,6 +1614,47 @@ fn fill_from_found(state: &mut AppState, kind: ServiceKind, index: usize, keep_t
         index,
         state.scan.found.len(),
     )));
+    true
+}
+
+/// When **Find** found exactly one PC, start connecting at once, so the user only clicks
+/// **Approve** on the other PC when the two codes match. With several PCs found, **Find** steps
+/// through the list first and the user clicks **Connect**. A cleared code field makes the
+/// client use the saved code for that host, or pair on first contact when there is none.
+fn auto_connect_allowed(found_count: usize, busy: bool, address_empty: bool) -> bool {
+    found_count == 1 && !busy && !address_empty
+}
+
+fn auto_connect_after_find(state: &mut AppState, kind: ServiceKind) {
+    let address_field = address_field_for(kind);
+    let busy = match kind {
+        ServiceKind::Desk => state.desk.handle.is_some(),
+        ServiceKind::Stream => state.viewer_handle.is_some(),
+    };
+    if !auto_connect_allowed(
+        state.scan.found.len(),
+        busy,
+        state.field(address_field).text().trim().is_empty(),
+    ) {
+        return;
+    }
+    let previous = state.notice.take().map(|notice| notice.text);
+    match kind {
+        ServiceKind::Desk => {
+            state.field_mut(FieldId::DeskCode).set_text("");
+            start_desk_client(state);
+        }
+        ServiceKind::Stream => {
+            state.field_mut(FieldId::Code).set_text("");
+            connect_viewer(state);
+        }
+    }
+    if let Some(previous) = previous
+        && state.notice.as_ref().is_some_and(|notice| !notice.is_error)
+        && let Some(notice) = state.notice.take()
+    {
+        state.notice = Some(Notice::info(format!("{previous} {}", notice.text)));
+    }
 }
 
 fn no_pc_message(kind: ServiceKind) -> &'static str {
@@ -2532,7 +2581,11 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
                     Some(kind) if state.scan.found.is_empty() => {
                         state.notice = Some(Notice::error(no_pc_message(kind)));
                     }
-                    Some(kind) => fill_from_found(state, kind, 0, true),
+                    Some(kind) => {
+                        if fill_from_found(state, kind, 0, true) {
+                            auto_connect_after_find(state, kind);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -4343,5 +4396,38 @@ mod tests {
         fill_from_found(&mut state, ServiceKind::Stream, 0, true);
         let notice = &state.notice.as_ref().unwrap().text;
         assert!(notice.contains("\"Very-Long-Computer-Na...\""), "{notice}");
+    }
+
+    #[test]
+    fn find_auto_connects_only_one_free_pc() {
+        assert!(auto_connect_allowed(1, false, false));
+        assert!(!auto_connect_allowed(0, false, false));
+        assert!(!auto_connect_allowed(2, false, false));
+        assert!(!auto_connect_allowed(1, true, false));
+        assert!(!auto_connect_allowed(1, false, true));
+
+        // Several found PCs stay on the Find list: no connection starts and a code in the
+        // field is left alone.
+        let mut state = test_state();
+        state.scan.kind = Some(ServiceKind::Desk);
+        state.scan.found = vec![
+            found_pc(
+                "A",
+                [192, 168, 1, 20],
+                Service::Desk { edge: Edge::Right },
+                4260,
+            ),
+            found_pc(
+                "B",
+                [192, 168, 1, 21],
+                Service::Desk { edge: Edge::Left },
+                4260,
+            ),
+        ];
+        fill_from_found(&mut state, ServiceKind::Desk, 0, false);
+        state.field_mut(FieldId::DeskCode).set_text("typed-code");
+        auto_connect_after_find(&mut state, ServiceKind::Desk);
+        assert!(state.desk.handle.is_none());
+        assert_eq!(state.field(FieldId::DeskCode).text(), "typed-code");
     }
 }

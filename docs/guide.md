@@ -209,9 +209,12 @@ A PC that shares does not have to be looked up by IP address:
 - **App.** The **Connect** page (remote desktop) has a **Find** button next to the host
   address, and the **Use input** page (mouse & keyboard) has one next to the address field.
   **Find** searches for 1.5 seconds in the background and fills in the address of the found
-  PC. With one PC found, the search happens again after 15 seconds; with several PCs, the
-  first press fills in the first PC (other PCs before this PC, then by name) and further
-  presses within 15 seconds step through the list without searching again. The footer shows
+  PC. When exactly one PC answers, **Find** also starts connecting at once (on **Connect**
+  the viewer opens, on **Use input** the status line shows the code to compare). With
+  several PCs, the first press fills in the first PC (other PCs before this PC, then by
+  name) without connecting, further presses within 15 seconds step through the list without
+  searching again, and **Connect** starts the connection to the shown PC. With one PC
+  found, the search happens again after 15 seconds. The footer shows
   the PC name, address and (for desk sharing) the edge, for example
   `Found "TestDesk" at 192.168.1.20:4260 (edge right).`, or an error that says what to
   check when nothing answers. If you type an address while a search runs, the finished search
@@ -244,7 +247,7 @@ A PC that shares does not have to be looked up by IP address:
 
 ## Install on Windows
 
-Download `rustunion-2027.1.1-windows-x64-setup.exe` from the GitHub releases page and run
+Download `rustunion-2027.1.2-windows-x64-setup.exe` from the GitHub releases page and run
 it as a normal user. The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\RustUnion`. It creates a Start menu shortcut and offers two
 unchecked options: a desktop shortcut and **Start RustUnion with Windows in the notification
@@ -257,9 +260,9 @@ The installer is not code-signed, so Windows SmartScreen may show a warning; cho
 **More info → Run anyway**. To install without the wizard:
 
 ```sh
-.\rustunion-2027.1.1-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\rustunion-2027.1.2-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # Also turn on Start with Windows:
-.\rustunion-2027.1.1-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
+.\rustunion-2027.1.2-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
 ```
 
 Uninstall **RustUnion** from Windows Settings → Apps (or run `unins000.exe` in the install
@@ -294,7 +297,7 @@ ISCC.exe installer\rustunion.iss
 ```
 
 It reads `target\release\rustunion.exe` and writes
-`dist\rustunion-2027.1.1-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.2-windows-x64-setup.exe`.
 
 ## Saved pairing code, viewer profile and app settings
 
@@ -417,8 +420,9 @@ and demo windows carry the same icon:
   host stops and starts again with it, so the other PC must enter the new code. While
   sharing, it shows the listening address and a short summary of the stream.
 - **Connect** — the host address and pairing code fields, a **Find** button next to the
-  host address that locates a host on the local network and fills in its address, an **Open
-  in full screen** switch and **Connect**. A pasted 16-character code (or an older
+  host address that locates a host on the local network, fills in its address and starts
+  connecting at once when exactly one host answers, an **Open in full screen** switch and
+  **Connect**. A pasted 16-character code (or an older
   24-character one) is grouped with dashes automatically; a non-empty code and the address
   are saved to `viewer.txt`. Leave the code empty for the first connection: the viewer then
   pairs on first contact, both PCs show the same code, and after **Approve** on the sharing
@@ -443,12 +447,15 @@ and demo windows carry the same icon:
   PC, since both use the shared code).
 - **Use input** (under **MOUSE & KEYBOARD**) — use another PC's mouse, keyboard and copied
   text: address field with a **Find** button that fills in a sharing PC found on the local
-  network, pairing code field (empty uses the saved code for that sharing PC, or pairs on
-  first contact when there is none) and **Connect** / **Stop**; the status line shows
-  connecting, waiting for approval with the code, connected, control on either PC, stopped
-  after a denial, or retrying. After a first-contact pairing the code received from the
-  sharing PC is saved in `viewer.txt` and shown in the code field when the viewer closes.
-  While connected, the Share input page says to stop it first.
+  network and starts connecting to it at once when exactly one sharing PC answers (no
+  separate **Connect** click), pairing code field (empty uses the saved code for that
+  sharing PC, or pairs on first contact when there is none; **Find** clears a code left from
+  an earlier connection) and **Connect** / **Stop**; with several sharing PCs, **Find**
+  picks one and **Connect** starts. The status line shows connecting, waiting for
+  approval with the code, connected, control on either PC, stopped after a denial, or
+  retrying. After a first-contact pairing the code received from the sharing PC is saved
+  in `viewer.txt` and filled in the code field at once. While connected, the Share input
+  page says to stop it first.
 - **Displays** — the real Windows screen arrangement drawn to scale (positions, relative
   sizes, main display marked). Click a display tile to make it the shared source, then use
   **Share this display** / **Stop sharing**.

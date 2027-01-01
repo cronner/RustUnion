@@ -9,6 +9,17 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2027.1.2] - 2027-01-01
+
+### Fixed
+
+- **Find starts the connection.** When **Find** on **Use input** or **Connect** finds
+  exactly one PC, the app connects to it at once, so the other PC shows the approval prompt
+  with the code and the user only clicks **Approve** when the two codes match. A code left
+  in the field from another PC or an older pairing is cleared first; the client uses the
+  saved code for that host or pairs on first contact. With several PCs found, **Find** steps
+  through them as before and **Connect** starts the connection.
+
 ## [2027.1.1] - 2027-01-01
 
 ### Added

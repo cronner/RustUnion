@@ -2267,7 +2267,7 @@ fn paint_use_input(hdc: HDC, state: &AppState, l: Layout) {
     draw_text(
         hdc,
         l,
-        "Connect to the PC that shares its mouse and keyboard. Click Find to look on your local network.",
+        "Connect to the PC that shares its mouse and keyboard. Find looks on your local network and connects.",
         12,
         400,
         SEGOE,

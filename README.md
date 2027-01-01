@@ -8,7 +8,7 @@ separate parts that run on their own and can be used at the same time. Everythin
 `rustunion.exe`: capture, H.264 encoding and decoding, encryption, pairing, the viewer
 window, input injection, the app window and Windows autostart.
 
-> **Status:** 2027.1.1. The 2026.12.4 base was verified on one Windows 11 PC over loopback
+> **Status:** 2027.1.2. The 2026.12.4 base was verified on one Windows 11 PC over loopback
 > and on two real Windows 11 PCs on one LAN (remote desktop + mouse & keyboard link at the
 > same time, app **Find** for the desk host, stop independence and viewer reconnect). In the
 > user's 2026.12.4 test, physical edge crossing between two PCs worked but the pointer was
@@ -37,7 +37,9 @@ window, input injection, the app window and Windows autostart.
 > same code derived from the encrypted handshake, and after **Approve** on the sharing PC its
 > pairing code is sent to the other PC and saved (shown on **Connect** when the viewer closes);
 > stream protocol version 4 and desk protocol version 5) are unit-tested; the two-PC flow has
-> not been tried yet.
+> not been tried yet. Changes in 2027.1.2: **Find** on **Use input** and **Connect** starts
+> connecting at once when exactly one PC answers, so no separate **Connect** click is needed;
+> unit-tested, not yet verified on two PCs.
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -126,7 +128,8 @@ window, input injection, the app window and Windows autostart.
   desk sharing that listens on a LAN address (`--bind 0.0.0.0`; **Allow other PCs** for the
   remote desktop host or **Allow another PC on the network** for **Share input** in the app)
   answers a small UDP broadcast request on UDP 4252 (streaming host) or UDP 4260 (desk
-  sharing). **Find** on the Connect and Use input pages fills in the found PC's address;
+  sharing). **Find** on the Connect and Use input pages fills in the found PC's address, and
+  when exactly one PC answers it also starts connecting at once;
   `rustunion discover` lists every RustUnion PC on the local network with its address, and
   `desk connect` and `view` work without an address when exactly one answers. Replies never
   contain the pairing code; a PC without the code pairs on first contact after **Approve**
@@ -165,7 +168,7 @@ window, input injection, the app window and Windows autostart.
 
 ## Download and install
 
-1. Download `rustunion-2027.1.1-windows-x64-setup.exe` from the
+1. Download `rustunion-2027.1.2-windows-x64-setup.exe` from the
    [latest release](https://github.com/cronner/RustUnion/releases/latest) and run it. The
    installer is per-user and needs no administrator rights. It installs to
    `%LOCALAPPDATA%\Programs\RustUnion`, creates a Start menu shortcut and offers an optional
@@ -347,7 +350,7 @@ cargo build --release
 
 To build the installer, install Inno Setup 6.3 or newer and run `ISCC.exe installer\rustunion.iss`
 from the repository root after the release build. It writes
-`dist\rustunion-2027.1.1-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.2-windows-x64-setup.exe`.
 
 Checks used for changes:
 

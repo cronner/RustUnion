@@ -132,6 +132,12 @@ sends its pairing code, which the other PC saves; **Use input** shows it at once
 different builds, and window handoff now needing a pairing code (it works after the first
 **Approve**).
 
+**Changes in 2027.1.2, not yet tested on two PCs:** **Find** on **Use input** and **Connect**
+starts the connection at once when exactly one PC answers (code field cleared first, so a
+saved code for that host or first-contact pairing is used), so the other PC shows the
+approval prompt without a separate **Connect** click. With several PCs found, **Find** only
+steps through the list as before and **Connect** starts the connection.
+
 ## Before you start
 
 - Both PCs: Windows 10 version 1903 or newer and the same RustUnion release
@@ -164,13 +170,15 @@ different builds, and window handoff now needing a pairing code (it works after 
    Note this PC's address, for example `192.168.1.20`.
    Command line: `rustunion.exe desk share --edge right`.
 2. Other PC: open **Use input** and click **Find** next to the address: the sharing PC's
-   address is filled in and the footer shows its name, address and edge (click **Find** again
-   to step through several PCs). Leave the pairing code empty on the first connection (or
-   enter it) and click **Connect**. The sharing PC now shows a prompt with this PC's name and
-   a six-digit code, and the Use input status line shows `Waiting for approval on the other
-   PC. Code: ...`. Click **Approve** on the sharing PC when the codes match; the status then
-   shows the connected PC, and the Use input pairing code field is filled in with the code
-   received from the sharing PC. Command line:
+   address is filled in, the footer shows its name, address and edge, and Use input starts
+   connecting at once when exactly one sharing PC answers. With several sharing PCs, click
+   **Find** again to step through them and click **Connect** to start; without a saved code
+   it pairs on first contact, and you can also type the address and click **Connect**. The
+   sharing PC now shows a prompt with this PC's name and a six-digit
+   code, and the Use input status line shows `Waiting for approval on the other PC. Code:
+   ...`. Click **Approve** on the sharing PC when the codes match; the status then shows the
+   connected PC, and the Use input pairing code field is filled in with the code received
+   from the sharing PC. Command line:
    `rustunion.exe discover` lists the sharing PC, and
    `rustunion.exe desk connect --code CODE` finds the only sharing PC on the local network
    by itself (or pass the address: `rustunion.exe desk connect 192.168.1.20:4260 --code
@@ -301,14 +309,14 @@ On the sharing PC:
 
 ## Check the installer
 
-- [ ] Run `rustunion-2027.1.1-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.2-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
 - [ ] With the **Start with Windows** task selected, `RustUnionHost` under
       `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
       `rustunion.exe --tray`.
-- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.1`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.2`.
 - [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
       removed, `RustUnionHost` is removed when it pointed to the installed copy, and
       `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
