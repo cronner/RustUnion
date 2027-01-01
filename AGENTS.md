@@ -354,7 +354,15 @@ cargo build --release
   0, topmost, removed from `WS_EX_TRANSPARENT` while remote), starts
   `host::run_host_controlled` on `window:<hwnd>` with `once: true` on a free port (loopback
   when the desk host is loopback-only), waits for `HostEvent::Listening`, then sends
-  `WindowEnter`; the client spawns `rustunion.exe view HOST:PORT --code CODE --no-reconnect
+  `WindowEnter`; the stream options come from `DeskHostOptions` via `handoff_host_options`:
+  `DeskVideo { fps, bitrate_bps, max_width, max_height, software }` behind
+  `DeskHostOptions.video: Arc<Mutex<DeskVideo>>` (defaults 30 fps, 8 Mbit/s, 1920×1080,
+  hardware encoder), which the app updates from `Settings` in `sync_desk_video` from
+  `save_settings` and `start_desk_host`, so a Settings change applies to the next handoff
+  without stopping **Share input**; and `cursor: false` so
+  WGC does not capture the sharing PC's pointer into the picture (the viewer draws its own
+  cursor from the injected mouse position; capturing it produced a second cursor that
+  jumped and danced behind the viewer's pointer); the client spawns `rustunion.exe view HOST:PORT --code CODE --no-reconnect
   --position X,Y --size WxH` near its barrier edge. Remote input reaches the hidden window
   because it is topmost and focused. The client's hook sends `WindowReturn` when the viewer
   is the foreground window during a drag across the barrier; the sharing side stops the
@@ -364,7 +372,10 @@ cargo build --release
   handoff emits `DeskEvent::Error` so the app shows it instead of only logging it. The
   client reconnect error path emits `DeskEvent::Disconnected` so **Use input** leaves the
   connected phase while it retries. Windows Graphics Capture was checked to capture alpha-0
-  layered windows; only one handoff at a time.
+  layered windows; only one handoff at a time. The viewer's `blit_frame` scales with
+  bilinear interpolation (`scale_taps`, 8.8 fixed point, clamped at the edges) and copies
+  pixel for pixel when the frame exactly matches the target rect, so a resized viewer stays
+  smooth; `fit_rect` still centres and letterboxes (dimmed overlay uses 45 % per channel).
 - **Viewer from the app:** Connect saves `viewer.txt` (unless the field holds the saved code
   for that address, or is empty) and spawns the current executable with
   `view HOST:PORT [--code CODE] [--software] [--fullscreen]` as a child process with null

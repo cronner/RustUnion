@@ -71,7 +71,7 @@ use crate::approval::{ApprovalCenter, PendingApproval};
 use crate::autostart;
 use crate::config;
 use crate::desk::{DESK_DEFAULT_PORT, DeskEvent, Edge};
-use crate::desk_win::{DeskClientOptions, DeskHostOptions};
+use crate::desk_win::{DeskClientOptions, DeskHostOptions, DeskVideo};
 use crate::discovery::{self, Found, Service, ServiceKind};
 use crate::displays::{DisplayInfo, list_displays};
 use crate::host::{self, HostEvent, HostOptions, SourceChoice, SourceKind, SourceRow};
@@ -613,6 +613,8 @@ pub(crate) struct DeskUi {
     pub stop: Option<Arc<AtomicBool>>,
     pub live: Arc<Mutex<DeskLive>>,
     pub seen_version: u64,
+    /// Video options read by a running desk host at each window handoff.
+    pub video: Arc<Mutex<DeskVideo>>,
 }
 
 impl DeskUi {
@@ -623,6 +625,7 @@ impl DeskUi {
             stop: None,
             live: Arc::new(Mutex::new(DeskLive::new(DeskRole::Host))),
             seen_version: 0,
+            video: Arc::new(Mutex::new(DeskVideo::default())),
         }
     }
 }
@@ -914,6 +917,20 @@ fn save_settings(state: &mut AppState) {
     if let Err(error) = state.settings.save(&state.data_dir) {
         state.notice = Some(Notice::error(format!("Could not save settings: {error}")));
     }
+    sync_desk_video(state);
+}
+
+/// Copies the app's video settings into the shared desk snapshot, so a handed-off window uses
+/// the current Settings values (the desk host reads it when a window is handed off).
+fn sync_desk_video(state: &AppState) {
+    let mut video = state.desk.video.lock().unwrap_or_else(|e| e.into_inner());
+    *video = DeskVideo {
+        fps: state.settings.fps,
+        bitrate_bps: state.settings.bitrate_bps(),
+        max_width: state.settings.max_width,
+        max_height: state.settings.max_height,
+        software: state.settings.software_encoder,
+    };
 }
 
 /// Rewrites the Windows login entry after a settings change while autostart is on.
@@ -1320,6 +1337,8 @@ fn start_desk_host(state: &mut AppState) {
         return;
     }
     state.restart_desk_host = false;
+    // A handed-off window streams with the same video settings as the remote desktop host.
+    sync_desk_video(state);
     let edge = state.desk.edge;
     let options = DeskHostOptions {
         bind: bind_addr(state.settings.desk_allow_lan),
@@ -1328,6 +1347,7 @@ fn start_desk_host(state: &mut AppState) {
         code: None,
         name: None,
         approval: Some(Arc::clone(&state.approvals)),
+        video: Arc::clone(&state.desk.video),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);

@@ -9,6 +9,23 @@ that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
 ## [Unreleased]
 
+## [2027.1.3] - 2027-01-01
+
+### Fixed
+
+- **Handed-off windows: no ghost cursor and better quality.** A window dragged over the desk
+  edge to the other PC is now streamed with the app's Video settings (frame rate, bitrate,
+  maximum size, software encoder; defaults 30 fps, 8 Mbit/s, 1920×1080) instead of a fixed
+  30 fps, 6 Mbit/s and 1920×1200 stream. Choose 60 fps and 16 Mbit/s in **Settings** for video
+  such as a browser playing Twitch in a handed-off window; a change applies to the next window
+  handed off, without restarting **Share input**. The temporary stream no longer
+  captures the sharing PC's pointer, so a second cursor no longer jumps and dances behind
+  the viewer's own cursor. Invalid stream settings in `desk share` are refused and the
+  hidden window is restored with an error.
+- **Smooth viewer scaling.** The viewer now scales decoded frames bilinearly (and copies
+  them pixel for pixel when the frame exactly matches the target size), so a viewer window
+  that is larger or smaller than the stream no longer shows jagged or blocky pixels.
+
 ## [2027.1.2] - 2027-01-01
 
 ### Fixed

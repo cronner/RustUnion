@@ -1203,9 +1203,38 @@ const STATUS_BAR_COLOR: u32 = 0x00F5_9E0B;
 /// Brightness kept for the dimmed last frame, in percent.
 const DIM_PERCENT: u32 = 45;
 
+/// Source taps for one output axis: the two neighbouring source pixels and the weight
+/// (0..=256 out of 256) of the second one. Output pixel centres map to source pixel centres
+/// and clamp at the edges, so the border pixels extend to the edge.
+fn scale_taps(out_len: u32, src_len: u32) -> Vec<(usize, usize, u32)> {
+    let out = out_len.max(1) as usize;
+    let src = src_len.max(1) as usize;
+    let max_pos = ((src - 1) << 8) as u64;
+    (0..out)
+        .map(|i| {
+            // ((i + 0.5) * src / out - 0.5) in 8.8 fixed point.
+            let num = (2 * i as u64 + 1) * src as u64 * 128;
+            let pos = (num / out as u64).saturating_sub(128).min(max_pos);
+            let idx = (pos >> 8) as usize;
+            let next = (idx + 1).min(src - 1);
+            (idx, next, (pos & 0xff) as u32)
+        })
+        .collect()
+}
+
+/// Blends four channel samples with the weights from [`scale_taps`].
+#[inline]
+fn blend_channel(t00: u32, t10: u32, t01: u32, t11: u32, fx: u32, fy: u32) -> u32 {
+    let top = t00 * (256 - fx) + t10 * fx;
+    let bottom = t01 * (256 - fx) + t11 * fx;
+    (top * (256 - fy) + bottom * fy + (1 << 15)) >> 16
+}
+
 /// Scales a decoded BGRA or RGBA frame into `buffer` (softbuffer `0x00RRGGBB` pixels), centred
-/// and letterboxed with [`fit_rect`]. With `dim` the pixels are darkened so a status overlay reads
-/// clearly.
+/// and letterboxed with [`fit_rect`]. Scaling uses bilinear interpolation so that a viewer
+/// window that is slightly larger or smaller than the stream stays smooth instead of repeating
+/// or dropping source pixels; a frame that exactly matches the target rect is copied pixel for
+/// pixel. With `dim` the pixels are darkened so a status overlay reads clearly.
 fn blit_frame(frame: &VideoFrame, buffer: &mut [u32], win_w: u32, win_h: u32, dim: bool) {
     let Some(planes) = frame.planes() else {
         return;
@@ -1223,48 +1252,67 @@ fn blit_frame(frame: &VideoFrame, buffer: &mut [u32], win_w: u32, win_h: u32, di
     if dw == 0 || dh == 0 {
         return;
     }
-    let xmap: Vec<usize> = if dw == fw {
-        Vec::new()
-    } else {
-        (0..dw)
-            .map(|dx| (u64::from(dx) * u64::from(fw) / u64::from(dw)) as usize)
-            .collect()
+    let (red, blue) = if bgra { (2, 0) } else { (0, 2) };
+    let pixel = |r: u32, g: u32, b: u32| -> u32 {
+        if dim {
+            (r * DIM_PERCENT / 100) << 16 | (g * DIM_PERCENT / 100) << 8 | (b * DIM_PERCENT / 100)
+        } else {
+            (r << 16) | (g << 8) | b
+        }
     };
-    for dy in 0..dh {
-        let sy = (u64::from(dy) * u64::from(fh) / u64::from(dh)) as usize;
-        let row = planes.row(0, sy, fw, fh);
-        let out_start = (oy + dy) as usize * win_w as usize + ox as usize;
+    if dw == fw && dh == fh {
+        // Exact size: copy the source pixels one to one.
+        for dy in 0..dh {
+            let row = planes.row(0, dy as usize, fw, fh);
+            let out_start = (oy + dy) as usize * win_w as usize + ox as usize;
+            let Some(out_row) = buffer.get_mut(out_start..out_start + dw as usize) else {
+                break;
+            };
+            for (dx, px) in row.as_chunks::<4>().0.iter().take(dw as usize).enumerate() {
+                out_row[dx] = pixel(u32::from(px[red]), u32::from(px[1]), u32::from(px[blue]));
+            }
+        }
+        return;
+    }
+    let x_taps = scale_taps(dw, fw);
+    let y_taps = scale_taps(dh, fh);
+    for (dy, &(y0, y1, fy)) in y_taps.iter().enumerate() {
+        let top = planes.row(0, y0, fw, fh);
+        let bottom = planes.row(0, y1, fw, fh);
+        let out_start = (oy as usize + dy) * win_w as usize + ox as usize;
         let Some(out_row) = buffer.get_mut(out_start..out_start + dw as usize) else {
             break;
         };
-        let pixel = |px: &[u8]| -> (u32, u32, u32) {
-            let (r, g, b) = if bgra {
-                (u32::from(px[2]), u32::from(px[1]), u32::from(px[0]))
-            } else {
-                (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
-            };
-            if dim {
-                (
-                    r * DIM_PERCENT / 100,
-                    g * DIM_PERCENT / 100,
-                    b * DIM_PERCENT / 100,
-                )
-            } else {
-                (r, g, b)
-            }
-        };
-        if xmap.is_empty() {
-            // Same width: walk the source row directly, with no per-pixel index table.
-            for (dx, px) in row.as_chunks::<4>().0.iter().take(dw as usize).enumerate() {
-                let (r, g, b) = pixel(px);
-                out_row[dx] = (r << 16) | (g << 8) | b;
-            }
-        } else {
-            for (dx, &sx) in xmap.iter().enumerate() {
-                let px = &row[sx * 4..sx * 4 + 4];
-                let (r, g, b) = pixel(px);
-                out_row[dx] = (r << 16) | (g << 8) | b;
-            }
+        for (dx, &(x0, x1, fx)) in x_taps.iter().enumerate() {
+            let t0 = &top[x0 * 4..x0 * 4 + 4];
+            let t1 = &top[x1 * 4..x1 * 4 + 4];
+            let b0 = &bottom[x0 * 4..x0 * 4 + 4];
+            let b1 = &bottom[x1 * 4..x1 * 4 + 4];
+            let r = blend_channel(
+                u32::from(t0[red]),
+                u32::from(t1[red]),
+                u32::from(b0[red]),
+                u32::from(b1[red]),
+                fx,
+                fy,
+            );
+            let g = blend_channel(
+                u32::from(t0[1]),
+                u32::from(t1[1]),
+                u32::from(b0[1]),
+                u32::from(b1[1]),
+                fx,
+                fy,
+            );
+            let b = blend_channel(
+                u32::from(t0[blue]),
+                u32::from(t1[blue]),
+                u32::from(b0[blue]),
+                u32::from(b1[blue]),
+                fx,
+                fy,
+            );
+            out_row[dx] = pixel(r, g, b);
         }
     }
 }
@@ -1836,6 +1884,12 @@ mod tests {
         [b, g, r, 255]
     }
 
+    fn pixels_frame(width: u32, height: u32, pixels: &[[u8; 4]]) -> VideoFrame {
+        let data: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let planes = Planes::tight(PixelFormat::Bgra, width, height, data).expect("planes");
+        VideoFrame::from_planes(planes, width, height, 0).expect("frame")
+    }
+
     #[test]
     fn retry_delay_follows_backoff_schedule() {
         let steps: Vec<f64> = (0..8).map(|n| retry_delay(n).as_secs_f64()).collect();
@@ -1924,6 +1978,66 @@ mod tests {
         assert_eq!(buffer[59], VIEWER_BACKGROUND);
         assert_eq!(buffer[19 * 60 + 49], 0x0010_2030);
         assert_eq!(buffer[19 * 60 + 50], VIEWER_BACKGROUND);
+    }
+
+    #[test]
+    fn blit_copies_an_exact_size_frame_pixel_for_pixel() {
+        let frame = pixels_frame(
+            2,
+            2,
+            &[
+                bgra(10, 20, 30),
+                bgra(40, 50, 60),
+                bgra(70, 80, 90),
+                bgra(100, 110, 120),
+            ],
+        );
+        let mut buffer = vec![VIEWER_BACKGROUND; 4];
+        blit_frame(&frame, &mut buffer, 2, 2, false);
+        assert_eq!(buffer[0], 0x000A_141E);
+        assert_eq!(buffer[1], 0x0028_323C);
+        assert_eq!(buffer[2], 0x0046_505A);
+        assert_eq!(buffer[3], 0x0064_6E78);
+    }
+
+    #[test]
+    fn blit_bilinear_blends_when_scaled() {
+        // Red/blue above green/white, scaled 4x in both directions.
+        let frame = pixels_frame(
+            2,
+            2,
+            &[
+                bgra(255, 0, 0),
+                bgra(0, 0, 255),
+                bgra(0, 255, 0),
+                bgra(255, 255, 255),
+            ],
+        );
+        let (win_w, win_h) = (8u32, 8u32);
+        let mut buffer = vec![VIEWER_BACKGROUND; (win_w * win_h) as usize];
+        blit_frame(&frame, &mut buffer, win_w, win_h, false);
+        let at = |x: usize, y: usize| buffer[y * win_w as usize + x];
+        // Corners keep the source colours.
+        assert_eq!(at(0, 0), 0x00FF_0000);
+        assert_eq!(at(7, 0), 0x0000_00FF);
+        assert_eq!(at(0, 7), 0x0000_FF00);
+        assert_eq!(at(7, 7), 0x00FF_FFFF);
+        // Between two source pixels the output is blended, not a copy of the nearest one.
+        let top = at(3, 0);
+        let (r, g, b) = ((top >> 16) & 0xff, (top >> 8) & 0xff, top & 0xff);
+        assert!((150..=170).contains(&r), "r was {r}");
+        assert_eq!(g, 0, "top row has no green");
+        assert!((85..=105).contains(&b), "b was {b}");
+        let left = at(0, 3);
+        let (r, g, b) = ((left >> 16) & 0xff, (left >> 8) & 0xff, left & 0xff);
+        assert!((150..=170).contains(&r), "r was {r}");
+        assert!((85..=105).contains(&g), "g was {g}");
+        assert_eq!(b, 0, "left column has no blue");
+        // The pixel between all four corners mixes all four colours.
+        let middle = at(3, 3);
+        assert_ne!(middle >> 16 & 0xff, 0);
+        assert_ne!(middle >> 8 & 0xff, 0);
+        assert_ne!(middle & 0xff, 0);
     }
 
     #[test]

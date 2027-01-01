@@ -138,6 +138,14 @@ saved code for that host or first-contact pairing is used), so the other PC show
 approval prompt without a separate **Connect** click. With several PCs found, **Find** only
 steps through the list as before and **Connect** starts the connection.
 
+**Changes in 2027.1.3, not yet tested on two PCs:** a handed-off window stream uses the
+Video settings (frame rate, bitrate, maximum size, software encoder; a change applies to the
+next handoff without restarting **Share input**) instead of a fixed 30 fps / 6 Mbit/s /
+1920×1200 stream, and it no longer captures the sharing PC's pointer, so no second cursor
+jumps or dances behind the viewer's own cursor. The viewer scales frames bilinearly, so a
+viewer window larger or smaller than the stream stays smooth; for a browser playing video
+such as Twitch, choose 60 fps and 16 Mbit/s in **Settings**.
+
 ## Before you start
 
 - Both PCs: Windows 10 version 1903 or newer and the same RustUnion release
@@ -309,14 +317,14 @@ On the sharing PC:
 
 ## Check the installer
 
-- [ ] Run `rustunion-2027.1.2-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.3-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
 - [ ] With the **Start with Windows** task selected, `RustUnionHost` under
       `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` points to the installed
       `rustunion.exe --tray`.
-- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.2`.
+- [ ] `rustunion.exe --version` (installed copy) and the app footer show `2027.1.3`.
 - [ ] Uninstall **RustUnion** from Windows Settings → Apps: the program and shortcuts are
       removed, `RustUnionHost` is removed when it pointed to the installed copy, and
       `%LOCALAPPDATA%\RustUnion` with the pairing code and settings is kept.
@@ -342,6 +350,15 @@ While both PCs show connected (control can be on either PC):
       the sharing PC and opens as a RustUnion viewer window near the other PC's edge.
 - [ ] Click inside that viewer window and type: the text appears in the original program (the
       hidden window on the sharing PC).
+- [ ] Move the pointer inside the viewer window: only the viewer's own cursor is visible. No
+      second cursor appears in the picture, and the pointer follows your hand without jumping
+      or dancing.
+- [ ] Hand off a browser playing a video (for example Twitch) after choosing 60 fps and
+      16 Mbit/s in **Settings** on the sharing PC: the video plays smoothly at 60 fps without
+      visible stutter or heavy blockiness. A setting change applies the next time a window is
+      handed off.
+- [ ] Resize or maximise the viewer window: the picture stays smooth (no jagged or doubled
+      pixel edges) and keeps its proportions with black bars where the shapes differ.
 - [ ] Copy text inside the handed-off window and paste it in a program on the other PC, and
       the other way around.
 - [ ] Drag the viewer window by its title bar to the other PC's barrier edge (the side facing
@@ -369,6 +386,8 @@ While both PCs show connected (control can be on either PC):
 | Paste gets nothing | Text only, at most 65 000 bytes (about 64 KiB). The link must be connected, and another app may be holding the clipboard briefly, so try again. |
 | A handed-off window does not open | Allow `rustunion.exe` on Private networks and make sure **Remote control** is on for the sharing PC; the viewer connects to the temporary stream there. |
 | A handed-off window looks frozen | Its program may be busy or showing a UAC prompt. The window still lives on the sharing PC; only its picture is streamed. |
+| A second cursor jumps or dances inside a handed-off window | Use version 2027.1.3 or newer, where the handed-off stream does not capture the sharing PC's pointer; the viewer draws its own cursor. |
+| Video in a handed-off window stutters or looks blocky | Choose 60 fps and 16 Mbit/s in **Settings** on the sharing PC and hand the window off again; the stream reads the video settings each time a window is handed off, without restarting **Share input**. |
 | Typing goes to the wrong place after a handoff | Click once inside the viewer window, then type. |
 | Use input still says `Connected to ...` after the other PC stopped **Share input** | On 2026.12.4 and older this was a known status bug. Newer builds show `Connection lost. Retrying...`; if not, click **Stop**, then **Connect** again, or wait for the other PC to share input again. Remote desktop keeps working. |
 | The other PC rejects the code after **New code** | Enter the new 16-character code on the other PC (or copy it again). **New code** replaces the saved host code, so the old code no longer works. |

@@ -455,6 +455,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     code: share.code,
                     name: share.name,
                     approval: None,
+                    ..rustunion::desk_win::DeskHostOptions::default()
                 },
                 Box::new(|_| {}),
             ),

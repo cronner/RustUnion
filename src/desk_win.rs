@@ -23,9 +23,9 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,35 @@ use crate::secure::{SecureConnection, SecureError};
 /// Callback that receives desk session events.
 pub type DeskCallback = Box<dyn Fn(DeskEvent) + Send>;
 
+/// Video options for a handed-off window stream. The desk host reads the shared copy when a
+/// window is handed off, so a Settings change in the app applies to the next handoff without
+/// stopping **Share input**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeskVideo {
+    /// Target frame rate of a handed-off window stream.
+    pub fps: u32,
+    /// Target H.264 bitrate of a handed-off window stream, in bits per second.
+    pub bitrate_bps: u32,
+    /// Largest captured width of a handed-off window stream.
+    pub max_width: u32,
+    /// Largest captured height of a handed-off window stream.
+    pub max_height: u32,
+    /// Force the software H.264 encoder for a handed-off window stream.
+    pub software: bool,
+}
+
+impl Default for DeskVideo {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            bitrate_bps: 8_000_000,
+            max_width: 1920,
+            max_height: 1080,
+            software: false,
+        }
+    }
+}
+
 /// Options for the sharing side of desk mode (`rustunion desk share`).
 #[derive(Clone, Debug)]
 pub struct DeskHostOptions {
@@ -107,6 +136,10 @@ pub struct DeskHostOptions {
     /// code must match) before the session starts. `None` accepts the connection after the
     /// handshake; the CLI and automated tests use that.
     pub approval: Option<Arc<ApprovalCenter>>,
+    /// Live video options for handed-off window streams (defaults 30 fps, 8 Mbit/s,
+    /// 1920×1080, hardware encoder). The app shares this between its Settings and the desk
+    /// host; the CLI keeps the defaults.
+    pub video: Arc<Mutex<DeskVideo>>,
 }
 
 impl Default for DeskHostOptions {
@@ -118,6 +151,7 @@ impl Default for DeskHostOptions {
             code: None,
             name: None,
             approval: None,
+            video: Arc::new(Mutex::new(DeskVideo::default())),
         }
     }
 }
@@ -1208,12 +1242,42 @@ fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("could not read the reserved port: {e}"))
 }
 
+/// Stream options for the temporary one-shot host that carries a handed-off window.
+///
+/// The cursor is never drawn into the stream: the viewer already shows the other PC's own
+/// pointer, and the cursor that the stream host injects into the hidden window (to deliver
+/// the viewer's input) would appear as a second, lagging pointer that jumps around. Video
+/// quality follows the desk host's stream settings instead of a fixed lower profile.
+fn handoff_host_options(
+    desk: &DeskHostOptions,
+    bind: IpAddr,
+    port: u16,
+    code: &str,
+) -> HostOptions {
+    let video = *desk.video.lock().unwrap_or_else(|e| e.into_inner());
+    HostOptions {
+        bind,
+        port,
+        fps: video.fps,
+        bitrate_bps: video.bitrate_bps,
+        max_width: video.max_width,
+        max_height: video.max_height,
+        cursor: false,
+        input: true,
+        once: true,
+        software: video.software,
+        code: Some(code.to_owned()),
+        ..HostOptions::default()
+    }
+}
+
 /// Hide `candidate` and start a temporary one-shot stream host for it. `stream_bind` is the
 /// listen address for that stream (`127.0.0.1` when the desk link is loopback only).
 fn start_handoff(
     candidate: WindowCandidate,
     code: &str,
     stream_bind: IpAddr,
+    desk: &DeskHostOptions,
 ) -> Result<Handoff, String> {
     let hwnd = hwnd_from(candidate.hwnd);
     // SAFETY: verifies that the dragged window still exists before changing its style.
@@ -1255,20 +1319,11 @@ fn start_handoff(
         .map_err(|e| format!("could not raise the dragged window: {e}"))?;
     }
     let port = free_port().inspect_err(|_| restore_window_style(hwnd, original_ex))?;
-    let mut options = HostOptions {
-        bind: stream_bind,
-        port,
-        fps: 30,
-        bitrate_bps: 6_000_000,
-        max_width: 1920,
-        max_height: 1200,
-        cursor: true,
-        input: true,
-        once: true,
-        code: Some(code.to_owned()),
-        ..HostOptions::default()
-    };
-    options.record_input = None;
+    let options = handoff_host_options(desk, stream_bind, port, code);
+    if let Err(e) = options.validate() {
+        restore_window_style(hwnd, original_ex);
+        return Err(format!("the window stream settings are invalid: {e}"));
+    }
     let source = SourceChoice {
         id: format!("window:{}", candidate.hwnd),
         title: title.clone(),
@@ -1342,10 +1397,20 @@ fn start_handoff(
 }
 
 fn restore_window_style(hwnd: HWND, original_ex: isize) {
-    // SAFETY: best-effort restore of a valid window's original extended style and alpha.
+    // SAFETY: best-effort restore of a valid window's original extended style, alpha and
+    // topmost state (handoff raises the window before it starts the stream).
     unsafe {
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original_ex);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 
@@ -1724,7 +1789,7 @@ fn run_desk_host_with(
                 };
                 let result = run_host_session(
                     &mut conn,
-                    options.edge,
+                    &options,
                     &code,
                     stream_bind,
                     clipboard_io,
@@ -1940,13 +2005,14 @@ impl<'a> ClipboardSync<'a> {
 
 fn run_host_session(
     conn: &mut SecureConnection,
-    edge: Edge,
+    options: &DeskHostOptions,
     code: &str,
     stream_bind: IpAddr,
     clipboard_io: &dyn ClipboardIo,
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
 ) -> Result<(), String> {
+    let edge = options.edge;
     let hook = HookThread::start(HookConfig {
         role: HookRole::Server,
         edge,
@@ -2031,7 +2097,7 @@ fn run_host_session(
                     if let Some(candidate) = window
                         && guard.handoff.is_none()
                     {
-                        match start_handoff(candidate, code, stream_bind) {
+                        match start_handoff(candidate, code, stream_bind, options) {
                             Ok(mut handoff) => {
                                 let message = DeskMessage::WindowEnter {
                                     title: safe_text(&handoff.title, MAX_TITLE_LEN, "Window"),
@@ -2835,6 +2901,7 @@ mod tests {
                     code: Some(CODE.into()),
                     name: Some("Test PC".into()),
                     approval: None,
+                    ..DeskHostOptions::default()
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -2980,6 +3047,7 @@ mod tests {
                     code: Some(CODE.into()),
                     name: None,
                     approval: None,
+                    ..DeskHostOptions::default()
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -3040,6 +3108,7 @@ mod tests {
                     code: Some(CODE.into()),
                     name: Some("Test PC".into()),
                     approval: Some(host_approval),
+                    ..DeskHostOptions::default()
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -3168,6 +3237,7 @@ mod tests {
                     code: Some(CODE.into()),
                     name: Some("Test PC".into()),
                     approval: Some(host_approval),
+                    ..DeskHostOptions::default()
                 },
                 host_stop,
                 Box::new(move |event| {
@@ -3366,5 +3436,78 @@ mod tests {
         let address = viewer_profile_address("192.0.2.55");
         assert_eq!(address, "192.0.2.55:4252");
         assert!(!address.ends_with(":4260"));
+    }
+
+    #[test]
+    fn handoff_stream_hides_the_cursor_and_uses_the_desk_stream_settings() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        let video = Arc::new(Mutex::new(DeskVideo {
+            fps: 60,
+            bitrate_bps: 16_000_000,
+            max_width: 2560,
+            max_height: 1440,
+            software: true,
+        }));
+        let desk = DeskHostOptions {
+            video: Arc::clone(&video),
+            ..DeskHostOptions::default()
+        };
+        let options = handoff_host_options(&desk, IpAddr::V4(Ipv4Addr::LOCALHOST), 4261, CODE);
+        assert!(
+            !options.cursor,
+            "a captured cursor lags behind the viewer's"
+        );
+        assert!(options.input);
+        assert!(options.once);
+        assert!(options.software);
+        assert_eq!(
+            (
+                options.fps,
+                options.bitrate_bps,
+                options.max_width,
+                options.max_height
+            ),
+            (60, 16_000_000, 2560, 1440)
+        );
+        assert_eq!(options.code.as_deref(), Some(CODE));
+        assert_eq!(options.port, 4261);
+        assert_eq!(options.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(options.validate().is_ok());
+        let defaults = handoff_host_options(
+            &DeskHostOptions::default(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            4261,
+            CODE,
+        );
+        assert_eq!(
+            (
+                defaults.fps,
+                defaults.bitrate_bps,
+                defaults.max_width,
+                defaults.max_height
+            ),
+            (30, 8_000_000, 1920, 1080)
+        );
+        assert_eq!(defaults.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(!defaults.cursor);
+        // Settings changed while Share input runs apply to the next handoff.
+        *video.lock().unwrap() = DeskVideo {
+            fps: 24,
+            bitrate_bps: 4_000_000,
+            max_width: 1280,
+            max_height: 720,
+            software: false,
+        };
+        let updated = handoff_host_options(&desk, IpAddr::V4(Ipv4Addr::LOCALHOST), 4261, CODE);
+        assert_eq!(
+            (
+                updated.fps,
+                updated.bitrate_bps,
+                updated.max_width,
+                updated.max_height,
+                updated.software
+            ),
+            (24, 4_000_000, 1280, 720, false)
+        );
     }
 }

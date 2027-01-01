@@ -176,8 +176,16 @@ mouse & keyboard task at a time runs on a PC (either **Share input** or **Use in
 - **Limits of window handoff.** The window is not moved as an operating-system window: it
   stays on the sharing PC and the other PC shows a live H.264 stream of it in a viewer
   window, so a window can only be used on one PC at a time. One window is handed off at a
-  time; the temporary stream runs at 30 fps with up to 6 Mbit/s and captures up to
-  1920×1200. The temporary stream listens on loopback only when the desk host is loopback
+  time. The temporary stream uses the app's Video settings — frame rate, bitrate, maximum
+  size and software encoder — with the same defaults as the remote desktop host (30 fps,
+  8 Mbit/s, 1920×1080, hardware encoder). For a window with video in it, choose 60 fps and
+  16 Mbit/s in **Settings** so the stream stays smooth; a change applies to the next window
+  you hand off, without stopping **Share input**. The stream does not capture the
+  sharing PC's pointer; the viewer draws its own cursor from the mouse position it
+  receives, so no second cursor appears inside the handed-off window. The viewer scales
+  the decoded frames bilinearly, so a viewer window that is larger or smaller than the
+  stream stays smooth instead of showing jagged or blocky pixels. The temporary stream
+  listens on loopback only when the desk host is loopback
   only, and on all interfaces otherwise. The sharing PC's hooks and the temporary host both
   require the interaction to
   start on the sharing PC's own desktop (no secure desktop, no elevated window without
@@ -247,7 +255,7 @@ A PC that shares does not have to be looked up by IP address:
 
 ## Install on Windows
 
-Download `rustunion-2027.1.2-windows-x64-setup.exe` from the GitHub releases page and run
+Download `rustunion-2027.1.3-windows-x64-setup.exe` from the GitHub releases page and run
 it as a normal user. The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\RustUnion`. It creates a Start menu shortcut and offers two
 unchecked options: a desktop shortcut and **Start RustUnion with Windows in the notification
@@ -260,9 +268,9 @@ The installer is not code-signed, so Windows SmartScreen may show a warning; cho
 **More info → Run anyway**. To install without the wizard:
 
 ```sh
-.\rustunion-2027.1.2-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\rustunion-2027.1.3-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # Also turn on Start with Windows:
-.\rustunion-2027.1.2-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
+.\rustunion-2027.1.3-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"
 ```
 
 Uninstall **RustUnion** from Windows Settings → Apps (or run `unins000.exe` in the install
@@ -297,7 +305,7 @@ ISCC.exe installer\rustunion.iss
 ```
 
 It reads `target\release\rustunion.exe` and writes
-`dist\rustunion-2027.1.2-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.3-windows-x64-setup.exe`.
 
 ## Saved pairing code, viewer profile and app settings
 
@@ -1206,6 +1214,11 @@ Not verified:
   edge, the hidden window receiving injected input, and dragging the viewer window back over
   the edge. The pieces (WGC on alpha-0 layered windows, temporary host, positioned viewer)
   were each checked separately.
+- The handoff cursor and quality fix (2027.1.3) is covered by unit tests only: the handed-off
+  window stream now hides the capture cursor, uses the Video settings (frame rate, bitrate,
+  maximum size, software encoder; defaults 30 fps, 8 Mbit/s, 1920x1080) and the viewer scales
+  frames bilinearly. A browser playing video in a handed-off window with 60 fps / 16 Mbit/s
+  and a viewer window resized larger or smaller was not run on two PCs.
 - Clipboard transfer between two real PCs with the real Windows clipboard. The message format,
   echo suppression and two-sided sync are unit-tested with a simulated clipboard; the Win32
   clipboard read/write code and the desk session loop (including clipboard polling) ran on

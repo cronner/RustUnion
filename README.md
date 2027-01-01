@@ -8,7 +8,7 @@ separate parts that run on their own and can be used at the same time. Everythin
 `rustunion.exe`: capture, H.264 encoding and decoding, encryption, pairing, the viewer
 window, input injection, the app window and Windows autostart.
 
-> **Status:** 2027.1.2. The 2026.12.4 base was verified on one Windows 11 PC over loopback
+> **Status:** 2027.1.3. The 2026.12.4 base was verified on one Windows 11 PC over loopback
 > and on two real Windows 11 PCs on one LAN (remote desktop + mouse & keyboard link at the
 > same time, app **Find** for the desk host, stop independence and viewer reconnect). In the
 > user's 2026.12.4 test, physical edge crossing between two PCs worked but the pointer was
@@ -38,8 +38,11 @@ window, input injection, the app window and Windows autostart.
 > pairing code is sent to the other PC and saved (shown on **Connect** when the viewer closes);
 > stream protocol version 4 and desk protocol version 5) are unit-tested; the two-PC flow has
 > not been tried yet. Changes in 2027.1.2: **Find** on **Use input** and **Connect** starts
-> connecting at once when exactly one PC answers, so no separate **Connect** click is needed;
-> unit-tested, not yet verified on two PCs.
+> connecting at once when exactly one PC answers, so no separate **Connect** click is needed.
+> Changes in 2027.1.3: a handed-off window streams with the app's Video settings (60 fps and
+> 16 Mbit/s are recommended for video) and no longer captures the sharing PC's pointer, so no
+> second cursor jumps and dances in the window; the viewer scales frames bilinearly so a
+> resized viewer stays smooth. Unit-tested, not yet verified on two PCs.
 >
 > Versions are dated like Home Assistant (`YYYY.M.P`: year, month without a leading zero,
 > patch). The patch starts at `0` for the first release in a month and goes up by one for
@@ -168,7 +171,7 @@ window, input injection, the app window and Windows autostart.
 
 ## Download and install
 
-1. Download `rustunion-2027.1.2-windows-x64-setup.exe` from the
+1. Download `rustunion-2027.1.3-windows-x64-setup.exe` from the
    [latest release](https://github.com/cronner/RustUnion/releases/latest) and run it. The
    installer is per-user and needs no administrator rights. It installs to
    `%LOCALAPPDATA%\Programs\RustUnion`, creates a Start menu shortcut and offers an optional
@@ -265,7 +268,10 @@ disconnect instead of retrying.
 4. Copy text on either PC (`Ctrl+C`) and paste it on the other (`Ctrl+V`). Text is shared
    both ways while the desk link is connected.
 5. Drag a window by its title bar over the edge: it opens in a viewer window on the other PC.
-   Drag that viewer window to the edge or close it to send the window back.
+   Drag that viewer window to the edge or close it to send the window back. The handed-off
+   window streams with the **Settings** video values (frame rate, bitrate, maximum size,
+   software encoder) with no captured pointer in the picture; for video in the window, choose
+   60 fps and 16 Mbit/s in **Settings** (the next window you hand off uses the new values).
 
 Both PCs need TCP port 4260 open on private networks, and for window handoff the sharing PC
 must allow `rustunion.exe` (it opens a temporary stream port). For discovery allow UDP 4260
@@ -350,7 +356,7 @@ cargo build --release
 
 To build the installer, install Inno Setup 6.3 or newer and run `ISCC.exe installer\rustunion.iss`
 from the repository root after the release build. It writes
-`dist\rustunion-2027.1.2-windows-x64-setup.exe`.
+`dist\rustunion-2027.1.3-windows-x64-setup.exe`.
 
 Checks used for changes:
 
