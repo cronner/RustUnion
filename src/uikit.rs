@@ -3,22 +3,17 @@
 //! Everything here works in physical pixels. [`Layout`] converts the logical 96-DPI values
 //! used by the page code into physical pixels for the window's current DPI.
 
-use std::mem::size_of;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HGLOBAL, HWND, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_NOPREFIX,
     DT_WORDBREAK, DeleteObject, DrawTextW, Ellipse, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FillRect, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, LineTo, MoveToEx,
-    NULL_BRUSH, PS_NULL, PS_SOLID, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LineTo,
+    MoveToEx, NULL_BRUSH, NULL_PEN, PS_SOLID, Polygon, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::core::PCWSTR;
 
 /// Converts an `0xRRGGBB` value to a GDI `COLORREF`.
@@ -126,28 +121,164 @@ pub fn draw_format(flags: u32) -> windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMA
     windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags)
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct FontKey {
+    dpi: u32,
+    size: i32,
+    weight: i32,
+    face: usize,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct PenKey {
+    color: u32,
+    width: i32,
+}
+
+/// GDI objects reused across paints. The cache is per UI thread; every handle is deselected
+/// before each drawing call returns, so clearing the cache can delete the handles safely.
+#[derive(Default)]
+struct GdiCache {
+    fonts: HashMap<FontKey, HFONT>,
+    pens: HashMap<PenKey, HPEN>,
+    brushes: HashMap<u32, HBRUSH>,
+}
+
+impl GdiCache {
+    fn clear(&mut self) {
+        // SAFETY: every handle was created by this cache and is not selected into a DC while
+        // stored here. DeleteObject releases the GDI objects owned below.
+        unsafe {
+            for font in self.fonts.values() {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            for pen in self.pens.values() {
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
+            for brush in self.brushes.values() {
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+        }
+        self.fonts.clear();
+        self.pens.clear();
+        self.brushes.clear();
+    }
+}
+
+impl Drop for GdiCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<GdiCache> = RefCell::new(GdiCache::default());
+    static TEXT_UNITS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Deletes all cached GDI fonts, pens and brushes on this thread. Call it on DPI changes and
+/// when the app window shuts down.
+pub fn clear_gdi_caches() {
+    CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn cached_brush(color: COLORREF) -> HBRUSH {
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(brush) = cache.brushes.get(&color.0) {
+            return *brush;
+        }
+        // SAFETY: CreateSolidBrush creates an independently owned brush from a plain color.
+        let brush = unsafe { CreateSolidBrush(color) };
+        cache.brushes.insert(color.0, brush);
+        brush
+    })
+}
+
+fn cached_pen(color: COLORREF, width: i32) -> HPEN {
+    let key = PenKey {
+        color: color.0,
+        width: width.max(1),
+    };
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pen) = cache.pens.get(&key) {
+            return *pen;
+        }
+        // SAFETY: CreatePen creates an independently owned pen from plain values.
+        let pen = unsafe { CreatePen(PS_SOLID, key.width, color) };
+        cache.pens.insert(key, pen);
+        pen
+    })
+}
+
+fn cached_font(layout: Layout, size: i32, weight: i32, face: PCWSTR) -> HFONT {
+    let key = FontKey {
+        dpi: layout.dpi,
+        size,
+        weight,
+        face: face.0 as usize,
+    };
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(font) = cache.fonts.get(&key) {
+            return *font;
+        }
+        // SAFETY: `face` is a static wide string and CreateFontW copies its contents into an
+        // independently owned font handle.
+        let font = unsafe {
+            CreateFontW(
+                -layout.px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                face,
+            )
+        };
+        cache.fonts.insert(key, font);
+        font
+    })
+}
+
+fn with_text_units<R>(text: &str, f: impl FnOnce(&mut [u16]) -> R) -> R {
+    TEXT_UNITS.with(|units| {
+        let mut units = units.borrow_mut();
+        units.clear();
+        units.extend(text.encode_utf16());
+        f(&mut units)
+    })
+}
+
 /// Fills a rectangle with a solid color.
 pub fn fill_rect(hdc: HDC, rect: RECT, color: COLORREF) {
-    // SAFETY: `hdc` is a live device context and `rect` is a plain stack value. The brush is
-    // deselected and deleted before returning.
+    let brush = cached_brush(color);
+    // SAFETY: `hdc` is a live device context and `rect` is a plain stack value. The cached
+    // brush is selected for the call and the previous brush is restored before returning.
     unsafe {
-        let brush = CreateSolidBrush(color);
         let old = SelectObject(hdc, HGDIOBJ(brush.0));
         let _ = FillRect(hdc, &rect, brush);
         SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
 /// Fills a rounded rectangle.
 pub fn fill_round(hdc: HDC, rect: RECT, radius: i32, color: COLORREF) {
-    // SAFETY: `hdc` is a live device context; the brush and pen are created here, selected out
-    // again and deleted.
+    let brush = cached_brush(color);
+    // SAFETY: `hdc` is a live device context; the cached brush and the stock null pen are
+    // selected for the call and the previous objects are restored before returning.
     unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let pen = GetStockObject(NULL_PEN);
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_pen = SelectObject(hdc, pen);
         let _ = RoundRect(
             hdc,
             rect.left,
@@ -159,8 +290,6 @@ pub fn fill_round(hdc: HDC, rect: RECT, radius: i32, color: COLORREF) {
         );
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
@@ -173,11 +302,11 @@ pub fn fill_round_border(
     border: COLORREF,
     border_width: i32,
 ) {
-    // SAFETY: `hdc` is a live device context; both GDI objects are created here, deselected and
-    // deleted before returning.
+    let brush = cached_brush(fill);
+    let pen = cached_pen(border, border_width);
+    // SAFETY: `hdc` is a live device context; the cached brush and pen are selected for the
+    // call and the previous objects are restored before returning.
     unsafe {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, border_width.max(1), border);
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
         let _ = RoundRect(
@@ -191,17 +320,15 @@ pub fn fill_round_border(
         );
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
 /// Draws a rounded outline with a transparent inside.
 pub fn stroke_round(hdc: HDC, rect: RECT, radius: i32, color: COLORREF, width: i32) {
-    // SAFETY: `hdc` is a live device context; the stock hollow brush needs no cleanup and the
-    // pen is deselected and deleted.
+    let pen = cached_pen(color, width);
+    // SAFETY: `hdc` is a live device context; the stock hollow brush and the cached pen are
+    // selected for the call and the previous objects are restored before returning.
     unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), color);
         let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
         let _ = RoundRect(
@@ -215,78 +342,50 @@ pub fn stroke_round(hdc: HDC, rect: RECT, radius: i32, color: COLORREF, width: i
         );
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
 
 /// Fills an ellipse inside `rect`.
 pub fn fill_ellipse(hdc: HDC, rect: RECT, color: COLORREF) {
-    // SAFETY: `hdc` is a live device context; the brush and pen are created here, deselected and
-    // deleted.
+    let brush = cached_brush(color);
+    // SAFETY: `hdc` is a live device context; the cached brush and the stock null pen are
+    // selected for the call and the previous objects are restored before returning.
     unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let pen = GetStockObject(NULL_PEN);
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_pen = SelectObject(hdc, pen);
         let _ = Ellipse(hdc, rect.left, rect.top, rect.right, rect.bottom);
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
 /// Draws a line with the given width.
 pub fn draw_line(hdc: HDC, x0: i32, y0: i32, x1: i32, y1: i32, color: COLORREF, width: i32) {
-    // SAFETY: `hdc` is a live device context; the pen is created here, deselected and deleted.
+    let pen = cached_pen(color, width);
+    // SAFETY: `hdc` is a live device context; the cached pen is selected for the call and the
+    // previous pen is restored before returning.
     unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), color);
         let old = SelectObject(hdc, HGDIOBJ(pen.0));
         let _ = MoveToEx(hdc, x0, y0, None);
         let _ = LineTo(hdc, x1, y1);
         SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
 
 /// Fills a polygon with a solid color.
 pub fn fill_polygon(hdc: HDC, points: &[POINT], color: COLORREF) {
-    // SAFETY: `hdc` is a live device context; the brush and pen are created here, deselected and
-    // deleted. `points` is a valid slice for the duration of the call.
+    let brush = cached_brush(color);
+    // SAFETY: `hdc` is a live device context; the cached brush and the stock null pen are
+    // selected for the call and the previous objects are restored. `points` is a valid slice
+    // for the duration of the call.
     unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let pen = GetStockObject(NULL_PEN);
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_pen = SelectObject(hdc, pen);
         let _ = Polygon(hdc, points);
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-    }
-}
-
-/// Creates a GDI font scaled to the window DPI.
-pub fn create_font(layout: Layout, size: i32, weight: i32, face: PCWSTR) -> HFONT {
-    // SAFETY: `face` is a static wide string and CreateFontW copies its contents into an
-    // independently owned font handle.
-    unsafe {
-        CreateFontW(
-            -layout.px(size),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
-            0,
-            face,
-        )
     }
 }
 
@@ -303,19 +402,19 @@ pub fn draw_text(
     rect: RECT,
     flags: u32,
 ) {
-    let font = create_font(layout, size, weight, face);
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = rect;
-    // SAFETY: `hdc` is a live device context, the font is deselected and deleted after use, and
-    // the text buffer and rectangle stay valid for the call.
-    unsafe {
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, color);
-        DrawTextW(hdc, &mut units, &mut rc, draw_format(flags));
-        SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-    }
+    let font = cached_font(layout, size, weight, face);
+    with_text_units(text, |units| {
+        let mut rc = rect;
+        // SAFETY: `hdc` is a live device context, the cached font is selected for the call and
+        // deselected before returning, and the text buffer and rectangle stay valid.
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, color);
+            DrawTextW(hdc, units, &mut rc, draw_format(flags));
+            SelectObject(hdc, old);
+        }
+    });
 }
 
 /// Measures the advance width of `text` in physical pixels.
@@ -327,17 +426,17 @@ pub fn text_width(
     weight: i32,
     face: PCWSTR,
 ) -> i32 {
-    let font = create_font(layout, size, weight, face);
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let font = cached_font(layout, size, weight, face);
     let mut extent = windows::Win32::Foundation::SIZE::default();
-    // SAFETY: `hdc` is a live device context, the font is deselected and deleted after the
-    // measurement, and the text slice and SIZE output are valid stack values.
-    unsafe {
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
-        let _ = GetTextExtentPoint32W(hdc, &units, &mut extent);
-        SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-    }
+    with_text_units(text, |units| {
+        // SAFETY: `hdc` is a live device context, the cached font is selected for the call and
+        // deselected after the measurement, and the text slice and SIZE output stay valid.
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            let _ = GetTextExtentPoint32W(hdc, units, &mut extent);
+            SelectObject(hdc, old);
+        }
+    });
     extent.cx
 }
 
@@ -372,64 +471,15 @@ pub fn draw_switch(hdc: HDC, rect: RECT, on: bool, hover: bool, radius: i32) {
 }
 
 /// Reads Unicode text from the Windows clipboard. Returns `None` when the clipboard has no text
-/// or is busy.
+/// or is busy. Uses the same capped reader as remote-desktop and desk clipboard sync.
 pub fn clipboard_get_text() -> Option<String> {
-    // SAFETY: the clipboard is opened and closed in this function; the returned handle is owned
-    // by the clipboard and is only read while it is locked.
-    unsafe {
-        OpenClipboard(None).ok()?;
-        let result = (|| {
-            let format = CF_UNICODETEXT.0 as u32;
-            IsClipboardFormatAvailable(format).ok()?;
-            let handle = GetClipboardData(format).ok()?;
-            let global = HGLOBAL(handle.0);
-            let ptr = GlobalLock(global) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-            let mut len = 0usize;
-            // SAFETY: the clipboard text is NUL-terminated; this walks it while the memory is
-            // locked. A hard cap keeps a malformed clipboard from running away.
-            while len < 16_384 && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            // SAFETY: `ptr` points to at least `len` initialized UTF-16 units in the locked
-            // global memory block.
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-            let _ = GlobalUnlock(global);
-            Some(text)
-        })();
-        let _ = CloseClipboard();
-        result
-    }
+    crate::clipboard_win::read_text()
 }
 
-/// Copies `text` to the Windows clipboard. Returns false when the clipboard is busy.
-pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
-    // SAFETY: the clipboard is opened for `hwnd` and closed again; the global memory block is
-    // allocated, filled while locked, and handed to the clipboard on success.
-    unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = units.len() * size_of::<u16>();
-        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
-            let _ = CloseClipboard();
-            return false;
-        };
-        let ptr = GlobalLock(memory) as *mut u16;
-        if ptr.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-        let _ = GlobalUnlock(memory);
-        let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok();
-        let _ = CloseClipboard();
-        ok
-    }
+/// Copies `text` to the Windows clipboard. Returns false when the clipboard stays busy. Uses
+/// the same leak-free writer as remote-desktop and desk clipboard sync.
+pub fn clipboard_set_text(text: &str) -> bool {
+    crate::clipboard_win::write_text(text)
 }
 
 #[cfg(test)]
@@ -447,6 +497,25 @@ mod tests {
             (15, 30, 165, 90)
         );
         assert_eq!(Layout::new(0).dpi, 96);
+    }
+
+    #[test]
+    fn font_cache_reuses_handles_per_key_and_clears() {
+        const SEGOE: PCWSTR = windows::core::w!("Segoe UI");
+        let first = cached_font(Layout::new(96), 12, 400, SEGOE);
+        let again = cached_font(Layout::new(96), 12, 400, SEGOE);
+        assert_eq!(first.0, again.0);
+        let larger_dpi = cached_font(Layout::new(144), 12, 400, SEGOE);
+        assert_ne!(first.0, larger_dpi.0);
+        let bold = cached_font(Layout::new(96), 12, 700, SEGOE);
+        assert_ne!(first.0, bold.0);
+        clear_gdi_caches();
+        CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.fonts.is_empty());
+            assert!(cache.pens.is_empty());
+            assert!(cache.brushes.is_empty());
+        });
     }
 
     #[test]

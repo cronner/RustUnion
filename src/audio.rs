@@ -180,6 +180,16 @@ pub fn convert_to_pcm16(format: &WaveFormat, data: &[u8]) -> Vec<u8> {
     let channels = format.channels as usize;
     let frames = data.len().checked_div(frame_bytes).unwrap_or(0);
     let mut out = Vec::with_capacity(frames * channels * 2);
+    convert_to_pcm16_into(format, data, &mut out);
+    out
+}
+
+/// Appends interleaved samples in `format` as signed 16-bit little-endian PCM to `out`.
+pub fn convert_to_pcm16_into(format: &WaveFormat, data: &[u8], out: &mut Vec<u8>) {
+    let frame_bytes = format.block_align as usize;
+    let channels = format.channels as usize;
+    let frames = data.len().checked_div(frame_bytes).unwrap_or(0);
+    out.reserve(frames.saturating_mul(channels).saturating_mul(2));
     for frame in data.chunks_exact(frame_bytes) {
         match format.encoding {
             SampleEncoding::Pcm16 => out.extend_from_slice(frame),
@@ -205,7 +215,6 @@ pub fn convert_to_pcm16(format: &WaveFormat, data: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// Initializes COM for audio work on the calling thread. Dropping the guard uninitializes COM
@@ -378,10 +387,12 @@ impl SystemAudioCapture {
         ))
     }
 
-    /// Returns interleaved PCM16 chunks captured since the last call. Never blocks; returns an
-    /// empty vector when no audio was played. A device error ends the capture.
-    pub fn poll(&mut self) -> Result<Vec<Vec<u8>>, String> {
-        let mut chunks = Vec::new();
+    /// Appends all interleaved PCM16 audio captured since the last call to `pcm`, replacing its
+    /// previous contents. Uses one reusable buffer instead of one `Vec` per WASAPI packet. Never
+    /// blocks; leaves `pcm` empty when no audio was played. A device error ends the capture.
+    pub fn poll_pcm_into(&mut self, pcm: &mut Vec<u8>) -> Result<(), String> {
+        pcm.clear();
+        let mut packets = 0usize;
         loop {
             // SAFETY: the capture client is valid on this thread.
             let next = unsafe { self.capture.GetNextPacketSize() }
@@ -400,31 +411,28 @@ impl SystemAudioCapture {
             .map_err(|e| format!("audio capture failed: {e}"))?;
             let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
             let frame_bytes = self.format.block_align as usize;
-            let pcm = if silent {
-                // Silent packets are converted to PCM16 too, so size the buffer by the output
-                // format (2 bytes per sample), not by the device mix format.
-                vec![0u8; frames as usize * self.format.channels as usize * 2]
+            if silent {
+                // Silent packets are converted to PCM16 too, so size the added bytes by the
+                // output format (2 bytes per sample), not by the device mix format.
+                let bytes = frames as usize * self.format.channels as usize * 2;
+                pcm.resize(pcm.len() + bytes, 0);
             } else if frames > 0 && !data.is_null() {
                 // SAFETY: WASAPI guarantees `data` points to `frames` frames in the mix format
-                // while the packet is held; the slice is copied before ReleaseBuffer.
+                // while the packet is held; the data is copied before ReleaseBuffer.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
-                convert_to_pcm16(&self.format, bytes)
-            } else {
-                Vec::new()
-            };
+                convert_to_pcm16_into(&self.format, bytes, pcm);
+            }
             // SAFETY: the packet obtained by GetBuffer is released exactly once here.
             unsafe { self.capture.ReleaseBuffer(frames) }
                 .map_err(|e| format!("audio capture failed: {e}"))?;
-            if !pcm.is_empty() {
-                chunks.push(pcm);
-            }
+            packets += 1;
             // Do not loop forever if a driver keeps reporting packets.
-            if chunks.len() >= 64 {
+            if packets >= 64 {
                 break;
             }
         }
-        Ok(chunks)
+        Ok(())
     }
 }
 

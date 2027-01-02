@@ -75,12 +75,15 @@ pub fn normalize_code(input: &str) -> Result<String, PairingError> {
 /// Formats a normalized code in groups of four characters (four groups for a new code, six
 /// groups for an older 24-character code).
 pub fn display_code(canonical: &str) -> String {
-    canonical
-        .as_bytes()
-        .chunks(4)
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect::<Vec<_>>()
-        .join("-")
+    let bytes = canonical.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 4);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        if index > 0 {
+            out.push('-');
+        }
+        out.push_str(&String::from_utf8_lossy(chunk));
+    }
+    out
 }
 
 /// Makes a fresh random pairing code in display form (16 characters, four groups of four).

@@ -84,6 +84,9 @@ struct HostArgs {
     /// Force the software H.264 encoder instead of preferring hardware
     #[arg(long)]
     software: bool,
+    /// Do not encrypt the stream (session data is sent unencrypted; trusted networks only)
+    #[arg(long)]
+    no_encryption: bool,
     /// Do not send system audio to the viewer
     #[arg(long)]
     no_audio: bool,
@@ -140,6 +143,9 @@ struct ViewArgs {
     /// Open the viewer window with this inner size in physical pixels as WIDTHxHEIGHT
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_size)]
     size: Option<(u32, u32)>,
+    /// Do not encrypt the stream (session data is sent unencrypted; trusted networks only)
+    #[arg(long)]
+    no_encryption: bool,
     /// Do not play system audio from the host
     #[arg(long)]
     no_audio: bool,
@@ -182,6 +188,13 @@ struct DeskShareArgs {
     /// Computer name shown on the other PC
     #[arg(long)]
     name: Option<String>,
+    /// Do not encrypt the link (mouse, keyboard, clipboard and audio are sent unencrypted;
+    /// trusted networks only)
+    #[arg(long)]
+    no_encryption: bool,
+    /// Do not send this PC's system audio to the other PC
+    #[arg(long)]
+    no_audio: bool,
 }
 
 #[derive(Args)]
@@ -198,6 +211,13 @@ struct DeskConnectArgs {
     /// Computer name shown on the sharing PC
     #[arg(long)]
     name: Option<String>,
+    /// Do not encrypt the link (mouse, keyboard, clipboard and audio are sent unencrypted;
+    /// trusted networks only)
+    #[arg(long)]
+    no_encryption: bool,
+    /// Do not play the sharing PC's system audio
+    #[arg(long)]
+    no_audio: bool,
 }
 
 #[derive(Args)]
@@ -376,6 +396,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 input: !args.no_input,
                 record_input: args.record_input,
                 software: args.software,
+                encryption: !args.no_encryption,
                 audio: !args.no_audio,
                 clipboard: !args.no_clipboard,
                 adaptive: true,
@@ -468,6 +489,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 // A typed --code that the host refuses is reported; a saved or empty code falls
                 // back to first-contact pairing.
                 allow_pairing_fallback: args.code.is_none(),
+                encryption: !args.no_encryption,
                 audio: !args.no_audio,
                 clipboard: !args.no_clipboard,
                 handoff: args.handoff,
@@ -482,6 +504,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     edge: share.edge.into(),
                     code: share.code,
                     name: share.name,
+                    encryption: !share.no_encryption,
+                    audio: !share.no_audio,
                     approval: None,
                     ..rustunion::desk_win::DeskHostOptions::default()
                 },
@@ -509,6 +533,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         code: connect.code,
                         reconnect: !connect.no_reconnect,
                         name: connect.name,
+                        encryption: !connect.no_encryption,
+                        audio: !connect.no_audio,
                     },
                     Box::new(|_| {}),
                 )

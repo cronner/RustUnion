@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, GetDC, GetDeviceCaps, HDC, HGDIOBJ, InvalidateRect, LOGPIXELSX, PAINTSTRUCT,
+    EndPaint, GetDC, GetDeviceCaps, HBITMAP, HDC, HGDIOBJ, InvalidateRect, LOGPIXELSX, PAINTSTRUCT,
     ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -85,7 +85,7 @@ use crate::settings::{
     BITRATE_CHOICES, FPS_CHOICES, MAX_SIZE_CHOICES, MIN_PORT, QualityPreset, Settings,
 };
 use crate::textfield::{FieldId, TextField};
-use crate::uikit::{Layout, wide};
+use crate::uikit::{Layout, clear_gdi_caches, wide};
 use crate::update_check::{self, UpdateStatus};
 use crate::wol;
 
@@ -233,9 +233,11 @@ impl Page {
 pub(crate) enum ToggleId {
     AllowLan,
     DeskAllowLan,
+    DeskAudio,
     RemoteInput,
     ShowCursor,
     SoftwareEncoder,
+    Encryption,
     SoftwareDecoder,
     ViewerFullscreen,
     Autostart,
@@ -402,6 +404,8 @@ pub(crate) struct HostLive {
     pub phase: HostPhase,
     pub addr: Option<String>,
     pub last_error: Option<String>,
+    /// One-shot reason for a rejected connection, shown in the footer notice.
+    pub notice: Option<String>,
     pub version: u64,
 }
 
@@ -411,6 +415,7 @@ impl HostLive {
             phase: HostPhase::Stopped,
             addr: None,
             last_error: None,
+            notice: None,
             version: 0,
         }
     }
@@ -452,6 +457,7 @@ impl HostLive {
                 };
             }
             HostEvent::SessionError(error) => {
+                self.notice = Some(error.clone());
                 self.last_error = Some(error);
             }
             HostEvent::Stopped => {
@@ -722,6 +728,65 @@ impl UpdateUi {
     }
 }
 
+/// Shared self-test state updated by a background thread and read by the UI.
+#[derive(Default)]
+pub(crate) struct SelfTestUi {
+    pub running: bool,
+    pub result: Option<Vec<Check>>,
+    pub version: u64,
+}
+
+/// Persistent off-screen bitmap for the app window. It is resized only when the client size
+/// changes; the GDI objects are released on drop.
+struct BackBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // SAFETY: `reference` is a live device context. The created memory DC and bitmap are
+        // checked before use and released in Drop.
+        unsafe {
+            let dc = CreateCompatibleDC(Some(reference));
+            if dc.0.is_null() {
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(reference, width, height);
+            if bitmap.0.is_null() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+            Some(BackBuffer {
+                dc,
+                bitmap,
+                old,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the memory DC, bitmap and previous object belong to this back buffer created
+        // by `BackBuffer::new`; the old object is restored before the bitmap and DC are freed.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 /// The open log view modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogModal {
@@ -737,6 +802,8 @@ pub(crate) struct AppState {
     pub dpi: u32,
     pub client_w: i32,
     pub client_h: i32,
+    /// Reusable paint buffer, resized only when the client size changes.
+    backbuffer: Option<BackBuffer>,
     pub window_active: bool,
     /// Show keyboard focus rings; mouse clicks keep the UI quiet.
     pub show_focus_ring: bool,
@@ -768,6 +835,8 @@ pub(crate) struct AppState {
     pub approvals: Arc<ApprovalCenter>,
     /// The request the modal prompt shows now (mirrors `approvals.pending()`).
     pub pending_approval: Option<PendingApproval>,
+    /// Last approval queue version copied into `pending_approval`.
+    pub approvals_seen: u64,
     pub scan: ScanUi,
     /// The viewer runs in its own process (`rustunion view ...`); the viewer window library needs
     /// the main thread of a process.
@@ -793,6 +862,9 @@ pub(crate) struct AppState {
     /// Shared update-check result and the last version the UI saw.
     pub update_live: Arc<Mutex<UpdateUi>>,
     pub update_seen: u64,
+    /// Shared self-test result and the last version the UI saw.
+    pub self_test_live: Arc<Mutex<SelfTestUi>>,
+    pub self_test_seen: u64,
     /// Self-test result modal; `None` when closed.
     pub diag_modal: Option<Vec<Check>>,
     /// Log view modal; `None` when closed.
@@ -885,6 +957,26 @@ impl AppState {
     pub(crate) fn login_summary(&self) -> String {
         format!("tray; same code {}", self.code)
     }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        clear_gdi_caches();
+    }
+}
+
+/// Returns the reusable back buffer for `width × height`, rebuilding it only when the client
+/// size changed. Falls back to `None` when Windows cannot create the bitmap.
+fn backbuffer_dc(state: &mut AppState, reference: HDC, width: i32, height: i32) -> Option<HDC> {
+    let matches = state
+        .backbuffer
+        .as_ref()
+        .is_some_and(|buffer| buffer.width == width && buffer.height == height);
+    if !matches {
+        state.backbuffer = None;
+        state.backbuffer = BackBuffer::new(reference, width, height);
+    }
+    state.backbuffer.as_ref().map(|buffer| buffer.dc)
 }
 
 fn invalidate(hwnd: HWND) {
@@ -1281,6 +1373,21 @@ fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
                 ));
             }
         }
+        ToggleId::DeskAudio => {
+            state.settings.desk_audio = !state.settings.desk_audio;
+            save_settings(state);
+            if state.desk_running() {
+                let text = match state.desk_snapshot().role {
+                    DeskRole::Host => {
+                        "Saved. Stop sharing input and start again to use the new option."
+                    }
+                    DeskRole::Client => {
+                        "Saved. Stop Use input and start again to use the new option."
+                    }
+                };
+                state.notice = Some(Notice::info(text));
+            }
+        }
         ToggleId::RemoteInput => {
             state.settings.remote_input = !state.settings.remote_input;
             save_settings(state);
@@ -1295,6 +1402,23 @@ fn toggle_setting(state: &mut AppState, toggle: ToggleId) {
             state.settings.software_encoder = !state.settings.software_encoder;
             save_settings(state);
             sync_login_entry(state);
+        }
+        ToggleId::Encryption => {
+            state.settings.encryption = !state.settings.encryption;
+            save_settings(state);
+            sync_login_entry(state);
+            let text = if state.host_running() || state.desk_running() {
+                if state.settings.encryption {
+                    "Saved. Stop and start again to encrypt the connection."
+                } else {
+                    "Saved. Data is sent unencrypted. Stop and start again to use the new option."
+                }
+            } else if state.settings.encryption {
+                "Saved. New connections are encrypted."
+            } else {
+                "Saved. Session data is sent unencrypted. Use only on a trusted network."
+            };
+            state.notice = Some(Notice::info(text));
         }
         ToggleId::SoftwareDecoder => {
             state.settings.software_decoder = !state.settings.software_decoder;
@@ -1412,6 +1536,7 @@ fn start_sharing(state: &mut AppState) {
         input: settings.remote_input,
         record_input: None,
         software: settings.software_encoder,
+        encryption: settings.encryption,
         audio: settings.audio,
         clipboard: settings.clipboard,
         adaptive: settings.adaptive,
@@ -1435,6 +1560,7 @@ fn start_sharing(state: &mut AppState) {
         live_guard.phase = HostPhase::Starting;
         live_guard.addr = None;
         live_guard.last_error = None;
+        live_guard.notice = None;
         live_guard.version = live_guard.version.wrapping_add(1);
     }
     let live_thread = Arc::clone(&live);
@@ -1539,6 +1665,8 @@ fn start_desk_host(state: &mut AppState) {
         name: None,
         approval: Some(Arc::clone(&state.approvals)),
         video: Arc::clone(&state.desk.video),
+        encryption: state.settings.encryption,
+        audio: state.settings.desk_audio,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -1631,6 +1759,8 @@ fn start_desk_client(state: &mut AppState) {
         code,
         reconnect: true,
         name: None,
+        encryption: state.settings.encryption,
+        audio: state.settings.desk_audio,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -1906,8 +2036,8 @@ pub(crate) fn desk_status_summary(running: bool, role: DeskRole) -> &'static str
     }
 }
 
-fn copy_to_clipboard(hwnd: HWND, state: &mut AppState, text: &str, what: &str) {
-    if crate::uikit::clipboard_set_text(hwnd, text) {
+fn copy_to_clipboard(state: &mut AppState, text: &str, what: &str) {
+    if crate::uikit::clipboard_set_text(text) {
         state.notice = Some(Notice::info(format!("{what} copied.")));
     } else {
         state.notice = Some(Notice::error("Could not copy: the clipboard is busy."));
@@ -1931,6 +2061,42 @@ pub(crate) fn update_status_text(phase: &UpdatePhase) -> String {
         UpdatePhase::Done(UpdateStatus::Failed(error)) => {
             format!("Could not check for updates: {error}")
         }
+    }
+}
+
+/// Runs the local self-test on a background thread; the poll timer opens the result modal.
+fn start_self_test(state: &mut AppState) {
+    let live = Arc::clone(&state.self_test_live);
+    {
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.running {
+            state.notice = Some(Notice::info("The self-test is already running..."));
+            return;
+        }
+        guard.running = true;
+        guard.result = None;
+    }
+    state.notice = Some(Notice::info("Running self-test..."));
+    let data_dir = state.data_dir.clone();
+    let spawned = thread::Builder::new()
+        .name("rustunion-selftest".into())
+        .spawn(move || {
+            let checks = diagnostics::run_self_test(&data_dir);
+            let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+            guard.result = Some(checks);
+            guard.running = false;
+            guard.version = guard.version.wrapping_add(1);
+        });
+    if let Err(error) = spawned {
+        let mut guard = state
+            .self_test_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.version = guard.version.wrapping_add(1);
+        state.notice = Some(Notice::error(format!(
+            "Could not start the self-test: {error}"
+        )));
     }
 }
 
@@ -2118,22 +2284,54 @@ fn recent_uses_port(address: &str, port: u16) -> bool {
     }
 }
 
+/// Fixed list of state indices of Recent PCs entries, built without a heap allocation.
+pub(crate) struct RecentIndices {
+    items: [usize; recent::MAX_RECENT],
+    len: usize,
+}
+
+impl RecentIndices {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, usize> {
+        self.items[..self.len].iter()
+    }
+}
+
+impl IntoIterator for RecentIndices {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, { recent::MAX_RECENT }>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let len = self.len;
+        self.items.into_iter().take(len)
+    }
+}
+
 /// State indices of the Recent PCs entries shown on Connect (stream port, `desk == false`) or
 /// Use input (desk port, `desk == true`).
-pub(crate) fn recent_indices(state: &AppState, desk: bool) -> Vec<usize> {
+pub(crate) fn recent_indices(state: &AppState, desk: bool) -> RecentIndices {
     let port = if desk {
         DESK_DEFAULT_PORT
     } else {
         state.settings.port
     };
-    state
-        .recent
-        .iter()
-        .enumerate()
-        .filter(|(_, pc)| recent_uses_port(&pc.address, port))
-        .map(|(index, _)| index)
-        .take(recent::MAX_RECENT)
-        .collect()
+    let mut out = RecentIndices {
+        items: [0; recent::MAX_RECENT],
+        len: 0,
+    };
+    for (index, pc) in state.recent.iter().enumerate() {
+        if recent_uses_port(&pc.address, port) {
+            out.items[out.len] = index;
+            out.len += 1;
+            if out.len == recent::MAX_RECENT {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn host_ipv4(address: &str) -> Option<Ipv4Addr> {
@@ -2412,6 +2610,9 @@ fn connect_viewer(state: &mut AppState) {
     if state.settings.viewer_fullscreen {
         command.arg("--fullscreen");
     }
+    if !state.settings.encryption {
+        command.arg("--no-encryption");
+    }
     match command.spawn() {
         Ok(child) => {
             state.viewer_handle = Some(child);
@@ -2478,6 +2679,7 @@ fn answer_approval(state: &mut AppState, approve: bool) {
     state.hot = None;
     state.pressed = None;
     state.pending_approval = state.approvals.pending();
+    state.approvals_seen = state.approvals.version();
     state.focus = if state.pending_approval.is_some() {
         Focus::Target(Target::ApprovalApprove)
     } else {
@@ -2516,11 +2718,11 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
         }
         Target::CopyCode => {
             let code = state.code.clone();
-            copy_to_clipboard(hwnd, state, &code, "Pairing code");
+            copy_to_clipboard(state, &code, "Pairing code");
         }
         Target::CopyAddress => {
             let address = state.connect_address();
-            copy_to_clipboard(hwnd, state, &address, "Address");
+            copy_to_clipboard(state, &address, "Address");
         }
         Target::RefreshCode => refresh_pairing_code(state),
         Target::SettingsTab(index) => {
@@ -2568,14 +2770,7 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
                 state.notice = Some(Notice::error("Could not open the download page."));
             }
         }
-        Target::RunSelfTest => {
-            let checks = diagnostics::run_self_test(&state.data_dir);
-            state.diag_modal = Some(checks);
-            state.focus = Focus::Target(Target::CloseModal);
-            state.hot = None;
-            state.pressed = None;
-            state.notice = None;
-        }
+        Target::RunSelfTest => start_self_test(state),
         Target::ViewLog => {
             state.log_modal = Some(LogModal {
                 scroll_from_bottom: 0,
@@ -2589,7 +2784,7 @@ fn activate(state: &mut AppState, hwnd: HWND, target: Target) {
             if text.is_empty() {
                 state.notice = Some(Notice::info("The log is empty."));
             } else {
-                copy_to_clipboard(hwnd, state, &text, "Log");
+                copy_to_clipboard(state, &text, "Log");
             }
         }
         Target::ClearLog => {
@@ -2797,6 +2992,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                         ToggleId::RemoteInput,
                         ToggleId::ShowCursor,
                         ToggleId::SoftwareEncoder,
+                        ToggleId::Encryption,
                     ] {
                         order.push(Focus::Target(Target::Toggle(toggle)));
                     }
@@ -2826,6 +3022,7 @@ fn focus_order(state: &AppState) -> Vec<Focus> {
                 }
                 SettingsTab::MouseKeyboard => {
                     order.push(Focus::Target(Target::Toggle(ToggleId::DeskAllowLan)));
+                    order.push(Focus::Target(Target::Toggle(ToggleId::DeskAudio)));
                 }
                 SettingsTab::Tools => {
                     order.push(Focus::Target(Target::CheckUpdates));
@@ -2880,7 +3077,7 @@ fn move_focus(hwnd: HWND, state: &mut AppState, delta: i32) {
     }
 }
 
-fn targets(state: &AppState) -> Vec<(RECT, Target)> {
+fn targets(state: &AppState) -> crate::app_view::Targets {
     crate::app_view::targets(state)
 }
 
@@ -2990,12 +3187,12 @@ fn handle_field_key(hwnd: HWND, state: &mut AppState, vk: u16, lparam: LPARAM) -
         }
         VK_KEY_C if ctrl && !repeat => {
             if let Some(text) = state.field(id).selected_text() {
-                crate::uikit::clipboard_set_text(hwnd, &text);
+                crate::uikit::clipboard_set_text(&text);
             }
         }
         VK_KEY_X if ctrl && !repeat => {
             if let Some(text) = state.field_mut(id).cut() {
-                crate::uikit::clipboard_set_text(hwnd, &text);
+                crate::uikit::clipboard_set_text(&text);
                 text_changed = true;
             }
         }
@@ -3104,12 +3301,12 @@ fn handle_field_message(hwnd: HWND, state: &mut AppState, msg: u32) -> bool {
         }
         WM_COPY => {
             if let Some(text) = state.field(id).selected_text() {
-                crate::uikit::clipboard_set_text(hwnd, &text);
+                crate::uikit::clipboard_set_text(&text);
             }
         }
         WM_CUT => {
             if let Some(text) = state.field_mut(id).cut() {
-                crate::uikit::clipboard_set_text(hwnd, &text);
+                crate::uikit::clipboard_set_text(&text);
                 if id == FieldId::Port {
                     apply_port_from_field(state, false);
                 }
@@ -3149,17 +3346,45 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
         }
     }
     // Bring the window forward when another PC asks to connect and show the prompt.
-    let pending = state.approvals.pending();
-    if pending != state.pending_approval {
-        let appeared = state.pending_approval.is_none() && pending.is_some();
-        state.pending_approval = pending;
-        if appeared {
-            state.focus = Focus::Target(Target::ApprovalApprove);
-            restore_from_tray(hwnd, state);
-        } else if state.pending_approval.is_none() {
-            state.focus = Focus::None;
+    let approval_version = state.approvals.version();
+    if approval_version != state.approvals_seen {
+        state.approvals_seen = approval_version;
+        let pending = state.approvals.pending();
+        if pending != state.pending_approval {
+            let appeared = state.pending_approval.is_none() && pending.is_some();
+            state.pending_approval = pending;
+            if appeared {
+                state.focus = Focus::Target(Target::ApprovalApprove);
+                restore_from_tray(hwnd, state);
+            } else if state.pending_approval.is_none() {
+                state.focus = Focus::None;
+            }
+            dirty = true;
         }
-        dirty = true;
+    }
+    {
+        let finished = {
+            let mut live = state
+                .self_test_live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if live.version != state.self_test_seen {
+                state.self_test_seen = live.version;
+                Some(live.result.take())
+            } else {
+                None
+            }
+        };
+        if let Some(result) = finished {
+            if let Some(checks) = result {
+                state.diag_modal = Some(checks);
+                state.focus = Focus::Target(Target::CloseModal);
+                state.hot = None;
+                state.pressed = None;
+                state.notice = None;
+            }
+            dirty = true;
+        }
     }
     // Explorer may start a little after the app at Windows login, or restart later; keep trying
     // to register the tray icon while the window is hidden.
@@ -3223,10 +3448,20 @@ fn poll_background(hwnd: HWND, state: &mut AppState) -> bool {
         dirty = true;
     }
     {
-        let live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
-        if live.version != state.host.seen_version {
-            state.host.seen_version = live.version;
+        let (notice, changed) = {
+            let mut live = state.host.live.lock().unwrap_or_else(|e| e.into_inner());
+            if live.version != state.host.seen_version {
+                state.host.seen_version = live.version;
+                (live.notice.take(), true)
+            } else {
+                (None, false)
+            }
+        };
+        if changed {
             dirty = true;
+        }
+        if let Some(notice) = notice {
+            state.notice = Some(Notice::error(notice));
         }
     }
     if state
@@ -3465,17 +3700,15 @@ unsafe extern "system" fn app_wndproc(
                 state.client_h = (client.bottom - client.top).max(1);
                 let width = state.client_w;
                 let height = state.client_h;
-                // SAFETY: `hdc` is our live paint DC; the memory DC and bitmap are created from
-                // it and released before EndPaint.
-                unsafe {
-                    let memory = CreateCompatibleDC(Some(hdc));
-                    let bitmap = CreateCompatibleBitmap(hdc, width, height);
-                    let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                if let Some(memory) = backbuffer_dc(state, hdc, width, height) {
                     crate::app_view::paint(hwnd, memory, state);
-                    let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
-                    SelectObject(memory, old);
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                    let _ = DeleteDC(memory);
+                    // SAFETY: `hdc` is the live paint DC and `memory` is the live persistent
+                    // back buffer of the same client size; both stay valid for the call.
+                    unsafe {
+                        let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
+                    }
+                } else {
+                    crate::app_view::paint(hwnd, hdc, state);
                 }
             }
             // SAFETY: `paint` was filled by BeginPaint above and matches `hdc`.
@@ -3646,6 +3879,8 @@ unsafe extern "system" fn app_wndproc(
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
                 state.dpi = ((wparam.0 >> 16) & 0xFFFF).max(96) as u32;
+                clear_gdi_caches();
+                state.backbuffer = None;
                 // A drag of the Other PC screen stores pixel positions at the old DPI; cancel
                 // it so the tile and the snap side are measured with one DPI.
                 if state.desk_drag.take().is_some() {
@@ -3872,7 +4107,7 @@ unsafe extern "system" fn app_wndproc(
                 // SAFETY: the state pointer is live for this message.
                 let state = unsafe { &mut *state_ptr };
                 if let Some(modal) = state.log_modal.as_mut() {
-                    let total = logbuf::recent_lines().len();
+                    let total = logbuf::len();
                     let max_scroll = total.saturating_sub(crate::app_view::LOG_MODAL_LINES);
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     if delta > 0 {
@@ -4322,6 +4557,7 @@ fn show_app_with(start_page: Page, start_in_tray: bool, after_restart: bool) -> 
         dpi,
         client_w: layout.px(CLIENT_W),
         client_h: layout.px(CLIENT_H),
+        backbuffer: None,
         window_active: true,
         show_focus_ring: false,
         hot: None,
@@ -4358,6 +4594,7 @@ fn show_app_with(start_page: Page, start_in_tray: bool, after_restart: bool) -> 
         desk_drag: None,
         approvals: Arc::new(ApprovalCenter::new()),
         pending_approval: None,
+        approvals_seen: 0,
         scan: ScanUi::default(),
         viewer_handle: None,
         autostart_active: false,
@@ -4373,6 +4610,8 @@ fn show_app_with(start_page: Page, start_in_tray: bool, after_restart: bool) -> 
         elevated: is_elevated(),
         update_live: Arc::new(Mutex::new(UpdateUi::new())),
         update_seen: 0,
+        self_test_live: Arc::new(Mutex::new(SelfTestUi::default())),
+        self_test_seen: 0,
         diag_modal: None,
         log_modal: None,
         last_tray_tip: String::new(),
@@ -4606,6 +4845,10 @@ mod tests {
                 .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAllowLan))
         );
         assert!(
+            list.iter()
+                .any(|(_, t)| *t == Target::Toggle(ToggleId::DeskAudio))
+        );
+        assert!(
             !list
                 .iter()
                 .any(|(_, t)| *t == Target::Toggle(ToggleId::AllowLan))
@@ -4807,6 +5050,7 @@ mod tests {
         );
         live.apply(HostEvent::SessionError("boom".into()));
         assert_eq!(live.last_error.as_deref(), Some("boom"));
+        assert_eq!(live.notice.as_deref(), Some("boom"));
         live.apply(HostEvent::Stopped);
         assert_eq!(live.phase, HostPhase::Stopped);
     }
@@ -5029,6 +5273,7 @@ mod tests {
             dpi: 96,
             client_w: 960,
             client_h: 640,
+            backbuffer: None,
             window_active: true,
             show_focus_ring: false,
             hot: None,
@@ -5066,6 +5311,7 @@ mod tests {
             desk_drag: None,
             approvals: Arc::new(ApprovalCenter::new()),
             pending_approval: None,
+            approvals_seen: 0,
             viewer_handle: None,
             autostart_active: false,
             autostart_error: None,
@@ -5080,6 +5326,8 @@ mod tests {
             elevated: false,
             update_live: Arc::new(Mutex::new(UpdateUi::new())),
             update_seen: 0,
+            self_test_live: Arc::new(Mutex::new(SelfTestUi::default())),
+            self_test_seen: 0,
             diag_modal: None,
             log_modal: None,
             last_tray_tip: String::new(),
@@ -5350,6 +5598,13 @@ mod tests {
             Target::Toggle(ToggleId::DeskAutostart),
         );
         assert!(state.settings.desk_autostart);
+        assert!(state.settings.desk_audio);
+        activate(
+            &mut state,
+            HWND::default(),
+            Target::Toggle(ToggleId::DeskAudio),
+        );
+        assert!(!state.settings.desk_audio);
         assert_eq!(Settings::load(&dir), state.settings);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5426,5 +5681,95 @@ mod tests {
     #[test]
     fn elevated_restart_waits_for_the_old_instance() {
         assert!(RESTART_MUTEX_RETRY * RESTART_MUTEX_ATTEMPTS as u32 >= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn encryption_toggle_saves_and_explains_the_change() {
+        let mut state = test_state();
+        let dir =
+            std::env::temp_dir().join(format!("rustunion-encryption-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.data_dir = dir.clone();
+        state.page = Page::Settings;
+        state.settings_tab = SettingsTab::RemoteDesktop;
+        assert!(state.settings.encryption);
+        activate(
+            &mut state,
+            HWND::default(),
+            Target::Toggle(ToggleId::Encryption),
+        );
+        assert!(!state.settings.encryption);
+        assert_eq!(Settings::load(&dir), state.settings);
+        let notice = state.notice.as_ref().expect("notice").text.clone();
+        assert!(notice.contains("unencrypted"), "{notice}");
+        activate(
+            &mut state,
+            HWND::default(),
+            Target::Toggle(ToggleId::Encryption),
+        );
+        assert!(state.settings.encryption);
+        assert_eq!(Settings::load(&dir), state.settings);
+        let notice = state.notice.as_ref().expect("notice").text.clone();
+        assert!(notice.contains("encrypted"), "{notice}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_toggles_fit_above_the_footer_and_encryption_is_in_the_focus_order() {
+        let mut state = test_state();
+        state.page = Page::Settings;
+        state.settings_tab = SettingsTab::RemoteDesktop;
+        let order = focus_order(&state);
+        let encryption = order
+            .iter()
+            .position(|focus| *focus == Focus::Target(Target::Toggle(ToggleId::Encryption)))
+            .expect("encryption toggle in focus order");
+        let software = order
+            .iter()
+            .position(|focus| *focus == Focus::Target(Target::Toggle(ToggleId::SoftwareEncoder)))
+            .expect("software encoder toggle in focus order");
+        assert_eq!(encryption, software + 1);
+        let list = targets(&state);
+        let rect_of = |wanted: Target| {
+            list.iter()
+                .find(|(_, target)| *target == wanted)
+                .map(|(rect, _)| *rect)
+                .unwrap_or_else(|| panic!("missing target {wanted:?}"))
+        };
+        let toggles = [
+            ToggleId::AllowLan,
+            ToggleId::RemoteInput,
+            ToggleId::ShowCursor,
+            ToggleId::SoftwareEncoder,
+            ToggleId::Encryption,
+            ToggleId::Autostart,
+            ToggleId::DeskAutostart,
+        ];
+        let rects: Vec<RECT> = toggles
+            .iter()
+            .map(|toggle| rect_of(Target::Toggle(*toggle)))
+            .collect();
+        let footer_top = state.client_h - 42;
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(
+                rect.bottom <= footer_top,
+                "{:?} overlaps the footer notice band",
+                toggles[index]
+            );
+            assert!(
+                rect.top >= 96,
+                "{:?} is above the Settings cards",
+                toggles[index]
+            );
+        }
+        for (i, first) in rects.iter().enumerate() {
+            for (j, second) in rects.iter().enumerate().skip(i + 1) {
+                let overlap = first.left < second.right
+                    && second.left < first.right
+                    && first.top < second.bottom
+                    && second.top < first.bottom;
+                assert!(!overlap, "{:?} overlaps {:?}", toggles[i], toggles[j]);
+            }
+        }
     }
 }

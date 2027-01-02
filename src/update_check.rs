@@ -336,7 +336,7 @@ fn find_json_string(json: &str, key: &str) -> Option<String> {
 fn parse_json_string(json: &str, start: usize) -> Option<String> {
     let mut result = String::new();
     let mut chars = json[start..].char_indices();
-    while let Some((offset, ch)) = chars.next() {
+    while let Some((_, ch)) = chars.next() {
         match ch {
             '"' => return Some(result),
             '\\' => {
@@ -377,7 +377,6 @@ fn parse_json_string(json: &str, start: usize) -> Option<String> {
                     }
                     other => result.push(other),
                 }
-                let _ = offset;
             }
             c if (c as u32) < 0x20 => return None,
             c => result.push(c),

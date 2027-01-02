@@ -159,6 +159,12 @@ Wake-on-LAN on **Connect** and **Use input**, and viewer shortcuts F11, `Ctrl+Sh
 `Ctrl+Shift+B`, `Ctrl+Shift+Q`. None of these has run on two real PCs yet; the steps below
 are the manual checklist for them.
 
+**Changes in 2027.1.5 (desk protocol version 7), not yet tested on two PCs:** desk mode sends the
+sharing PC's system audio (WASAPI loopback of the default output) to the PC with control,
+which plays it on its own default output while it has control; audio starts when control
+crosses the edge and stops when control returns. Desk mode also keeps control while a UAC
+prompt or the lock screen is open. Both PCs must run the same build or the handshake fails.
+
 ## Before you start
 
 - Both PCs: Windows 10 version 1903 or newer and the same RustUnion release
@@ -176,7 +182,9 @@ are the manual checklist for them.
   is the remote desktop host's switch and does not change mouse & keyboard sharing;
   **Allow another PC** is on the **Mouse & keyboard** tab and on **Share input**.
 - Use a normal desktop session on both PCs. UAC prompts, the lock screen and other secure
-  desktops are outside desk mode.
+  desktops are outside desk mode: they cannot receive synthetic input. While one is open on
+  the PC with control, that PC keeps control and input resumes when it closes (see the
+  checklist item under **Check the mouse and keyboard**).
 - Close full-screen exclusive games; some games and anti-cheat tools block synthetic input.
 
 ## Set it up
@@ -220,10 +228,15 @@ On the sharing PC:
       other PC instead of bouncing back. Move it `8` px further inward (`16` px from the top
       edge, down the screen), then back to the top edge: control returns just inside the
       sharing PC's top edge.
+- [ ] Choose **Bottom** on the sharing PC, move the pointer into its bottom edge and keep
+      moving downward: the pointer enters at the bottom of the other PC, `8` px inside, and
+      stays on the other PC instead of bouncing back. Move it `8` px further inward (`16` px
+      from the bottom edge, up the screen), then back to the bottom edge: control returns
+      just inside the sharing PC's bottom edge.
 - [ ] Move the pointer on the other PC at a normal pace and across the screen: the speed
       matches the sharing PC's pointer (also when the PCs have different display scaling, for
       example 150% and 100%, or different Windows pointer-speed settings). Small slow moves
-      are smooth and do not jump. Both PCs must run the same build (desk protocol version 6).
+      are smooth and do not jump. Both PCs must run the same build (desk protocol version 7).
 - [ ] Click, double-click, right-click and drag on the other PC.
 - [ ] Use the wheel (and a tilt wheel or horizontal wheel, if the mouse has one).
 - [ ] Type on the other PC: letters, capital letters, symbols, `Enter`, `Tab`, `Backspace`,
@@ -236,6 +249,15 @@ On the sharing PC:
       Control returns to the sharing PC with the pointer just inside the chosen edge.
 - [ ] Enter the other PC again and press `Ctrl+Alt+Q` on the sharing PC's physical keyboard.
       Control returns at once.
+- [ ] With the other PC under control, raise a UAC prompt on it (for example open the other
+      PC's Start menu with the remote keyboard and choose an administrator program such as
+      Command Prompt → **Run as administrator**). The pointer stops on the other PC and the
+      log shows `Remote input is blocked while the secure desktop is open` once; control is
+      kept (no `ControlReturned`/`Local` state on the sharing PC). Answer or cancel the prompt
+      on the other PC with its own mouse or keyboard: afterwards the pointer and keyboard work
+      again at once without crossing the edge, and no key or button is stuck. Repeat and press
+      `Ctrl+Alt+Q` on the sharing PC while the UAC prompt is open: control returns at once.
+      (Not yet tested on two PCs.)
 - [ ] Press `Caps Lock` once while the other PC has control: both PCs agree on its state after
       control returns, and no key stays held.
 
@@ -264,8 +286,8 @@ On the sharing PC:
       keeps it (it is saved in `host-code.txt`).
 - [ ] Open **Settings**: the tabs **Remote desktop**, **Mouse & keyboard** and **Tools** show
       separate cards. The remote desktop, startup, video and viewer options are only on
-      **Remote desktop**; the **Mouse & keyboard** tab has only **Allow another PC** and the
-      notes; **Tools** has Updates, Administrator and Diagnostics cards.
+      **Remote desktop**; the **Mouse & keyboard** tab has **Allow another PC**, **System
+      audio** and the notes; **Tools** has Updates, Administrator and Diagnostics cards.
 - [ ] An older 24-character code in `host-code.txt` or typed on **Connect** / **Use input**
       still connects (backward compatibility).
 
@@ -342,7 +364,7 @@ On the sharing PC:
 
 ## Check the installer
 
-- [ ] Run `rustunion-2027.1.4-windows-x64-setup.exe` as a normal user: no administrator
+- [ ] Run `rustunion-2027.1.5-windows-x64-setup.exe` as a normal user: no administrator
       prompt appears, the app is installed under `%LOCALAPPDATA%\Programs\RustUnion`, and the
       Start menu shortcut opens RustUnion. Check the optional desktop shortcut and the
       optional **Start with Windows** task separately.
@@ -367,6 +389,28 @@ While both PCs show connected (control can be on either PC):
 - [ ] Copying text on either PC replaces the other PC's clipboard (text only).
 - [ ] After **Stop** or closing the link, copying on one PC no longer changes the other PC's
       clipboard.
+
+## Check desk-mode sound
+
+With both PCs connected in desk mode and each PC using its default playback device:
+
+- [ ] Play music on the sharing PC, then move the pointer across the edge: the sound plays
+      on the PC with control within about a second and stays in sync.
+- [ ] While the other PC has control, start a video on the sharing PC with the shared
+      keyboard: its sound plays on the PC with control too.
+- [ ] Move the pointer back to the sharing PC's edge (or press `Ctrl+Alt+Q` on the sharing
+      PC): sound on the other PC stops at once, and the sharing PC plays its own sound as
+      usual.
+- [ ] Cross the edge again: the sound comes back.
+- [ ] Hand off a window playing video with sound: the sound is heard on the PC with control.
+- [ ] Stop **Share input** or disconnect while the other PC has control: sound on the other
+      PC stops and the session ends cleanly.
+- [ ] Switch **System audio** off on **Settings → Mouse & keyboard** (or start with
+      `--no-audio`) and start the desk link again: the PC with control hears no sound from
+      the sharing PC, and the desk link still works.
+- [ ] If the sharing PC has no playback device (or the PC with control has no output
+      device): the session continues without sound and the log shows
+      `desk system audio is off` or `desk system audio playback unavailable`.
 
 ## Check window handoff
 
@@ -435,9 +479,14 @@ On both PCs, start remote desktop sharing with **Settings → Remote desktop** d
       and Windows wakes up. **Connect** also wakes a saved MAC automatically. After 8 hosts,
       the oldest leaves the list. On two PCs, `recent_pcs.tsv` in `%LOCALAPPDATA%\RustUnion`
       on the PC that connected holds the entries.
-- [ ] **Tools → Diagnostics:** **Run self-test** opens a modal with 10 checks; **View log**
-      shows the last 300 log lines (mouse wheel scrolls), **Copy log** / **Clear log** work,
-      and the log is not saved to disk.
+- [ ] **Tools → Diagnostics:** **Run self-test** opens a modal with 10 checks and the
+      window stays responsive while they run; **View log** shows the last 300 log lines
+      (mouse wheel scrolls), **Copy log** / **Clear log** work, and the log is not saved to
+      disk.
+- [ ] **Idle and load:** with the app open but no session running, the window repaints
+      smoothly after resizing (no flicker or missing content). During a stream with sound,
+      video and audio stay smooth together, and memory use does not grow over several
+      minutes.
 - [ ] **Tools → Updates:** at startup and with **Check for updates**, the status shows
       `Checking...`, then `up to date` or `Version ... is available` with **Download page**
       (opens the GitHub release page in the default browser). Disconnect the network: it
@@ -450,6 +499,22 @@ On both PCs, start remote desktop sharing with **Settings → Remote desktop** d
 - [ ] **Desk link:** with two builds, the **Use input** / **Share input** log shows a version
       mismatch note; the link still works. Handoff: the handed-off viewer title shows
       `Ctrl+Shift+B: send back` and the chord returns the window.
+- [ ] **Encryption off (LAN only test):** turn **Encrypt connections** off on **Settings →
+      Remote desktop** on both PCs (or start the CLI with `--no-encryption` on both). The
+      toggle notice says `Saved. Session data is sent unencrypted. Use only on a trusted
+      network.` (and, while a host or desk task runs, to stop and start it again). Start
+      **Share** / **Share input** again and connect from the other PC: both sides log
+      `Unencrypted channel established with ... (encryption is off)`, the connection and
+      video/input/audio work, and a network capture shows plain text instead of Noise
+      frames. With typed pairing codes and first contact the six-digit confirmation code
+      still matches on both PCs. Then set encryption on at one PC only and connect: the
+      connection is refused on both sides with `encryption settings do not match: this PC
+      has encryption on and the other PC has it off ...` (the same in desk mode, shown in
+      the app as `A PC at ... was rejected: ...`), the connecting PC stops with the message
+      and does not retry in a loop (the viewer window keeps it in its title; Use input
+      shows `Stopped: ...`), and it is not reported as a wrong pairing code. Also check **Connect**: the
+      viewer stays encrypted while the saved setting is on and logs the unencrypted line
+      when it is off.
 
 ## If something does not work
 
@@ -458,10 +523,11 @@ On both PCs, start remote desktop sharing with **Settings → Remote desktop** d
 | `waiting for the other PC` never changes | Address and port 4260, the firewall rule on the sharing PC, and that both PCs are on the same network. |
 | **Find** finds no PC, or `desk connect` without an address reports none | UDP 4260 must be allowed on the sharing PC (Windows Firewall, Private network); the sharing PC must be sharing input (**Share input → Share**) with **Allow another PC on the network** on (or `--bind 0.0.0.0`); both PCs must be on the same network and not on guest Wi-Fi or VLAN isolation. Typing the address always works. |
 | Pairing or handshake errors | Leave the code field empty on first contact (and click **Approve** on the sharing PC), or copy the pairing code from the sharing PC. Both PCs must run the same version. |
+| `encryption settings do not match` | Both PCs must use the same **Encrypt connections** setting (on or off): set it on both, then stop and start the host, **Share input** or the other connection. Older RustUnion versions always encrypt, so they only match an encrypted PC. An unknown mode error means one PC runs an older or newer incompatible build. |
 | The other PC waits for approval and no prompt appears | The prompt shows in the app window on the sharing PC, which comes forward when the request arrives. The command-line `host` and `desk share` accept connections with the pairing code without a prompt. |
 | The pointer crosses the edge, but nothing happens | Some security tools block Windows hooks. Close games and overlays and start RustUnion normally. |
 | The pointer is much too fast on the other PC | Both PCs must run the same build with the protocol-version-3 pointer fix; older builds use physical pixels and relative injection. Also check Windows' pointer speed and acceleration settings on the PC with the physical mouse, since the other PC follows the sharing PC's pointer speed. |
-| The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. |
+| The pointer moves on the other PC, but clicks or keys do nothing | The target window may be elevated (Task Manager, an installer). Windows blocks synthetic input from a non-elevated app; run RustUnion as administrator if you need that. If the whole desktop is blocked and control stays on the other PC, a UAC prompt or the lock screen is open: it cannot be controlled, so answer it on the other PC; input works again when it closes, or press `Ctrl+Alt+Q` on the sharing PC to end control. |
 | Paste gets nothing | Text only, at most 65 000 bytes (about 64 KiB). The link must be connected, and another app may be holding the clipboard briefly, so try again. |
 | A handed-off window does not open | Allow `rustunion.exe` on Private networks and make sure **Remote control** is on for the sharing PC; the viewer connects to the temporary stream there. |
 | A handed-off window looks frozen | Its program may be busy or showing a UAC prompt. The window still lives on the sharing PC; only its picture is streamed. |
@@ -469,6 +535,7 @@ On both PCs, start remote desktop sharing with **Settings → Remote desktop** d
 | Video in a handed-off window stutters or looks blocky | Choose 60 fps and 16 Mbit/s in **Settings** on the sharing PC and hand the window off again; the stream reads the video settings each time a window is handed off, without restarting **Share input**. |
 | No sound on the viewer PC | Check **System audio** in the viewer's **Viewer** card (or omit `--no-audio`), the host's `audio` option/`--no-audio`, and that both PCs have a default playback device. Only the host's default output is captured; video continues without sound. |
 | Clipboard text does not sync | Both sides need clipboard on (host `clipboard`, viewer **Clipboard sync**), and text must be plain Unicode text of at most 65 000 bytes. Images/files are never sent. The viewer's own clipboard write is not echoed back. |
+| No sound on the PC with control in desk mode | Sound is only sent while the other PC has control. Check that **System audio** is on in **Settings → Mouse & keyboard** on both PCs (and that `desk share`/`desk connect` were not started with `--no-audio`), that both PCs have a default playback device and that both run the same build (desk protocol version 7). Only the sharing PC's default output is captured; the desk session continues without sound if capture or playback fails. |
 | A dropped file never arrives | Only a file (not a folder) of at most 8 GiB, viewer → host only. The host saves to `Downloads\RustUnion` (or `received`), and the viewer console shows offer/progress/errors. |
 | `update one PC` in the viewer title | The two builds differ. Update both PCs to the same version; the stream still works. |
 | Check for updates fails | The PC needs HTTPS access to `api.github.com` and the check times out after 5 seconds. Use **Download page** or the GitHub releases page manually; the app never auto-installs. |
@@ -489,8 +556,8 @@ On both PCs, start remote desktop sharing with **Settings → Remote desktop** d
   at a time, and it cannot be used on both PCs at once.
 - For remote desktop, optional system audio (host default playback device), clipboard text in
   both directions and files dropped on the viewer (viewer → host only) are supported when
-  enabled. Printer, drive and image sharing are not supported. Desk mode shares only copied
-  text, not audio or files.
+  enabled. Printer, drive and image sharing are not supported. Desk mode shares copied text
+  and the sharing PC's system audio while the other PC has control, and no files.
 - `Ctrl+Alt+Del` and the secure desktop are never sent.
 
 If something fails, note the two Windows versions, the RustUnion version and the checklist

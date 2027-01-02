@@ -284,21 +284,38 @@ pub fn frame_to_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), String> 
         .planes()
         .ok_or_else(|| "decoded frame has no CPU planes".to_string())?;
     let (width, height) = (frame.width, frame.height);
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let row_bytes = width as usize * 4;
+    let mut out = vec![0u8; row_bytes * height as usize];
     match planes.format {
         PixelFormat::Bgra => {
             for y in 0..height {
                 let row = planes.row(0, y as usize, width, height);
-                for px in row.as_chunks::<4>().0 {
-                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                let dst = &mut out[y as usize * row_bytes..(y as usize + 1) * row_bytes];
+                for (src, px) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    px[0] = src[2];
+                    px[1] = src[1];
+                    px[2] = src[0];
+                    px[3] = 255;
                 }
             }
         }
         PixelFormat::Rgba => {
             for y in 0..height {
                 let row = planes.row(0, y as usize, width, height);
-                for px in row.as_chunks::<4>().0 {
-                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                let dst = &mut out[y as usize * row_bytes..(y as usize + 1) * row_bytes];
+                for (src, px) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    px[..3].copy_from_slice(&src[..3]);
+                    px[3] = 255;
                 }
             }
         }

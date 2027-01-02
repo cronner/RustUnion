@@ -523,42 +523,90 @@ impl<'a> Reader<'a> {
 }
 
 fn validate_video_chunk(chunk: &VideoChunk) -> Result<(), ProtocolError> {
-    if chunk.chunk_count == 0 {
+    validate_video_chunk_fields(
+        chunk.chunk_count,
+        chunk.chunk_index,
+        chunk.width,
+        chunk.height,
+        chunk.data.len(),
+    )
+}
+
+fn validate_video_chunk_fields(
+    chunk_count: u16,
+    chunk_index: u16,
+    width: u16,
+    height: u16,
+    data_len: usize,
+) -> Result<(), ProtocolError> {
+    if chunk_count == 0 {
         return Err(ProtocolError::Invalid("chunk_count is 0".into()));
     }
-    if chunk.chunk_index >= chunk.chunk_count {
+    if chunk_index >= chunk_count {
         return Err(ProtocolError::Invalid(format!(
-            "chunk index {} is not below chunk count {}",
-            chunk.chunk_index, chunk.chunk_count
+            "chunk index {chunk_index} is not below chunk count {chunk_count}"
         )));
     }
     let max_chunks = MAX_FRAME_SIZE.div_ceil(MAX_CHUNK_DATA);
-    if usize::from(chunk.chunk_count) > max_chunks {
+    if usize::from(chunk_count) > max_chunks {
         return Err(ProtocolError::Invalid(format!(
-            "chunk count {} exceeds {max_chunks}",
-            chunk.chunk_count
+            "chunk count {chunk_count} exceeds {max_chunks}"
         )));
     }
-    if chunk.data.is_empty() {
+    if data_len == 0 {
         return Err(ProtocolError::EmptyFrame);
     }
-    if chunk.data.len() > MAX_CHUNK_DATA {
-        return Err(ProtocolError::ChunkTooLarge(chunk.data.len()));
+    if data_len > MAX_CHUNK_DATA {
+        return Err(ProtocolError::ChunkTooLarge(data_len));
     }
     let dimensions_ok =
         |v: u16| (MIN_DIMENSION..=MAX_DIMENSION).contains(&v) && v.is_multiple_of(2);
-    if !dimensions_ok(chunk.width) || !dimensions_ok(chunk.height) {
+    if !dimensions_ok(width) || !dimensions_ok(height) {
         return Err(ProtocolError::Invalid(format!(
-            "frame size {}x{}",
-            chunk.width, chunk.height
+            "frame size {width}x{height}"
         )));
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_video_chunk(
+    out: &mut Vec<u8>,
+    frame_id: u32,
+    chunk_index: u16,
+    chunk_count: u16,
+    keyframe: bool,
+    width: u16,
+    height: u16,
+    capture_us: u64,
+    data: &[u8],
+) -> Result<(), ProtocolError> {
+    let len = u16::try_from(data.len()).map_err(|_| ProtocolError::ChunkTooLarge(data.len()))?;
+    out.reserve(1 + 4 + 2 + 2 + 1 + 2 + 2 + 8 + 2 + data.len());
+    out.push(TAG_VIDEO_CHUNK);
+    put_u32(out, frame_id);
+    put_u16(out, chunk_index);
+    put_u16(out, chunk_count);
+    out.push(if keyframe { FLAG_KEYFRAME } else { 0 });
+    put_u16(out, width);
+    put_u16(out, height);
+    put_u64(out, capture_us);
+    put_u16(out, len);
+    out.extend_from_slice(data);
     Ok(())
 }
 
 /// Encodes one message. The result fits a single Noise transport message.
 pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
     let mut out = Vec::new();
+    encode_message_into(message, &mut out)?;
+    Ok(out)
+}
+
+/// Encodes one message into `out`, replacing its previous contents. The buffer can be reused
+/// between messages so repeated sends do not allocate a new `Vec` each time.
+pub fn encode_message_into(message: &Message, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+    out.clear();
     match message {
         Message::StreamInfo(info) => {
             info.validate()?;
@@ -566,40 +614,39 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             let len = u16::try_from(title.len())
                 .map_err(|_| ProtocolError::Invalid("title too long".into()))?;
             out.push(TAG_STREAM_INFO);
-            put_u16(&mut out, PROTOCOL_VERSION);
+            put_u16(out, PROTOCOL_VERSION);
             out.push(info.codec.to_u8());
-            put_u16(&mut out, info.width);
-            put_u16(&mut out, info.height);
+            put_u16(out, info.width);
+            put_u16(out, info.height);
             out.push(info.fps);
             out.push(if info.input_enabled {
                 STREAM_FLAG_INPUT
             } else {
                 0
             });
-            put_u16(&mut out, len);
+            put_u16(out, len);
             out.extend_from_slice(title);
         }
         Message::VideoChunk(chunk) => {
             validate_video_chunk(chunk)?;
-            let len = u16::try_from(chunk.data.len())
-                .map_err(|_| ProtocolError::ChunkTooLarge(chunk.data.len()))?;
-            out.push(TAG_VIDEO_CHUNK);
-            put_u32(&mut out, chunk.frame_id);
-            put_u16(&mut out, chunk.chunk_index);
-            put_u16(&mut out, chunk.chunk_count);
-            out.push(if chunk.keyframe { FLAG_KEYFRAME } else { 0 });
-            put_u16(&mut out, chunk.width);
-            put_u16(&mut out, chunk.height);
-            put_u64(&mut out, chunk.capture_us);
-            put_u16(&mut out, len);
-            out.extend_from_slice(&chunk.data);
+            write_video_chunk(
+                out,
+                chunk.frame_id,
+                chunk.chunk_index,
+                chunk.chunk_count,
+                chunk.keyframe,
+                chunk.width,
+                chunk.height,
+                chunk.capture_us,
+                &chunk.data,
+            )?;
         }
         Message::RequestKeyframe => out.push(TAG_REQUEST_KEYFRAME),
         Message::Goodbye => out.push(TAG_GOODBYE),
         Message::PointerMove { x, y } => {
             out.push(TAG_POINTER_MOVE);
-            put_u16(&mut out, *x);
-            put_u16(&mut out, *y);
+            put_u16(out, *x);
+            put_u16(out, *y);
         }
         Message::PointerButton {
             x,
@@ -608,10 +655,10 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             pressed,
         } => {
             out.push(TAG_POINTER_BUTTON);
-            put_u16(&mut out, *x);
-            put_u16(&mut out, *y);
+            put_u16(out, *x);
+            put_u16(out, *y);
             out.push(button.to_u8());
-            put_flag(&mut out, *pressed);
+            put_flag(out, *pressed);
         }
         Message::PointerScroll {
             x,
@@ -620,10 +667,10 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             vertical,
         } => {
             out.push(TAG_POINTER_SCROLL);
-            put_u16(&mut out, *x);
-            put_u16(&mut out, *y);
-            put_i16(&mut out, *horizontal);
-            put_i16(&mut out, *vertical);
+            put_u16(out, *x);
+            put_u16(out, *y);
+            put_i16(out, *horizontal);
+            put_i16(out, *vertical);
         }
         Message::Key { scancode, pressed } => {
             if !valid_scancode(*scancode) {
@@ -632,40 +679,40 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
                 )));
             }
             out.push(TAG_KEY);
-            put_u16(&mut out, *scancode);
-            put_flag(&mut out, *pressed);
+            put_u16(out, *scancode);
+            put_flag(out, *pressed);
         }
         Message::InputReset => out.push(TAG_INPUT_RESET),
         Message::KeepAlive => out.push(TAG_KEEP_ALIVE),
         Message::ConnectRequest { name } => {
             valid_name(name)?;
             out.push(TAG_CONNECT_REQUEST);
-            put_u16(&mut out, name.len() as u16);
+            put_u16(out, name.len() as u16);
             out.extend_from_slice(name.as_bytes());
         }
         Message::ApproveCode { code } => {
             valid_approval_code(code)?;
             out.push(TAG_APPROVE_CODE);
-            put_u16(&mut out, code.len() as u16);
+            put_u16(out, code.len() as u16);
             out.extend_from_slice(code.as_bytes());
         }
         Message::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
         Message::Paired { code } => {
             let display = valid_pairing_code(code)?;
             out.push(TAG_PAIRED);
-            put_u16(&mut out, display.len() as u16);
+            put_u16(out, display.len() as u16);
             out.extend_from_slice(display.as_bytes());
         }
         Message::Version { app } => {
             valid_version(app)?;
             out.push(TAG_VERSION);
-            put_u16(&mut out, app.len() as u16);
+            put_u16(out, app.len() as u16);
             out.extend_from_slice(app.as_bytes());
         }
         Message::ClipboardText { text } => {
             valid_clipboard(text)?;
             out.push(TAG_CLIPBOARD_TEXT);
-            put_u16(&mut out, text.len() as u16);
+            put_u16(out, text.len() as u16);
             out.extend_from_slice(text.as_bytes());
         }
         Message::AudioFormat {
@@ -675,45 +722,59 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
         } => {
             valid_audio_format(*sample_rate, *channels, *bits)?;
             out.push(TAG_AUDIO_FORMAT);
-            put_u32(&mut out, *sample_rate);
+            put_u32(out, *sample_rate);
             out.push(*channels);
             out.push(*bits);
         }
         Message::AudioChunk { data } => {
             valid_audio_chunk(data)?;
-            out.push(TAG_AUDIO_CHUNK);
-            put_u16(&mut out, data.len() as u16);
-            out.extend_from_slice(data);
+            write_audio_chunk(out, data);
         }
         Message::FileOffer { id, name, size } => {
             valid_file_offer(name, *size)?;
             out.push(TAG_FILE_OFFER);
-            put_u32(&mut out, *id);
-            put_u64(&mut out, *size);
-            put_u16(&mut out, name.len() as u16);
+            put_u32(out, *id);
+            put_u64(out, *size);
+            put_u16(out, name.len() as u16);
             out.extend_from_slice(name.as_bytes());
         }
         Message::FileChunk { id, data } => {
             valid_file_chunk(data)?;
             out.push(TAG_FILE_CHUNK);
-            put_u32(&mut out, *id);
-            put_u16(&mut out, data.len() as u16);
+            put_u32(out, *id);
+            put_u16(out, data.len() as u16);
             out.extend_from_slice(data);
         }
         Message::FileDone { id } => {
             out.push(TAG_FILE_DONE);
-            put_u32(&mut out, *id);
+            put_u32(out, *id);
         }
         Message::FileAck { id, ok } => {
             out.push(TAG_FILE_ACK);
-            put_u32(&mut out, *id);
-            put_flag(&mut out, *ok);
+            put_u32(out, *id);
+            put_flag(out, *ok);
         }
     }
     if out.len() > MAX_MESSAGE_SIZE {
         return Err(ProtocolError::MessageTooLarge(out.len()));
     }
-    Ok(out)
+    Ok(())
+}
+
+fn write_audio_chunk(out: &mut Vec<u8>, data: &[u8]) {
+    out.reserve(1 + 2 + data.len());
+    out.push(TAG_AUDIO_CHUNK);
+    put_u16(out, data.len() as u16);
+    out.extend_from_slice(data);
+}
+
+/// Encodes one audio chunk into `out`, replacing its previous contents. The buffer can be reused
+/// between chunks to avoid a fresh allocation for every captured audio packet.
+pub fn encode_audio_chunk_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+    valid_audio_chunk(data)?;
+    out.clear();
+    write_audio_chunk(out, data);
+    Ok(())
 }
 
 /// Decodes and validates one message.
@@ -1145,30 +1206,56 @@ pub struct FrameMeta {
     pub height: u16,
 }
 
-/// Splits one access unit into encoded [`Message::VideoChunk`] messages.
-pub fn encode_frame_chunks(meta: &FrameMeta, data: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+/// Number of [`Message::VideoChunk`] messages one encoded access unit needs.
+pub fn frame_chunk_count(data: &[u8]) -> Result<u16, ProtocolError> {
     if data.is_empty() {
         return Err(ProtocolError::EmptyFrame);
     }
     if data.len() > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge(data.len()));
     }
-    let chunk_count = data.len().div_ceil(MAX_CHUNK_DATA);
-    let chunk_count_u16 =
-        u16::try_from(chunk_count).map_err(|_| ProtocolError::FrameTooLarge(data.len()))?;
-    let mut out = Vec::with_capacity(chunk_count);
+    u16::try_from(data.len().div_ceil(MAX_CHUNK_DATA))
+        .map_err(|_| ProtocolError::FrameTooLarge(data.len()))
+}
+
+/// Encodes one chunk of a frame into `out`, replacing its previous contents. The buffer can be
+/// reused across chunks and frames so the send path does not allocate a new `Vec` per chunk.
+pub fn encode_frame_chunk_into(
+    meta: &FrameMeta,
+    chunk_index: u16,
+    chunk_count: u16,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), ProtocolError> {
+    validate_video_chunk_fields(
+        chunk_count,
+        chunk_index,
+        meta.width,
+        meta.height,
+        data.len(),
+    )?;
+    out.clear();
+    write_video_chunk(
+        out,
+        meta.frame_id,
+        chunk_index,
+        chunk_count,
+        meta.keyframe,
+        meta.width,
+        meta.height,
+        meta.capture_us,
+        data,
+    )
+}
+
+/// Splits one access unit into encoded [`Message::VideoChunk`] messages.
+pub fn encode_frame_chunks(meta: &FrameMeta, data: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    let chunk_count = frame_chunk_count(data)?;
+    let mut out = Vec::with_capacity(usize::from(chunk_count));
     for (index, piece) in data.chunks(MAX_CHUNK_DATA).enumerate() {
-        let message = Message::VideoChunk(VideoChunk {
-            frame_id: meta.frame_id,
-            chunk_index: index as u16,
-            chunk_count: chunk_count_u16,
-            keyframe: meta.keyframe,
-            width: meta.width,
-            height: meta.height,
-            capture_us: meta.capture_us,
-            data: piece.to_vec(),
-        });
-        out.push(encode_message(&message)?);
+        let mut encoded = Vec::new();
+        encode_frame_chunk_into(meta, index as u16, chunk_count, piece, &mut encoded)?;
+        out.push(encoded);
     }
     Ok(out)
 }
@@ -1249,6 +1336,15 @@ impl FrameAssembler {
                 got: chunk.chunk_index,
             });
         }
+        let mut data = chunk.data;
+        if chunk.chunk_count > 1 {
+            // Reserve the full frame once so later chunks extend without reallocating. The
+            // declared chunk count is bounded by MAX_FRAME_SIZE and MAX_CHUNK_DATA.
+            let expected = usize::from(chunk.chunk_count)
+                .saturating_mul(MAX_CHUNK_DATA)
+                .min(MAX_FRAME_SIZE);
+            data.reserve_exact(expected.saturating_sub(data.len()));
+        }
         let partial = PartialFrame {
             frame_id: chunk.frame_id,
             keyframe: chunk.keyframe,
@@ -1257,7 +1353,7 @@ impl FrameAssembler {
             capture_us: chunk.capture_us,
             chunk_count: chunk.chunk_count,
             next_index: 1,
-            data: chunk.data,
+            data,
         };
         if partial.next_index == partial.chunk_count {
             let done = partial;
@@ -1614,6 +1710,40 @@ mod tests {
         assert_eq!(frame.capture_us, meta.capture_us);
         assert_eq!(frame.data, data);
         assert!(!assembler.has_partial());
+    }
+
+    #[test]
+    fn reusable_encode_buffers_match_allocating_encoders() {
+        let meta = FrameMeta {
+            frame_id: 42,
+            keyframe: true,
+            capture_us: 1234,
+            width: 1280,
+            height: 720,
+        };
+        let data: Vec<u8> = (0..(MAX_CHUNK_DATA + 77))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let messages = encode_frame_chunks(&meta, &data).unwrap();
+        let chunk_count = frame_chunk_count(&data).unwrap();
+        assert_eq!(usize::from(chunk_count), messages.len());
+        let mut scratch = vec![0xaa; 12];
+        for (index, piece) in data.chunks(MAX_CHUNK_DATA).enumerate() {
+            encode_frame_chunk_into(&meta, index as u16, chunk_count, piece, &mut scratch).unwrap();
+            assert_eq!(scratch, messages[index]);
+        }
+        let audio = Message::AudioChunk {
+            data: vec![1, 2, 3, 4],
+        };
+        scratch.extend_from_slice(&[0xbb; 200]);
+        encode_message_into(&audio, &mut scratch).unwrap();
+        assert_eq!(scratch, encode_message(&audio).unwrap());
+        encode_audio_chunk_into(&[5, 6], &mut scratch).unwrap();
+        assert_eq!(
+            scratch,
+            encode_message(&Message::AudioChunk { data: vec![5, 6] }).unwrap()
+        );
+        assert_eq!(frame_chunk_count(&[]), Err(ProtocolError::EmptyFrame));
     }
 
     #[test]

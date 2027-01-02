@@ -48,7 +48,19 @@ impl QualityPreset {
             QualityPreset::Video => "Video",
         }
     }
+
+    /// Video settings of the preset: `(adaptive, fps, bitrate_mbps)`.
+    fn values(self) -> (bool, u32, u32) {
+        match self {
+            QualityPreset::Auto => (true, 30, 8),
+            QualityPreset::Text => (false, 15, 8),
+            QualityPreset::Video => (false, 60, 16),
+        }
+    }
 }
+
+/// Delivered size shared by all quality presets.
+const PRESET_MAX_SIZE: (u32, u32) = (1920, 1080);
 
 /// Options chosen in the app window. Defaults are tuned for a host on a home network that
 /// another PC should be able to reach right away.
@@ -86,8 +98,13 @@ pub struct Settings {
     /// Start Share input automatically when RustUnion starts in the notification area at
     /// sign-in.
     pub desk_autostart: bool,
+    /// Encrypt remote desktop and desk links with Noise (default on). When off, session data
+    /// is sent unencrypted on the network.
+    pub encryption: bool,
     /// Send system audio from the host and play it in the viewer during remote desktop.
     pub audio: bool,
+    /// Send the sharing PC's system audio to the PC with control during desk mode.
+    pub desk_audio: bool,
     /// Sync copied text both ways between the host and the viewer.
     pub clipboard: bool,
     /// Let the host lower the video bitrate briefly when the connection cannot keep up.
@@ -111,7 +128,9 @@ impl Default for Settings {
             viewer_fullscreen: false,
             last_source: "monitor:0".into(),
             desk_autostart: false,
+            encryption: true,
             audio: true,
+            desk_audio: true,
             clipboard: true,
             adaptive: true,
         }
@@ -119,10 +138,18 @@ impl Default for Settings {
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
+    if ["1", "true", "yes", "on"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        Some(true)
+    } else if ["0", "false", "no", "off"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -244,9 +271,19 @@ pub fn from_text(text: &str) -> Settings {
                     settings.desk_autostart = flag;
                 }
             }
+            "encryption" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.encryption = flag;
+                }
+            }
             "audio" => {
                 if let Some(flag) = parse_bool(value) {
                     settings.audio = flag;
+                }
+            }
+            "desk_audio" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.desk_audio = flag;
                 }
             }
             "clipboard" => {
@@ -279,7 +316,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let bool_text = |value: bool| if value { "1" } else { "0" };
         format!(
-            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\ndesk_allow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\ndesk_autostart={}\naudio={}\nclipboard={}\nadaptive={}\n",
+            "port={}\nfps={}\nbitrate_mbps={}\nmax_size={}x{}\nallow_lan={}\ndesk_allow_lan={}\nremote_input={}\nshow_cursor={}\nsoftware_encoder={}\nsoftware_decoder={}\nviewer_fullscreen={}\nlast_source={}\ndesk_autostart={}\nencryption={}\naudio={}\ndesk_audio={}\nclipboard={}\nadaptive={}\n",
             self.port,
             self.fps,
             self.bitrate_mbps,
@@ -294,7 +331,9 @@ impl Settings {
             bool_text(self.viewer_fullscreen),
             self.last_source,
             bool_text(self.desk_autostart),
+            bool_text(self.encryption),
             bool_text(self.audio),
+            bool_text(self.desk_audio),
             bool_text(self.clipboard),
             bool_text(self.adaptive),
         )
@@ -308,12 +347,9 @@ impl Settings {
         }
     }
 
-    /// Saves `settings.txt` in `dir`, creating the directory when needed.
+    /// Saves `settings.txt` in `dir` atomically, creating the directory when needed.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        let path = dir.join(SETTINGS_FILE);
-        fs::write(&path, self.to_text())
-            .map_err(|e| format!("could not write {}: {e}", path.display()))
+        crate::config::write_atomic(&dir.join(SETTINGS_FILE), &self.to_text())
     }
 
     /// Bitrate in bits per second for the host.
@@ -323,30 +359,21 @@ impl Settings {
 
     /// Applies a quality preset to the video settings.
     pub fn apply_preset(&mut self, preset: QualityPreset) {
-        let (adaptive, fps, bitrate_mbps) = match preset {
-            QualityPreset::Auto => (true, 30, 8),
-            QualityPreset::Text => (false, 15, 8),
-            QualityPreset::Video => (false, 60, 16),
-        };
+        let (adaptive, fps, bitrate_mbps) = preset.values();
         self.adaptive = adaptive;
         self.fps = fps;
         self.bitrate_mbps = bitrate_mbps;
-        self.max_width = 1920;
-        self.max_height = 1080;
+        (self.max_width, self.max_height) = PRESET_MAX_SIZE;
     }
 
     /// The preset that matches the current video settings, if any.
     pub fn active_preset(&self) -> Option<QualityPreset> {
         QualityPreset::ALL.into_iter().find(|&preset| {
-            let (adaptive, fps, bitrate_mbps) = match preset {
-                QualityPreset::Auto => (true, 30, 8),
-                QualityPreset::Text => (false, 15, 8),
-                QualityPreset::Video => (false, 60, 16),
-            };
+            let (adaptive, fps, bitrate_mbps) = preset.values();
             self.adaptive == adaptive
                 && self.fps == fps
                 && self.bitrate_mbps == bitrate_mbps
-                && (self.max_width, self.max_height) == (1920, 1080)
+                && (self.max_width, self.max_height) == PRESET_MAX_SIZE
         })
     }
 }
@@ -375,7 +402,9 @@ mod tests {
         assert!(defaults.desk_allow_lan);
         assert!(defaults.remote_input);
         assert!(defaults.show_cursor);
+        assert!(defaults.encryption);
         assert!(defaults.audio);
+        assert!(defaults.desk_audio);
         assert!(defaults.clipboard);
         assert!(defaults.adaptive);
         assert!(!defaults.desk_autostart);
@@ -399,7 +428,9 @@ mod tests {
             viewer_fullscreen: true,
             last_source: "monitor:2".into(),
             desk_autostart: true,
+            encryption: false,
             audio: false,
+            desk_audio: false,
             clipboard: false,
             adaptive: false,
         };
@@ -458,6 +489,18 @@ mod tests {
         settings.save(&dir).unwrap();
         assert!(dir.join(SETTINGS_FILE).exists());
         assert_eq!(Settings::load(&dir), settings);
+        let changed = Settings {
+            fps: 60,
+            encryption: false,
+            ..settings.clone()
+        };
+        changed.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), changed);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![SETTINGS_FILE.to_string()]);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(Settings::load(&dir), Settings::default());
     }
@@ -466,6 +509,8 @@ mod tests {
     fn old_files_without_new_keys_keep_new_defaults() {
         let parsed = from_text("port=4252\nfps=30\nbitrate_mbps=8\nmax_size=1920x1080\n");
         assert!(parsed.audio);
+        assert!(parsed.encryption);
+        assert!(parsed.desk_audio);
         assert!(parsed.clipboard);
         assert!(parsed.adaptive);
         assert!(!parsed.desk_autostart);
@@ -473,6 +518,12 @@ mod tests {
         assert!(custom.desk_autostart);
         assert!(!custom.audio);
         assert!(!custom.clipboard);
+        assert!(!from_text("desk_audio=off\n").desk_audio);
+        assert!(from_text("desk_audio=maybe\n").desk_audio);
+        assert!(!from_text("desk_audio=0\n").desk_audio);
+        assert!(!from_text("encryption=off\n").encryption);
+        assert!(from_text("encryption=maybe\n").encryption);
+        assert!(!from_text("encryption=0\n").encryption);
         assert!(!custom.adaptive);
     }
 

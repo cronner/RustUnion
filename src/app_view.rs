@@ -87,7 +87,7 @@ fn settings_tab_rect(l: Layout, index: usize) -> RECT {
 }
 
 fn settings_mouse_card(l: Layout) -> RECT {
-    l.rect((228, 96, 704, 196))
+    l.rect((228, 96, 704, 236))
 }
 
 fn address_field_rect(l: Layout) -> RECT {
@@ -115,15 +115,16 @@ fn display_button_rect(l: Layout) -> RECT {
 }
 
 fn settings_row_rect(l: Layout, row: i32) -> RECT {
-    l.rect((240, 140 + row * 50, 324, 48))
+    // Row 0 is the port field; rows 1..=5 are the toggle rows.
+    l.rect((240, 190 + (row - 1) * 46, 324, 44))
 }
 
 fn autostart_row_rect(l: Layout) -> RECT {
-    l.rect((240, 440, 324, 42))
+    l.rect((240, 466, 324, 42))
 }
 
 fn desk_autostart_row_rect(l: Layout) -> RECT {
-    l.rect((240, 488, 324, 42))
+    l.rect((240, 514, 324, 42))
 }
 
 fn viewer_row_rect(l: Layout, row: i32) -> RECT {
@@ -288,6 +289,10 @@ fn desk_settings_row_rect(l: Layout) -> RECT {
     l.rect((240, 170, 676, 50))
 }
 
+fn desk_audio_row_rect(l: Layout) -> RECT {
+    l.rect((240, 222, 676, 50))
+}
+
 fn display_tiles(state: &AppState, l: Layout) -> Vec<RECT> {
     if state.displays.is_empty() {
         return Vec::new();
@@ -399,36 +404,103 @@ pub(crate) fn desk_drag_candidate(state: &AppState, pointer: (i32, i32)) -> Opti
     let drag = state.desk_drag?;
     let l = Layout::new(state.dpi);
     let (tiles, resting) = desk_diagram_px(state, l, drag.origin);
-    let boxes: Vec<(i32, i32, i32, i32)> = tiles.iter().map(|tile| rect_tuple(*tile)).collect();
+    let mut boxes = tiles.iter().map(|tile| rect_tuple(*tile));
+    let bounds = match boxes.next() {
+        Some((x0, y0, w0, h0)) => {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0 + w0, y0 + h0);
+            for (x, y, w, h) in boxes {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + w);
+                max_y = max_y.max(y + h);
+            }
+            (min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0))
+        }
+        None => (0, 0, 0, 0),
+    };
     let from = (
         (resting.left + resting.right) / 2,
         (resting.top + resting.bottom) / 2,
     );
-    Some(nearest_edge(boxes_bounds(&boxes), from, pointer))
+    Some(nearest_edge(bounds, from, pointer))
+}
+
+const MAX_TARGETS: usize = 64;
+
+/// Fixed-capacity list of clickable rectangles, built on the stack without a heap allocation.
+pub(crate) struct Targets {
+    items: [(RECT, Target); MAX_TARGETS],
+    len: usize,
+}
+
+impl Targets {
+    fn new() -> Self {
+        Targets {
+            items: [(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                Target::CloseModal,
+            ); MAX_TARGETS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: (RECT, Target)) {
+        let slot = self
+            .items
+            .get_mut(self.len)
+            .expect("too many clickable targets");
+        *slot = item;
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for Targets {
+    type Target = [(RECT, Target)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
+}
+
+impl IntoIterator for Targets {
+    type Item = (RECT, Target);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(RECT, Target), MAX_TARGETS>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let len = self.len;
+        self.items.into_iter().take(len)
+    }
 }
 
 /// All clickable rectangles on the current page, in paint order.
-pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
+pub(crate) fn targets(state: &AppState) -> Targets {
     let l = Layout::new(state.dpi);
     // The approval prompt is modal: while it is open nothing else on the page can be clicked.
     if state.pending_approval.is_some() {
-        return vec![
-            (approval_approve_rect(l), Target::ApprovalApprove),
-            (approval_deny_rect(l), Target::ApprovalDeny),
-        ];
+        let mut out = Targets::new();
+        out.push((approval_approve_rect(l), Target::ApprovalApprove));
+        out.push((approval_deny_rect(l), Target::ApprovalDeny));
+        return out;
     }
     // The log and self-test modals cover the page until they are closed.
     if state.log_modal.is_some() {
-        return vec![
-            (modal_close_rect(l), Target::CloseModal),
-            (modal_copy_rect(l), Target::CopyLog),
-            (modal_clear_rect(l), Target::ClearLog),
-        ];
+        let mut out = Targets::new();
+        out.push((modal_close_rect(l), Target::CloseModal));
+        out.push((modal_copy_rect(l), Target::CopyLog));
+        out.push((modal_clear_rect(l), Target::ClearLog));
+        return out;
     }
     if state.diag_modal.is_some() {
-        return vec![(modal_close_rect(l), Target::CloseModal)];
+        let mut out = Targets::new();
+        out.push((modal_close_rect(l), Target::CloseModal));
+        return out;
     }
-    let mut out = Vec::new();
+    let mut out = Targets::new();
     for page in Page::ALL {
         out.push((nav_rect(l, page), Target::Nav(page)));
     }
@@ -507,6 +579,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                         ToggleId::RemoteInput,
                         ToggleId::ShowCursor,
                         ToggleId::SoftwareEncoder,
+                        ToggleId::Encryption,
                     ];
                     for (index, toggle) in row_toggles.iter().enumerate() {
                         out.push((
@@ -554,6 +627,7 @@ pub(crate) fn targets(state: &AppState) -> Vec<(RECT, Target)> {
                         desk_settings_row_rect(l),
                         Target::Toggle(ToggleId::DeskAllowLan),
                     ));
+                    out.push((desk_audio_row_rect(l), Target::Toggle(ToggleId::DeskAudio)));
                 }
                 SettingsTab::Tools => {
                     out.push((check_updates_button_rect(l), Target::CheckUpdates));
@@ -2781,7 +2855,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         return;
     }
     // Sharing card.
-    let sharing = l.rect((228, 96, 344, 302));
+    let sharing = l.rect((228, 96, 344, 334));
     fill_round_border(hdc, sharing, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
@@ -2863,6 +2937,12 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
             "Fallback when hardware encoding fails.",
             state.settings.software_encoder,
         ),
+        (
+            ToggleId::Encryption,
+            "Encrypt connections",
+            "Off sends session data unencrypted.",
+            state.settings.encryption,
+        ),
     ];
     for (index, (toggle, title, description, on)) in row_toggles.iter().enumerate() {
         let rect = settings_row_rect(l, 1 + index as i32);
@@ -2879,7 +2959,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
     }
 
     // Startup card.
-    let startup = l.rect((228, 410, 344, 178));
+    let startup = l.rect((228, 438, 344, 150));
     fill_round_border(hdc, startup, l.px(12), CARD_BG, CARD_BORDER, l.px(1).max(1));
     draw_text(
         hdc,
@@ -2889,7 +2969,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         600,
         SEGOE,
         TEXT_PRIMARY,
-        l.rect((244, 418, 200, 22)),
+        l.rect((244, 446, 200, 22)),
         DT_SINGLE,
     );
     paint_toggle_row(
@@ -2925,7 +3005,7 @@ fn paint_settings(hdc: HDC, state: &AppState, l: Layout) {
         400,
         CONSOLAS,
         TEXT_MUTED,
-        l.rect((244, 536, 312, 16)),
+        l.rect((244, 560, 312, 16)),
         DT_SINGLE,
     );
 
@@ -3151,6 +3231,16 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
         state.settings.desk_allow_lan,
         Target::Toggle(ToggleId::DeskAllowLan),
     );
+    paint_toggle_row(
+        hdc,
+        state,
+        l,
+        desk_audio_row_rect(l),
+        "System audio",
+        "Send this PC's sound while it shares input, and play the sharing PC's sound with Use input.",
+        state.settings.desk_audio,
+        Target::Toggle(ToggleId::DeskAudio),
+    );
     draw_text(
         hdc,
         l,
@@ -3159,7 +3249,7 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((244, 232, 660, 20)),
+        l.rect((244, 284, 660, 20)),
         DT_SINGLE,
     );
     draw_text(
@@ -3170,7 +3260,7 @@ fn paint_mouse_settings(hdc: HDC, state: &AppState, l: Layout) {
         400,
         SEGOE,
         TEXT_SECONDARY,
-        l.rect((244, 256, 660, 20)),
+        l.rect((244, 306, 660, 20)),
         DT_SINGLE,
     );
 }
@@ -3460,14 +3550,11 @@ fn paint_log_modal(hdc: HDC, state: &AppState, l: Layout, modal: &LogModal) {
         l.rect((248, 96, 400, 22)),
         DT_SINGLE,
     );
-    let lines = crate::logbuf::recent_lines();
+    let total = crate::logbuf::len();
     draw_text(
         hdc,
         l,
-        &format!(
-            "{} line(s) from this run - scroll with the mouse wheel.",
-            lines.len()
-        ),
+        &format!("{total} line(s) from this run - scroll with the mouse wheel."),
         11,
         400,
         SEGOE,
@@ -3475,7 +3562,7 @@ fn paint_log_modal(hdc: HDC, state: &AppState, l: Layout, modal: &LogModal) {
         l.rect((248, 122, 600, 16)),
         DT_SINGLE,
     );
-    let end = lines.len().saturating_sub(modal.scroll_from_bottom);
+    let end = total.saturating_sub(modal.scroll_from_bottom);
     let start = end.saturating_sub(LOG_MODAL_LINES);
     if start == end {
         draw_text(
@@ -3490,7 +3577,8 @@ fn paint_log_modal(hdc: HDC, state: &AppState, l: Layout, modal: &LogModal) {
             DT_SINGLE,
         );
     } else {
-        for (index, line) in lines[start..end].iter().enumerate() {
+        let lines = crate::logbuf::lines_range(start, end);
+        for (index, line) in lines.iter().enumerate() {
             let y = 142 + index as i32 * 15;
             let color = if line.contains("ERROR") {
                 ERROR

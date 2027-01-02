@@ -7,7 +7,91 @@ dated like Home Assistant: `YYYY.M.P` (year, month without a leading zero, patch
 starts at `0` for the first release in a month and goes up by one for each later release in
 that month. Releases up to 0.2.1 keep their old `0.x.y` names.
 
-## [Unreleased]
+## [2027.1.5] - 2027-01-02
+
+### Added
+
+- **System audio in desk mode (Share input / Use input).** While the PC with control has the
+  sharing PC's mouse and keyboard, the sharing PC streams its system audio (WASAPI loopback
+  of the default output, PCM16) over the same encrypted desk link, and the PC with control
+  plays it on its own default output. Audio starts when control crosses the edge (`Enter`)
+  and stops when control returns (`Leave`, `Ctrl+Alt+Q`, disconnect). Handed-off windows'
+  sound is part of the sharing PC's system audio. A **System audio** switch on **Settings →
+  Mouse & keyboard** (`desk_audio` in `settings.txt`, default on) and `--no-audio` on `desk
+  share`/`desk connect` turn it off. Desk
+  protocol version 7 adds `AudioFormat` (tag 14) and `AudioChunk` (tag 15), so both PCs must
+  run the same build or the handshake fails. Capture and playback errors are logged and the
+  desk session continues without audio. Not yet verified with sound on two real PCs.
+- **Turn transport encryption off on a private LAN.** A new **Encrypt connections** switch on
+  **Settings → Remote desktop** (fifth row, under Software encoder; `encryption` in
+  `settings.txt`, default on) and `--no-encryption` on `host`, `view`, `desk share` and
+  `desk connect` send session data unencrypted. The Noise handshake still runs, so the
+  pairing code is still checked and both PCs still show the same six-digit confirmation
+  code; the handshake now carries a one-byte mode (`1` encrypted, `2` plain; no byte from
+  older versions means encrypted) and the transport layer is skipped when both sides chose
+  plain. Data frames on a plain link are a 4-byte big-endian length plus the raw message
+  (at most 65 519 bytes) with no authentication tag. Both PCs must use the same setting: a
+  mismatch is refused on both sides with `encryption settings do not match: this PC has
+  encryption on/off and the other PC has it off/on ...` and is not treated as a wrong
+  pairing code, so first-contact fallback does not run. An older RustUnion version always
+  encrypts. On a plain link all session data (video, input, clipboard text, files, audio)
+  and, in desk mode after first-contact pairing, the pairing code itself (`Paired`) travel
+  in clear text. The setting is read when a host or desk task starts; the app shows a
+  notice that a restart is needed, and the viewer opened from **Connect**, window handoff
+  and the tray/autostart start follow the saved setting. Logs say `Encrypted channel
+  established with ...` or `Unencrypted channel established with ... (encryption is off)`.
+  Unit-tested; not verified with plaintext traffic on two real PCs.
+
+### Fixed
+
+- **Desk mode keeps control while a UAC prompt or the lock screen is open.** On the PC with
+  remote control, the first blocked `SendInput` used to end remote control at once (`Leave`
+  to the sharing PC), so after the UAC prompt closed the sharing PC had to cross the edge
+  again. The client now checks whether the secure desktop is up (`OpenInputDesktop` and the
+  desktop name): if it is, it releases held keys and buttons, keeps control, logs once
+  (`Remote input is blocked while the secure desktop is open`) and resumes pointer and
+  keyboard input without crossing the edge again when the prompt or lock screen closes. The
+  prompt itself still cannot be controlled. A blocked `SendInput` caused by an elevated
+  window in front (UIPI) still gives control back to the sharing PC. `Ctrl+Alt+Q` on the
+  sharing PC ends control at any time. Not yet verified with a real UAC prompt on two PCs.
+
+- **Settings and pairing files are saved atomically.** `settings.txt` and `host-code.txt` are
+  now written to a temp file in the same folder and replaced in one step, so a crash or
+  power loss cannot leave an empty or half-written file. A temporary read error on
+  `host-code.txt` no longer overwrites the saved pairing code with a new one. The app
+  window, viewer and desk mode now share one clipboard reader/writer: it caps the read
+  before allocating, and frees the memory block when writing the clipboard fails. The mouse
+  hook no longer
+  makes a blocking cross-process title-bar check on every local left click. Approval
+  requests are capped at 8 waiting prompts, and excess requests are denied at once. A name
+  collision during file upload no longer panics. Unit-tested; not runtime-verified on two
+  PCs.
+
+### Changed
+
+- **Less copying, CPU use and RAM in streaming and desk mode.** The viewer moves each frame
+  into shared ownership instead of cloning it (about 8 MB per frame at 1080p, 33 MB at
+  4K), releases the frame lock before drawing, and updates the window title only when its
+  text changes. The transport reuses its send and receive buffers and writes length plus
+  payload in one call. Protocol encoding reuses buffers, frame chunks are assembled without
+  repeated reallocations, and audio capture reuses its PCM buffer. The desk host services
+  audio before each queued video frame and sends at most one video frame per loop, so
+  audio and input are not stuck behind two video frames. Desk mode and remote-desktop input
+  reuse buffers, and remote mouse placement no longer allocates a list for every move.
+  Audio silence is still sent, because the stream protocol has no silence flag or
+  timestamps. The 1 ms read timeout stays for input latency. Unit-tested; CPU, fps and RAM
+  were not measured on a running app.
+- **Less UI and GDI churn.** The app window caches fonts, pens and brushes, reuses its
+  backbuffer bitmap until the window size or DPI changes, uses fixed-size arrays for hit
+  targets and the recent-PC list, copies only the visible log lines, and runs the self-test
+  on a background thread so the window stays responsive. Unit-tested; the painted window
+  and GDI handle life were not inspected at runtime.
+- Desk mode: leaving through the bottom edge now enters at the bottom of the other PC,
+  matching the top edge (the left and right edges still enter at the opposite edge). The
+  client's return barrier is the same edge, and continued downward motion after entry does
+  not bounce back. Unit-tested; not yet verified with a real mouse on two PCs.
+- Desk protocol version 7 (`AudioFormat`, `AudioChunk`) for desk-mode system audio. Older
+  builds reject a desk connection with a protocol version error; update both PCs.
 
 ## [2027.1.4] - 2027-01-01
 

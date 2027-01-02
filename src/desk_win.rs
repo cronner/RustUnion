@@ -30,17 +30,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
@@ -73,10 +65,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::approval::{ApprovalCenter, ApprovalKind, ApprovalOutcome, drain_after_denial};
+use crate::audio::{AudioPlayer, SystemAudioCapture};
+use crate::clipboard_sync::{
+    ClipboardIo as SharedClipboardIo, ClipboardRead as SharedClipboardRead,
+};
 use crate::config;
 use crate::desk::{
     ClipboardTracker, DESK_DEFAULT_PORT, DESK_PROTOCOL_VERSION, DeskButton, DeskEvent, DeskInput,
-    DeskMessage, DisplayRect, Edge, MAX_CLIPBOARD_LEN, MAX_NAME_LEN, MAX_TITLE_LEN,
+    DeskMessage, DisplayRect, Edge, MAX_AUDIO_CHUNK, MAX_NAME_LEN, MAX_TITLE_LEN,
     arm_return_barrier, at_barrier_edge, barrier_clearance, clamp_to_display, crossed_edge,
     entry_edge_for, in_handover_grace, logical_motion_step, parking_point, return_point,
     returned_window_position, scale_to_logical, vertical_fraction, viewer_placement, warp_point,
@@ -86,7 +82,7 @@ use crate::host::{self, HostOptions, SourceChoice};
 use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::Liveness;
 use crate::ratelimit::RateLimiter;
-use crate::secure::{SecureConnection, SecureError};
+use crate::secure::{Encryption, SecureConnection, SecureError};
 
 /// Callback that receives desk session events.
 pub type DeskCallback = Box<dyn Fn(DeskEvent) + Send>;
@@ -141,6 +137,11 @@ pub struct DeskHostOptions {
     /// 1920×1080, hardware encoder). The app shares this between its Settings and the desk
     /// host; the CLI keeps the defaults.
     pub video: Arc<Mutex<DeskVideo>>,
+    /// Encrypt the desk link (default on). Off sends mouse, keyboard, clipboard, audio and
+    /// handed-off windows unencrypted.
+    pub encryption: bool,
+    /// Send this PC's system audio to the other PC while it has control.
+    pub audio: bool,
 }
 
 impl Default for DeskHostOptions {
@@ -153,6 +154,8 @@ impl Default for DeskHostOptions {
             name: None,
             approval: None,
             video: Arc::new(Mutex::new(DeskVideo::default())),
+            encryption: true,
+            audio: true,
         }
     }
 }
@@ -169,6 +172,11 @@ pub struct DeskClientOptions {
     pub reconnect: bool,
     /// Computer name shown on the sharing PC; `None` uses the Windows computer name.
     pub name: Option<String>,
+    /// Encrypt the desk link (default on). Off sends mouse, keyboard, clipboard, audio and
+    /// handed-off windows unencrypted.
+    pub encryption: bool,
+    /// Play the sharing PC's system audio while this PC has control.
+    pub audio: bool,
 }
 
 /// Why one client connection attempt ended.
@@ -179,6 +187,8 @@ enum ClientOnce {
     Ended,
     /// The user on the sharing PC denied the connection; do not retry.
     Denied,
+    /// The encryption settings of the two PCs differ; do not retry.
+    EncryptionMismatch(String),
 }
 
 /// Control owner of the sharing PC's session.
@@ -214,10 +224,19 @@ enum HookEvent {
     Input(DeskInput),
 }
 
-/// A window that was being dragged when the pointer crossed the barrier.
+/// A window that was being dragged when the pointer crossed the barrier. The expensive
+/// eligibility and title-bar checks run on the session thread, never in the mouse hook.
 #[derive(Clone, Copy)]
 struct WindowCandidate {
     hwnd: isize,
+    point: (i32, i32),
+}
+
+impl WindowCandidate {
+    fn handoffable(&self) -> bool {
+        let hwnd = hwnd_from(self.hwnd);
+        valid_drag_window(hwnd) && caption_hit(hwnd, self.point)
+    }
 }
 
 fn hook_err() -> windows::core::Error {
@@ -360,11 +379,11 @@ fn valid_drag_window(hwnd: HWND) -> bool {
     !window_title(hwnd).trim().is_empty()
 }
 
-/// The top-level window whose title bar is under `point`, if it can be handed off. Called at
-/// the physical left-button press, while the window is still under the pointer. The window is
-/// found with `WindowFromPoint` rather than `GetForegroundWindow`, because a press on an
-/// inactive window's title bar happens before Windows activates it.
-fn caption_window_at(point: (i32, i32)) -> Option<isize> {
+/// The top-level window under `point`, found without cross-process calls. Called in the mouse
+/// hook on a physical left-button press; the window is still under the pointer then, because
+/// a press on an inactive window's title bar happens before Windows activates it. All string
+/// and `WM_NCHITTEST` work is deferred to the session thread.
+fn window_under(point: (i32, i32)) -> Option<isize> {
     // SAFETY: WindowFromPoint only reads the window under the given screen point.
     let under = unsafe {
         WindowFromPoint(POINT {
@@ -377,25 +396,25 @@ fn caption_window_at(point: (i32, i32)) -> Option<isize> {
     }
     // SAFETY: GetAncestor reads the root of a window handle and returns null if it is invalid.
     let hwnd = unsafe { GetAncestor(under, GA_ROOT) };
-    if !valid_drag_window(hwnd) || !caption_hit(hwnd, point) {
+    if hwnd.0.is_null() {
         return None;
     }
     Some(hwnd.0 as isize)
 }
 
-/// The window being dragged with a physical left-button press, if any.
-///
-/// The title-bar hit is recorded when the button goes down. It must not be tested again at
-/// the crossing point with the old press coordinates: the window has moved with the pointer
-/// by then, so those coordinates are no longer on its title bar.
-fn dragged_window() -> Option<WindowCandidate> {
+/// The window being dragged with a physical left-button press, if any. Only cheap handle
+/// checks run in the hook; `WindowCandidate::handoffable` validates it on the session thread.
+fn dragged_window(point: (i32, i32)) -> Option<WindowCandidate> {
     let expected = LEFT_DOWN_WINDOW.with(std::cell::Cell::get)?;
     // SAFETY: GetForegroundWindow has no preconditions and may return null.
     let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() || hwnd.0 as isize != expected || !valid_drag_window(hwnd) {
+    if hwnd.0.is_null() || hwnd.0 as isize != expected {
         return None;
     }
-    Some(WindowCandidate { hwnd: expected })
+    Some(WindowCandidate {
+        hwnd: expected,
+        point,
+    })
 }
 
 /// Move the cursor back from the barrier edge and leave remote control on the hook thread.
@@ -480,7 +499,7 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
                 (entry, parking_point(displays, prev).unwrap_or(entry))
             });
             let candidate = if key_down(VK_LBUTTON.0) {
-                dragged_window()
+                dragged_window(pos)
             } else {
                 None
             };
@@ -509,7 +528,7 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
     }
     if !active {
         if message == WM_LBUTTONDOWN {
-            LEFT_DOWN_WINDOW.with(|cell| cell.set(caption_window_at(pos)));
+            LEFT_DOWN_WINDOW.with(|cell| cell.set(window_under(pos)));
         } else if message == WM_LBUTTONUP {
             LEFT_DOWN_WINDOW.with(|cell| cell.set(None));
         }
@@ -563,6 +582,18 @@ fn server_mouse(message: u32, info: &MSLLHOOKSTRUCT, injected: bool, pos: (i32, 
 
 fn client_mouse(message: u32, pos: (i32, i32)) -> bool {
     if message != WM_MOUSEMOVE {
+        return false;
+    }
+    let simulating = EMULATION_ACTIVE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    });
+    if !simulating {
+        // Local pointer motion before the other PC sends control: skip the display geometry
+        // work and keep the barrier disarmed. `Enter` resyncs the previous point anyway.
+        PREV.with(|cell| cell.set(Some(pos)));
+        RETURN_ARMED.with(|cell| cell.set(false));
         return false;
     }
     let prev = PREV.with(std::cell::Cell::get).unwrap_or(pos);
@@ -996,6 +1027,47 @@ fn send_input(input: &INPUT) -> Result<(), String> {
     }
 }
 
+/// True when the input desktop is not the normal `Default` desktop: the secure desktop
+/// (`Winlogon`: UAC prompts, the lock screen) is up or the process may not open it. A normal
+/// process gets `ERROR_ACCESS_DENIED` from `OpenInputDesktop` while the secure desktop is up.
+fn secure_desktop_active() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+        OpenInputDesktop, UOI_NAME,
+    };
+    // SAFETY: opens the current input desktop for reading only; a returned handle is closed
+    // below on every path.
+    let desktop = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) };
+    let desktop = match desktop {
+        Ok(desktop) => desktop,
+        // ERROR_ACCESS_DENIED: the secure desktop takes input and cannot be opened here.
+        Err(e) => return (e.code().0 as u32 & 0xFFFF) == ERROR_ACCESS_DENIED.0,
+    };
+    let mut name = [0u16; 64];
+    let mut needed = 0u32;
+    // SAFETY: `name` is a valid UTF-16 buffer of 64 units and the handle was opened above.
+    let named = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            (name.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+    }
+    .is_ok();
+    // SAFETY: the handle was opened by `OpenInputDesktop` above and is closed once.
+    let _ = unsafe { CloseDesktop(desktop) };
+    if !named {
+        return false;
+    }
+    let len = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    !String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+}
+
 fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> Result<(), String> {
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -1070,7 +1142,7 @@ fn caption_hit(hwnd: HWND, point: (i32, i32)) -> bool {
         LPARAM(((((point.1 as u32) & 0xFFFF) << 16) | ((point.0 as u32) & 0xFFFF)) as isize);
     let mut result = 0usize;
     // SAFETY: sends WM_NCHITTEST to a valid top-level window with packed screen coordinates; the
-    // timeout keeps a hung window from blocking the hook.
+    // timeout keeps a hung window from blocking the session thread (never the mouse hook).
     let ok = unsafe {
         SendMessageTimeoutW(
             hwnd,
@@ -1078,7 +1150,7 @@ fn caption_hit(hwnd: HWND, point: (i32, i32)) -> bool {
             WPARAM(0),
             lparam,
             SMTO_ABORTIFHUNG,
-            100,
+            50,
             Some(&mut result),
         )
     };
@@ -1278,6 +1350,7 @@ fn handoff_host_options(
         once: true,
         software: video.software,
         code: Some(code.to_owned()),
+        encryption: desk.encryption,
         audio: false,
         clipboard: false,
         adaptive: true,
@@ -1446,10 +1519,28 @@ impl Drop for HandoffGuard {
 // Link helpers
 // ---------------------------------------------------------------------------------------------
 
+thread_local! {
+    /// Reusable encode buffer for desk messages (keeps its capacity between sends).
+    static DESK_SEND_BUFFER: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn send_desk(conn: &mut SecureConnection, message: &DeskMessage) -> Result<(), String> {
-    let bytes = message.encode().map_err(|e| e.to_string())?;
-    conn.send(&bytes)
-        .map_err(|e| format!("desk link send failed: {e}"))
+    DESK_SEND_BUFFER.with(|buffer| {
+        let mut bytes = buffer.borrow_mut();
+        message.encode_into(&mut bytes).map_err(|e| e.to_string())?;
+        conn.send(bytes.as_slice())
+            .map_err(|e| format!("desk link send failed: {e}"))
+    })
+}
+
+fn send_audio_chunk(conn: &mut SecureConnection, data: &[u8]) -> Result<(), String> {
+    DESK_SEND_BUFFER.with(|buffer| {
+        let mut bytes = buffer.borrow_mut();
+        DeskMessage::encode_audio_chunk_into(data, &mut bytes).map_err(|e| e.to_string())?;
+        conn.send(bytes.as_slice())
+            .map_err(|e| format!("desk link send failed: {e}"))
+    })
 }
 
 /// The app version sent once in each direction after the desk greeting.
@@ -1724,19 +1815,29 @@ fn run_desk_host_with(
         }
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
+        let encryption = Encryption::from(options.encryption);
         let accepted = if options.approval.is_some() {
             // A PC that found this sharing PC on the network may pair without a code; both
             // sides show the same confirmation code and the user here approves or denies it.
-            SecureConnection::accept_pairing(stream, &psk)
+            SecureConnection::accept_pairing_with(stream, &psk, encryption)
         } else {
-            SecureConnection::accept(stream, &psk)
+            SecureConnection::accept_with(stream, &psk, encryption)
         };
         let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
-                rate_limiter.record_failure(peer_ip, Instant::now());
                 eprintln!("A PC at {peer} failed the pairing handshake: {e}");
-                let message = "A PC failed the pairing handshake (wrong pairing code?)".to_owned();
+                let message = match &e {
+                    SecureError::EncryptionMismatch(reason) => {
+                        // Both PCs have the right pairing code; only the encryption setting
+                        // differs, so the attempt is not counted as a failed handshake.
+                        format!("A PC at {peer} was rejected: {reason}")
+                    }
+                    _ => {
+                        rate_limiter.record_failure(peer_ip, Instant::now());
+                        "A PC failed the pairing handshake (wrong pairing code?)".to_owned()
+                    }
+                };
                 if last_error.as_deref() != Some(message.as_str()) {
                     on_event(DeskEvent::Error(message.clone()));
                     last_error = Some(message);
@@ -1745,6 +1846,7 @@ fn run_desk_host_with(
             }
         };
         last_error = None;
+        conn.log_established(peer);
         match wait_for_hello(&mut conn, &stop) {
             HelloOutcome::Stopped => {
                 on_event(DeskEvent::Stopped);
@@ -1892,93 +1994,26 @@ trait ClipboardIo {
     fn write(&self, text: &str) -> bool;
 }
 
-/// The real Windows clipboard of this PC.
+/// The real Windows clipboard of this PC. Delegates to the shared clipboard backend used by
+/// remote-desktop clipboard sync, so desk mode and viewer mode share the same read cap and
+/// allocation cleanup.
 struct SystemClipboard;
 
 impl ClipboardIo for SystemClipboard {
     fn sequence(&self) -> u32 {
-        // SAFETY: `GetClipboardSequenceNumber` has no preconditions and cannot fail.
-        unsafe { GetClipboardSequenceNumber() }
+        crate::clipboard_win::SystemClipboard.sequence()
     }
 
     fn read(&self) -> ClipboardRead {
-        // SAFETY: the clipboard is opened and closed in this function; the returned handle is
-        // owned by the clipboard and is only read while it is locked.
-        unsafe {
-            if OpenClipboard(None).is_err() {
-                return ClipboardRead::Busy;
-            }
-            let result = (|| {
-                let format = CF_UNICODETEXT.0 as u32;
-                if IsClipboardFormatAvailable(format).is_err() {
-                    return ClipboardRead::NoText;
-                }
-                let Ok(handle) = GetClipboardData(format) else {
-                    return ClipboardRead::NoText;
-                };
-                let global = HGLOBAL(handle.0);
-                let ptr = GlobalLock(global) as *const u16;
-                if ptr.is_null() {
-                    return ClipboardRead::NoText;
-                }
-                let capacity = (GlobalSize(global) / size_of::<u16>()).max(1);
-                let mut len = 0usize;
-                // SAFETY: the clipboard text is NUL-terminated inside a block of `capacity`
-                // UTF-16 units; the walk stops at the terminator or the block end.
-                while len < capacity && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                // SAFETY: the first `len` UTF-16 units are initialized while the block is locked.
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                let _ = GlobalUnlock(global);
-                // The slice ends at the first NUL, so the text cannot contain one.
-                if text.is_empty() || text.len() > MAX_CLIPBOARD_LEN {
-                    ClipboardRead::NoText
-                } else {
-                    ClipboardRead::Text(text)
-                }
-            })();
-            let _ = CloseClipboard();
-            result
+        match crate::clipboard_win::SystemClipboard.read() {
+            SharedClipboardRead::Text(text) => ClipboardRead::Text(text),
+            SharedClipboardRead::NoText => ClipboardRead::NoText,
+            SharedClipboardRead::Busy => ClipboardRead::Busy,
         }
     }
 
     fn write(&self, text: &str) -> bool {
-        for attempt in 0..3 {
-            // SAFETY: the clipboard is opened and closed in this function; the global memory
-            // block is allocated, filled while locked, and handed to the clipboard on success.
-            let written = unsafe {
-                if OpenClipboard(None).is_err() {
-                    false
-                } else {
-                    let done = (|| {
-                        let _ = EmptyClipboard();
-                        let units: Vec<u16> =
-                            text.encode_utf16().chain(std::iter::once(0)).collect();
-                        let bytes = units.len() * size_of::<u16>();
-                        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
-                            return false;
-                        };
-                        let ptr = GlobalLock(memory) as *mut u16;
-                        if ptr.is_null() {
-                            return false;
-                        }
-                        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-                        let _ = GlobalUnlock(memory);
-                        SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok()
-                    })();
-                    let _ = CloseClipboard();
-                    done
-                }
-            };
-            if written {
-                return true;
-            }
-            if attempt < 2 {
-                thread::sleep(Duration::from_millis(15));
-            }
-        }
-        false
+        crate::clipboard_win::SystemClipboard.write(text)
     }
 }
 
@@ -2082,6 +2117,9 @@ fn run_host_session(
     let mut last_flush = Instant::now();
     let mut liveness = Liveness::new(Instant::now());
     let mut clipboard = ClipboardSync::start(clipboard_io);
+    // System audio of this PC, sent while the other PC has control.
+    let mut audio: Option<(SystemAudioCapture, Instant)> = None;
+    let mut audio_pcm: Vec<u8> = Vec::new();
     let result = loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
@@ -2102,6 +2140,7 @@ fn run_host_session(
                     match message {
                         DeskMessage::Leave => {
                             if control == Control::Client {
+                                audio = None;
                                 hook.release();
                                 control = Control::Local;
                                 if let Some(handoff) = guard.handoff.as_mut() {
@@ -2150,6 +2189,7 @@ fn run_host_session(
                     if control == Control::Client {
                         continue;
                     }
+                    let window = window.filter(|candidate| candidate.handoffable());
                     if let Some(candidate) = window
                         && guard.handoff.is_none()
                     {
@@ -2187,10 +2227,40 @@ fn run_host_session(
                         break;
                     }
                     control = Control::Client;
+                    // Capture this PC's system audio for as long as the other PC has control.
+                    // A missing audio device or a failed send of the format is not fatal: the
+                    // desk session continues without audio.
+                    if options.audio {
+                        match SystemAudioCapture::start() {
+                            Ok((capture, format)) => {
+                                let message = DeskMessage::AudioFormat {
+                                    sample_rate: format.sample_rate,
+                                    channels: format.channels,
+                                    bits: 16,
+                                };
+                                match send_desk(conn, &message) {
+                                    Ok(()) => {
+                                        log::info!(
+                                            "desk system audio: {} Hz, {} channel(s)",
+                                            format.sample_rate,
+                                            format.channels
+                                        );
+                                        audio = Some((capture, Instant::now()));
+                                    }
+                                    Err(e) => {
+                                        send_failed = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => log::warn!("desk system audio is off: {e}"),
+                        }
+                    }
                     emit(DeskEvent::ControlEntered);
                 }
                 HookEvent::Release => {
                     if control == Control::Client {
+                        audio = None;
                         if let Some(mut handoff) = guard.handoff.take() {
                             let title = handoff.title.clone();
                             handoff.stop_and_restore(Some((edge, u16::MAX / 2)));
@@ -2265,6 +2335,44 @@ fn run_host_session(
             break Err(e);
         }
         let now = Instant::now();
+        // System audio while the other PC has control: poll every 10 ms, send at most four
+        // chunks per tick and drop the backlog if the link cannot keep up.
+        if control == Control::Client
+            && let Some((capture, next_poll)) = audio.as_mut()
+            && now >= *next_poll
+        {
+            *next_poll = now + Duration::from_millis(10);
+            let mut chunks_this_tick = 0usize;
+            let mut capture_failed = false;
+            let mut send_error = None;
+            match capture.poll_pcm_into(&mut audio_pcm) {
+                Ok(()) => {
+                    for chunk in audio_pcm.chunks(MAX_AUDIO_CHUNK) {
+                        if chunks_this_tick >= 4 {
+                            log::debug!("desk system audio backlog dropped");
+                            break;
+                        }
+                        match send_audio_chunk(conn, chunk) {
+                            Ok(()) => chunks_this_tick += 1,
+                            Err(e) => {
+                                send_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("desk system audio capture ended: {e}");
+                    capture_failed = true;
+                }
+            }
+            if capture_failed {
+                audio = None;
+            }
+            if let Some(e) = send_error {
+                break Err(e);
+            }
+        }
         if liveness.keepalive_due(now) {
             if let Err(e) = send_desk(conn, &DeskMessage::Ping) {
                 break Err(e);
@@ -2321,6 +2429,8 @@ pub fn run_desk_client_controlled(
             &mut code,
             allow_pairing_fallback,
             &client_name,
+            options.encryption,
+            options.audio,
             &stop,
             &mut was_connected,
             &on_event,
@@ -2344,6 +2454,15 @@ pub fn run_desk_client_controlled(
                 println!("The sharing PC declined the connection.");
                 on_event(DeskEvent::ConnectionDenied);
                 return Ok(());
+            }
+            Ok(ClientOnce::EncryptionMismatch(reason)) => {
+                // Retrying cannot fix different encryption settings, on either PC.
+                eprintln!("Desk connection to {address_text} failed: {reason}");
+                if was_connected {
+                    on_event(DeskEvent::Disconnected);
+                }
+                on_event(DeskEvent::Error(reason.clone()));
+                return Err(reason);
             }
             Err(e) => {
                 eprintln!("Desk connection to {address_text} failed: {e}");
@@ -2382,10 +2501,13 @@ fn run_client_once(
     code: &mut Option<(String, [u8; 32])>,
     allow_pairing_fallback: bool,
     client_name: &str,
+    encryption: bool,
+    audio: bool,
     stop: &Arc<AtomicBool>,
     was_connected: &mut bool,
     emit: &DeskCallback,
 ) -> Result<ClientOnce, String> {
+    let encryption = Encryption::from(encryption);
     let address_text = format_host_port(host, port);
     let socket = to_socket_addr(host, port)?;
     let connect_stream = || -> Result<TcpStream, String> {
@@ -2396,7 +2518,7 @@ fn run_client_once(
     };
     let stream = connect_stream()?;
     let mut conn = match code.as_ref() {
-        Some((_, psk)) => match SecureConnection::connect(stream, psk) {
+        Some((_, psk)) => match SecureConnection::connect_with(stream, psk, encryption) {
             Ok(conn) => conn,
             Err(SecureError::Handshake(reason)) if allow_pairing_fallback => {
                 // The sharing PC may not know this saved code any more (for example after a
@@ -2405,8 +2527,16 @@ fn run_client_once(
                     "Saved pairing code was not accepted ({reason}); pairing on first contact..."
                 );
                 let stream = connect_stream()?;
-                SecureConnection::connect_pairing(stream)
-                    .map_err(|e| format!("pairing handshake failed: {e}"))?
+                match SecureConnection::connect_pairing_with(stream, encryption) {
+                    Ok(conn) => conn,
+                    Err(e @ SecureError::EncryptionMismatch(_)) => {
+                        return Ok(ClientOnce::EncryptionMismatch(e.to_string()));
+                    }
+                    Err(e) => return Err(format!("pairing handshake failed: {e}")),
+                }
+            }
+            Err(e @ SecureError::EncryptionMismatch(_)) => {
+                return Ok(ClientOnce::EncryptionMismatch(e.to_string()));
             }
             Err(e) => {
                 return Err(format!(
@@ -2414,9 +2544,15 @@ fn run_client_once(
                 ));
             }
         },
-        None => SecureConnection::connect_pairing(stream)
-            .map_err(|e| format!("pairing handshake failed: {e}"))?,
+        None => match SecureConnection::connect_pairing_with(stream, encryption) {
+            Ok(conn) => conn,
+            Err(e @ SecureError::EncryptionMismatch(_)) => {
+                return Ok(ClientOnce::EncryptionMismatch(e.to_string()));
+            }
+            Err(e) => return Err(format!("pairing handshake failed: {e}")),
+        },
     };
+    conn.log_established(&address_text);
     let pairing = conn.pairing();
     let expected_confirmation = conn.confirmation_code().to_string();
     send_desk(
@@ -2539,6 +2675,8 @@ fn run_client_once(
         host,
         barrier,
         session_code.as_deref(),
+        encryption == Encryption::Off,
+        audio,
         &SystemClipboard,
         stop,
         emit.as_ref(),
@@ -2601,6 +2739,7 @@ fn spawn_viewer(
     code: Option<&str>,
     placement: Option<(i32, i32, u32, u32)>,
     title: &str,
+    encryption_off: bool,
 ) -> Result<ViewerChild, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find the RustUnion program: {e}"))?;
@@ -2610,6 +2749,9 @@ fn spawn_viewer(
         command.arg("--code").arg(code);
     }
     command.arg("--no-reconnect");
+    if encryption_off {
+        command.arg("--no-encryption");
+    }
     // The viewer shows the send-back hint and lets Ctrl+Shift+B close it.
     command.arg("--handoff");
     if let Some((x, y, width, height)) = placement {
@@ -2632,11 +2774,14 @@ fn spawn_viewer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_client_session(
     conn: &mut SecureConnection,
     host: &str,
     barrier: Edge,
     code: Option<&str>,
+    encryption_off: bool,
+    audio: bool,
     clipboard_io: &dyn ClipboardIo,
     stop: &AtomicBool,
     emit: &dyn Fn(DeskEvent),
@@ -2656,6 +2801,11 @@ fn run_client_session(
     let mut viewer: Option<ViewerChild> = None;
     let mut liveness = Liveness::new(Instant::now());
     let mut clipboard = ClipboardSync::start(clipboard_io);
+    // Audio of the sharing PC, played while this PC has control.
+    let mut player: Option<AudioPlayer> = None;
+    // Set while remote input is blocked by the secure desktop (a UAC prompt or the lock
+    // screen): control is kept and input resumes when the secure desktop closes.
+    let mut blocked_by_secure_desktop = false;
     let result = 'session: loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
@@ -2690,6 +2840,7 @@ fn run_client_session(
                             } else {
                                 input.emulator.set_cursor(cursor_position());
                             }
+                            blocked_by_secure_desktop = false;
                             input.emulation_active.store(true, Ordering::Release);
                             emit(DeskEvent::ControlEntered);
                         }
@@ -2725,6 +2876,7 @@ fn run_client_session(
                                 Some(viewer_code),
                                 placement,
                                 &title,
+                                encryption_off,
                             ) {
                                 Ok(child) => {
                                     println!("Handed-off window \"{title}\" opened");
@@ -2749,17 +2901,48 @@ fn run_client_session(
                             }
                         }
                         DeskMessage::Input(event) => {
-                            if input.emulation_active.load(Ordering::Acquire)
-                                && let Err(e) = input.emulator.apply(event)
-                            {
-                                input.emulation_active.store(false, Ordering::Release);
-                                input.emulator.release_all();
-                                eprintln!("Remote input could not be injected: {e}");
-                                if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
-                                    failed = Some(e);
-                                    break;
+                            if !input.emulation_active.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            match input.emulator.apply(event) {
+                                Ok(()) => {
+                                    if blocked_by_secure_desktop {
+                                        blocked_by_secure_desktop = false;
+                                        eprintln!("Remote input works again");
+                                    }
                                 }
-                                emit(DeskEvent::ControlReturned);
+                                Err(e) => {
+                                    // Release held keys/buttons and clear the tracked cursor so
+                                    // motion resumes from the real pointer afterwards.
+                                    input.emulator.release_all();
+                                    if blocked_by_secure_desktop {
+                                        // Already blocked by the secure desktop. If it closed
+                                        // between the failed SendInput and this check, keep
+                                        // control; a block that remains sends Leave when the
+                                        // next event fails too.
+                                        blocked_by_secure_desktop = secure_desktop_active();
+                                        continue;
+                                    }
+                                    if secure_desktop_active() {
+                                        // A UAC prompt or the lock screen ignores injected
+                                        // input. Keep control so the pointer and keyboard come
+                                        // back when the prompt closes.
+                                        blocked_by_secure_desktop = true;
+                                        eprintln!(
+                                            "Remote input is blocked while the secure desktop is open (a UAC prompt or the lock screen). Control is kept; input resumes when it closes. Ctrl+Alt+Q on the sharing PC ends control."
+                                        );
+                                    } else {
+                                        // An elevated window in front (UIPI) or another block:
+                                        // give control back so the pointer does not stay frozen.
+                                        input.emulation_active.store(false, Ordering::Release);
+                                        eprintln!("Remote input could not be injected: {e}");
+                                        if let Err(e) = send_desk(conn, &DeskMessage::Leave) {
+                                            failed = Some(e);
+                                            break;
+                                        }
+                                        emit(DeskEvent::ControlReturned);
+                                    }
+                                }
                             }
                         }
                         DeskMessage::Ping => {
@@ -2771,6 +2954,41 @@ fn run_client_session(
                         DeskMessage::Pong => {}
                         DeskMessage::Version { app } => check_peer_version(&app),
                         DeskMessage::Clipboard { text } => clipboard.receive(&text),
+                        // AudioFormat is always 16-bit PCM: decode rejects other formats.
+                        DeskMessage::AudioFormat {
+                            sample_rate,
+                            channels,
+                            bits: _,
+                        } => {
+                            if audio && input.emulation_active.load(Ordering::Acquire) {
+                                player = None;
+                                match AudioPlayer::open(sample_rate, channels) {
+                                    Ok(opened) => {
+                                        println!(
+                                            "System audio from the sharing PC: {sample_rate} Hz, {channels} channel(s)"
+                                        );
+                                        player = Some(opened);
+                                    }
+                                    Err(e) => {
+                                        log::warn!("desk system audio playback unavailable: {e}")
+                                    }
+                                }
+                            }
+                        }
+                        DeskMessage::AudioChunk { data } => {
+                            let playback_ended = match player.as_mut() {
+                                Some(opened) if opened.is_open() => {
+                                    opened.push(&data);
+                                    false
+                                }
+                                Some(_) => true,
+                                None => false,
+                            };
+                            if playback_ended {
+                                log::warn!("desk system audio playback ended");
+                                player = None;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2845,6 +3063,10 @@ fn run_client_session(
         {
             viewer = None;
         }
+        // Audio only plays while this PC has control.
+        if player.is_some() && !input.emulation_active.load(Ordering::Acquire) {
+            player = None;
+        }
         // Text copied on this PC goes to the sharing PC.
         if let Err(e) = clipboard.send_local(conn, Instant::now()) {
             break Err(e);
@@ -2871,7 +3093,7 @@ fn run_client_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desk::RETURN_INSET;
+    use crate::desk::{MAX_CLIPBOARD_LEN, RETURN_INSET};
 
     #[test]
     fn desk_address_parsing() {
@@ -2900,6 +3122,17 @@ mod tests {
         assert!(parse_desk_address("host:notaport").is_err());
         assert_eq!(format_host_port("fe80::1", 4260), "[fe80::1]:4260");
         assert_eq!(format_host_port("pc", 4260), "pc:4260");
+    }
+
+    #[test]
+    fn empty_window_candidate_is_not_handoffable() {
+        assert!(
+            !WindowCandidate {
+                hwnd: 0,
+                point: (0, 0),
+            }
+            .handoffable()
+        );
     }
 
     #[test]
@@ -3586,5 +3819,102 @@ mod tests {
             ),
             (24, 4_000_000, 1280, 720, false)
         );
+    }
+
+    /// With different encryption settings the client stops with the mismatch reason and does
+    /// not retry in a loop, even when reconnect is on.
+    #[test]
+    fn loopback_encryption_mismatch_stops_without_retry() {
+        const CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+        let port = free_port().expect("free port");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let host_events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host_events_thread = Arc::clone(&host_events);
+        let host_stop = Arc::clone(&stop);
+        let host_thread = thread::spawn(move || {
+            run_desk_host_controlled(
+                DeskHostOptions {
+                    bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    edge: Edge::Left,
+                    code: Some(CODE.into()),
+                    name: None,
+                    approval: None,
+                    encryption: true,
+                    ..DeskHostOptions::default()
+                },
+                host_stop,
+                Box::new(move |event| {
+                    host_events_thread.lock().unwrap().push(event);
+                }),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if host_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, DeskEvent::Listening { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not start listening");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let client_events: Arc<std::sync::Mutex<Vec<DeskEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client_events_thread = Arc::clone(&client_events);
+        let client_stop = Arc::clone(&stop);
+        let options = DeskClientOptions {
+            address: format!("127.0.0.1:{port}"),
+            code: Some(CODE.into()),
+            reconnect: true,
+            name: None,
+            encryption: false,
+            audio: false,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client_thread = thread::spawn(move || {
+            let result = run_desk_client_controlled(
+                options,
+                client_stop,
+                Box::new(move |event| {
+                    client_events_thread.lock().unwrap().push(event);
+                }),
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the client must stop on a mismatch instead of retrying");
+        client_thread.join().expect("client thread");
+        let error = result.expect_err("a mismatch must be an error");
+        assert!(
+            error.contains("encryption settings do not match"),
+            "{error}"
+        );
+        {
+            let events = client_events.lock().unwrap();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                DeskEvent::Error(message) if message.contains("encryption settings do not match")
+            )));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                DeskEvent::Connected { .. } | DeskEvent::Disconnected
+            )));
+        }
+        stop.store(true, Ordering::Release);
+        let host_result = host_thread.join().expect("host thread");
+        assert!(host_result.is_ok(), "host failed: {host_result:?}");
+        let events = host_events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DeskEvent::Error(message) if message.contains("was rejected")
+                && message.contains("encryption settings do not match")
+        )));
     }
 }

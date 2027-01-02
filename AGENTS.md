@@ -39,9 +39,9 @@ RustUnion is licensed GPL-3.0-or-later (see `LICENSE`). It began as the standalo
 | Target | Windows 10 version 1903+ / Windows 11, x64 |
 | Toolchain | Rust stable, MSVC, edition 2024, minimum Rust 1.88 (`rust-version`) |
 | Binary | `target/release/rustunion.exe` (package and lib `rustunion`), Windows GUI subsystem |
-| Version | `Cargo.toml` (`2027.1.4`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
+| Version | `Cargo.toml` (`2027.1.5`) and `installer/rustunion.iss`; date-based `YYYY.M.P` like Home Assistant, tag is the version without a `v` prefix |
 | App icon | `assets/rustunion.ico` (16–256 px), embedded as resource id 1; amber rounded tile with a dark bold "R" |
-| Transport | Noise `NNpsk0` encrypted TCP, default port `4252` (desk mode: `4260`); stream protocol version 5 (desk protocol version 6); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
+| Transport | Noise `NNpsk0` TCP, encrypted by default (can be turned off per PC with `encryption=0` / `--no-encryption`; the handshake still runs and carries a 1-byte mode), default port `4252` (desk mode: `4260`); stream protocol version 5 (desk protocol version 7); LAN discovery over UDP broadcast `4252` (streaming host) and `4260` (desk sharing) |
 | Saved data | `%LOCALAPPDATA%\RustUnion` (override: `RUSTUNION_DATA_DIR`): `host-code.txt`, `viewer.txt`, `settings.txt`, `recent_pcs.tsv` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `RustUnionHost` |
 | Test overrides | `RUSTUNION_AUTOSTART_KEY`, `RUSTUNION_AUTOSTART_APPROVED_KEY`, `RUSTUNION_DATA_DIR` |
@@ -78,10 +78,10 @@ cargo build --release
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; `host`/`view` have `--no-audio`/`--no-clipboard`, `view` has `--handoff` and hidden `--elevated-restart`; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
+| `src/main.rs` | Clap CLI (`list`, `host`, `view`, `desk share|connect`, `discover`, `demo`, `settings`, `autostart`, root `--tray`); no arguments opens the app on Share, `--tray` opens it hidden in the notification area and starts sharing, `settings` on Settings; `host`/`view` have `--no-audio`/`--no-clipboard`, `desk share`/`desk connect` have `--no-audio`, all four have `--no-encryption`, `view` has `--handoff` and hidden `--elevated-restart`; wires console attach and GUI error box; `desk connect` without `HOST:PORT` and `view` without a saved profile use discovery |
 | `src/lib.rs` | Module exports; non-Windows modules compile everywhere, Windows modules behind `cfg(windows)` |
-| `src/approval.rs` | Cross-platform incoming-connection approval queue (`ApprovalCenter`, `ApprovalKind`, `PendingApproval`): host threads ask, the app window shows the modal prompt and answers |
-| `src/audio.rs` | WASAPI loopback capture (`SystemAudioCapture`), mix-format parsing/conversion to PCM16 LE, output playback (`AudioPlayer`), tests |
+| `src/approval.rs` | Cross-platform incoming-connection approval queue (`ApprovalCenter`, `ApprovalKind`, `PendingApproval`, `MAX_PENDING` = 8, `version()` for cheap polling): host threads ask, the app window shows the modal prompt and answers; extra requests are denied at once |
+| `src/audio.rs` | WASAPI loopback capture (`SystemAudioCapture`, `poll_pcm_into` into a reused PCM buffer; host and desk mode both use it), mix-format parsing/conversion to PCM16 LE, output playback (`AudioPlayer`), tests |
 | `src/clipboard_sync.rs` | Cross-platform remote desktop clipboard text tracker (`ClipboardSync`, 200 ms poll, 65 000-byte cap, echo suppression), tests |
 | `src/clipboard_win.rs` | Win32 `CF_UNICODETEXT` read/write (`SystemClipboard`, `ClipboardIo`), tests with a fake |
 | `src/filexfer.rs` | Viewer→host file receiver (`FileReceiver`): name sanitizing, unique ` (n)` names, `.part` then rename, 8 GiB limit, tests |
@@ -91,22 +91,22 @@ cargo build --release
 | `src/update_check.rs` | GitHub latest-release check over WinHTTP (`check_for_update`, JSON parser, version compare), tests |
 | `src/diagnostics.rs` | Self-test checks (`run_self_test`, 10 checks) for the Tools tab |
 | `src/logbuf.rs` | In-memory 300-line log ring (`install`, `recent_lines`, `clear`), tests |
-| `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt` |
-| `src/desk.rs` | Cross-platform desk mode: message format (version 6, including `Version`), edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
+| `src/config.rs` | Data directory, saved `host-code.txt` and `viewer.txt`; `write_atomic` (temp file + `MoveFileExW` replace) used for settings and saved data; transient read errors keep `host-code.txt` |
+| `src/desk.rs` | Cross-platform desk mode: message format (version 7, including `Version`, `AudioFormat`, `AudioChunk`), edge-crossing geometry, parking/return/warp points, screen layout diagram (`desk_diagram`, `nearest_edge`, `fit_boxes`, `boxes_bounds`), window placement, `DeskEvent`, tests |
 | `src/discovery.rs` | Cross-platform LAN discovery: UDP broadcast request `RUSTUNION-DISCOVER 1`, reply `RUSTUNION-HERE 1` + kind, TCP port, name, edge; `Responder`, `discover`, `sort_found`, `local_ipv4`, `computer_name`, tests |
-| `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions (failed-handshake limiter, `Version` exchange), window handoff stream and restore (`--handoff` viewer child), loopback link tests |
+| `src/desk_win.rs` | Windows desk mode: low-level hook thread, `SendInput` emulator, host/client sessions (failed-handshake limiter, `Version` exchange, desk-mode system audio via `audio::SystemAudioCapture`/`audio::AudioPlayer` while the client has control), window handoff stream and restore (`--handoff` viewer child), loopback link tests |
 | `src/pairing.rs` | 80-bit (16-character) pairing code generate/normalize/display, fixed `pairing_psk()` for first-contact pairing, six-digit `confirmation_code_from_hash()` derived from the Noise handshake hash, and key derivation; older 24-character codes are still accepted |
 | `src/protocol.rs` | Wire messages (protocol version 5: approval messages, `Paired`, `Version`, `ClipboardText`, `AudioFormat`, `AudioChunk`, `FileOffer`, `FileChunk`, `FileDone`, `FileAck`), chunking, reassembly, frame gate, keepalive timing |
-| `src/secure.rs` | Noise handshake and encrypted transport over TCP; `connect`/`accept` with a pairing code, `connect_pairing`/`accept_pairing` for first-contact pairing |
+| `src/secure.rs` | Noise handshake and transport over TCP: `Encryption::{On, Off}` selects the transport after the handshake (the handshake message carries a mode byte; empty = encrypted, unknown = `EncryptionMismatch`); encrypted wrappers `connect`/`accept` (pairing code) and `connect_pairing`/`accept_pairing` (first-contact pairing), plus `*_with(..., Encryption)` used by host/viewer/desk_win; plain frames are 4-byte BE length + raw bytes up to `MAX_PLAINTEXT_LEN`; `encrypted()` |
 | `src/snapshot.rs` | PNG snapshot writer |
 | `src/demo.rs` | Animated `RustUnion Demo` test window |
 | `src/host.rs` | Source selection (`list`), capture, encode, input injection, host loop; `run_host_controlled` with stop flag and `HostEvent`s; optional system audio, clipboard text, file receiving and the adaptive-bitrate loop; failed-handshake limiter |
 | `src/input.rs` | Viewer mouse/keyboard mapping, input queue, release-on-reset, window activation before remote clicks/wheel, `--record-input` |
 | `src/viewer.rs` | Viewer window (winit + softbuffer), reconnect loop, titles/stats (`NN fps · drops N · H264 <codec> · host <version>`, `update one PC`), optional initial `--position`/`--size`, shortcuts (`Ctrl+Alt+S` settings, F11, `Ctrl+Shift+P/B/Q`), audio playback, clipboard sync, drag-drop upload |
-| `src/settings.rs` | `Settings` struct (`allow_lan`, `desk_allow_lan`, `desk_autostart`, `audio`, `clipboard`, `adaptive`), `QualityPreset::{Auto, Text, Video}`, defaults, `settings.txt` load/save, choice tables |
+| `src/settings.rs` | `Settings` struct (`allow_lan`, `desk_allow_lan`, `desk_audio`, `desk_autostart`, `encryption`, `audio`, `clipboard`, `adaptive`), `QualityPreset::{Auto, Text, Video}`, defaults, `settings.txt` load/save, choice tables |
 | `src/displays.rs` | `EnumDisplayMonitors` display list (`monitor:<n>` order) and `fit_layout` |
 | `src/textfield.rs` | Platform-neutral text field model, filters, selection, code grouping for 16- and 24-character codes |
-| `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers, clipboard read/write |
+| `src/uikit.rs` | Palette, `Layout` DPI scaler, GDI helpers (per-thread font/pen/brush cache, UTF-16 scratch, `clear_gdi_caches`), clipboard wrappers over `clipboard_win` (`read_text`/`write_text`) |
 | `src/app_ui.rs` | App window class, state, hit testing, controllers (host/viewer/desk/settings/autostart), update check, administrator restart, recent PCs/WoL, self-test/log modals, wndproc, notification-area icon/dynamic menu, DWM style, single instance, tests |
 | `src/app_view.rs` | App layout geometry, paint code for sidebar/header/footer and the six pages, three Settings tabs (`Remote desktop`, `Mouse & keyboard`, `Tools`), recent-PC cards, modal paint, icons, text fields |
 | `src/autostart.rs` | `Run` entry (`--tray` app start and legacy `host ...` form), `StartupApproved` low bit, moved-path reconcile, registry helpers |
@@ -129,8 +129,22 @@ cargo build --release
   errors go to `message_box_error`. Do not turn the crate into a console binary.
 - **Transport:** one TCP connection at a time. Before stream data, both sides run Noise
   `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` with a 32-byte key derived from the pairing code.
-  H.264 access units are chunked at 60,000 bytes. Bump the protocol version when wire
-  messages or serialization change.
+  H.264 access units are chunked at 60,000 bytes. `SecureConnection` reuses its send
+  buffer, 16 KB read scratch and protocol encode scratch (single `write_all` for length +
+  payload); `protocol` has reusable `encode_*_into` helpers. The viewer shares frames as
+  `Arc<VideoFrame>` and releases the frame lock before `blit_frame`; its title updates only
+  when the text changes. The host polls audio before each queued video frame and sends at
+  most one video frame per loop. Bump the protocol version when wire
+  messages or serialization change. Transport encryption can be turned off per PC
+  (`Encryption::{On, Off}`): the handshake message payload carries one mode byte (`1`
+  encrypted, `2` plain; empty from older peers = encrypted; anything else =
+  `SecureError::EncryptionMismatch`), and with `Off` the transport is skipped and frames
+  are a 4-byte BE length plus raw message bytes (max `MAX_PLAINTEXT_LEN` 65 519). Mode
+  mismatch is `EncryptionMismatch`, not `Handshake`, so it never triggers the
+  first-contact fallback; the host always writes its own mode answer before returning it.
+  The existing `connect`/`accept`/`connect_pairing`/`accept_pairing` are encrypted
+  wrappers; `*_with(..., Encryption)` is the full API. The mode travels in the Noise
+  handshake, not in the stream/desk protocol, so protocol versions are unchanged.
 - **Backpressure:** the host has a bounded two-frame queue; when full, whole frames drop and
   a fresh IDR is requested (`FrameGate`). The encoder has no periodic keyframe interval:
   keyframes are sent at the start, after drops and when the viewer requests one. The viewer
@@ -148,7 +162,12 @@ cargo build --release
   initial DPI comes from a screen DC (`GetDeviceCaps(LOGPIXELSX)`) because `GetDpiForSystem`
   returns 96 for per-monitor aware processes; `WM_DPICHANGED` updates `state.dpi` and resizes.
   The binary stays GUI-subsystem; `WM_ERASEBKGND` returns 1 and `WM_PAINT` paints through a
-  memory bitmap. Pages: Share, Connect, Displays (group REMOTE DESKTOP), Share input, Use
+  persistent backbuffer bitmap (`BackBuffer`, resized only when the client size changes and
+  freed on drop). `uikit` caches GDI fonts/pens/brushes per thread and a UTF-16 scratch
+  buffer; `AppState::drop` calls `uikit::clear_gdi_caches()` and `WM_DPICHANGED` resets the
+  caches and backbuffer. Hit testing and recent-PC indices use fixed stack arrays
+  (`app_view::Targets`, `app_ui::RecentIndices`). The self-test runs on a background thread
+  (`SelfTestUi`) and is polled by the timer. Pages: Share, Connect, Displays (group REMOTE DESKTOP), Share input, Use
   input (group MOUSE & KEYBOARD), Settings; the sidebar footer shows two status rows, one
   for remote desktop and one for mouse & keyboard. Mouse: hover, click, drag-select,
   wheel scroll of the source list; keyboard: Tab/Shift+Tab focus order, Space/Enter activate,
@@ -179,8 +198,10 @@ cargo build --release
   again with the new code (a user stop clears the flags first). The **Settings** page has
   three tabs, **Remote desktop**, **Mouse & keyboard** and **Tools** (`SettingsTab`): the
   remote controls, startup (`desk_autostart`), video (Auto/Text/Video presets, `adaptive`),
-  viewer (`audio`, `clipboard`) cards are on the first; only `desk_allow_lan` is on the
-  second; Tools has Updates, Administrator and Diagnostics cards with modal self-test/log.
+  viewer (`audio`, `clipboard`) cards are on the first, plus the `encryption` toggle as the
+  fifth row of the remote card (**Encrypt connections**, default on; off sends session data
+  unencrypted, for a private LAN); `desk_allow_lan` and `desk_audio`
+  (**System audio** for Share input and Use input) are on the second; Tools has Updates, Administrator and Diagnostics cards with modal self-test/log.
   Starting sharing validates settings, picks the selected `SourceChoice` and
   binds `0.0.0.0` when Allow other PCs (`allow_lan`) is on, otherwise `127.0.0.1`. Stopping
   asks the host to stop between sessions and frames. Accepted sockets must be switched back
@@ -218,7 +239,10 @@ cargo build --release
   calls `accept_pairing(stream, &psk)`: it tries the host's own pairing-code PSK first and
   then the fixed pairing key on a fresh handshake. A host without approval accepts only the
   pairing-code PSK (`accept`), so a CLI host never accepts an anonymous first-contact
-  pairing. Both sides derive the six-digit confirmation code from the Noise handshake
+  pairing. All of these run the Noise handshake (and derive the confirmation code) even
+  with encryption off; the runtime calls the `*_with(..., settings.encryption)` forms
+  (host, viewer/connect, desk host client, handoff host options, spawned viewer child).
+  Both sides derive the six-digit confirmation code from the Noise handshake
   hash (`pairing::confirmation_code_from_hash(handshake.get_handshake_hash())`,
   `SecureConnection::confirmation_code()`, for example `482 913`), so the prompt code is
   not random; the connecting PC always verifies the host's `ApproveCode` against it and
@@ -324,14 +348,23 @@ cargo build --release
   `hook.release()`, and the client session releases all keys/buttons, sends `Leave` and emits
   `ControlReturned` (if it was injecting), so a dropped `Return`/`Entered` cannot lock the
   pointer. `Enter` warps the cursor `WARP_INSET` px inside the client's
-  entry edge (`desk::entry_edge_for`: top → top, the other edges → opposite) and resets the
+  entry edge (`desk::entry_edge_for`: top → top and bottom → bottom, left/right →
+  opposite) and resets the
   emulator's tracked cursor; the return barrier is that entry edge and is armed only after
   the pointer moves `CLIENT_ENTRY_CLEARANCE` (16 px) inward from the outer edge (`RETURN_ARMED`,
   reset on resync), so continued motion toward the edge after entry does not bounce back.
+  When `SendInput` fails in the client input handler, `secure_desktop_active()`
+  (`OpenInputDesktop` + `GetUserObjectInformationW(UOI_NAME)`: `ERROR_ACCESS_DENIED` or a name
+  other than `Default`) tells the two cases apart: on the secure desktop (UAC prompt, lock
+  screen) the client releases held keys/buttons, keeps control (`emulation_active` stays set)
+  and logs once, and input resumes when `SendInput` works again; for any other block (an
+  elevated window in front, UIPI) it sends `Leave` and emits `ControlReturned` as before. The
+  blocked flag is only used while `emulation_active` is set, is cleared on `Enter`, and is
+  cleared when input works again or another block sends `Leave`.
   `Leave` and disconnects release all held keys/buttons and clear that cursor. Keep all geometry in `desk.rs` and unit-tested;
   keep hooks and `SendInput` in `desk_win.rs` with `// SAFETY:` comments. Injected events
-  always pass through the hooks untouched. Desk protocol version 6 is required (logical
-  `Move` units, the approval messages, `Paired` and `Version`). The desk host uses the same
+  always pass through the hooks untouched. Desk protocol version 7 is required (logical
+  `Move` units, the approval messages, `Paired`, `Version`, `AudioFormat` and `AudioChunk`). The desk host uses the same
   failed-handshake limiter as the stream host (5 failures/60 s → 60 s lockout per IP).
 - **LAN discovery:** `src/discovery.rs` is plain unauthenticated UDP. The request
   `RUSTUNION-DISCOVER 1` goes to `255.255.255.255` on `STREAM_DISCOVERY_PORT` (4252) and
@@ -364,14 +397,45 @@ cargo build --release
   sequence number and last text: nothing on the clipboard at connect time is sent, and
   remote text written locally is not echoed back. `desk_win` polls
   `GetClipboardSequenceNumber` every 200 ms and reads/writes `CF_UNICODETEXT` through
-  `ClipboardIo`/`SystemClipboard`; tests use `FakeClipboard` (the loopback link test passes
-  it through `run_desk_host_with`), never the real clipboard. A busy clipboard is retried
+  `ClipboardIo`/`SystemClipboard` (desk mode, viewer and the app window all delegate to the
+  shared `clipboard_win` reader/writer, which caps the read at 65 000 UTF-8 bytes / UTF-16
+  units before allocating and frees the memory block when writing fails); tests use
+  `FakeClipboard` (the loopback
+  link test passes it through `run_desk_host_with`), never the real clipboard. A busy
+  clipboard is retried
   (reads at the next poll, writes up to three times) and logs show only character counts,
   never the text. Images, files and text over 65 000 bytes are not synced.
   Bump `DESK_PROTOCOL_VERSION` when the message format or meaning changes (version 3 changed
-  `Move` to logical pixels and absolute client placement).
-- **Window handoff (desk mode):** at a physical `WM_LBUTTONDOWN` on a title bar
-  (`WM_NCHITTEST` `HTCAPTION` or `HTSYSMENU`), `LEFT_DOWN_WINDOW` stores that window handle.
+  `Move` to logical pixels and absolute client placement; version 7 added `AudioFormat`
+  and `AudioChunk`).
+- **System audio (desk mode):** while the client has control (`Enter`..`Leave`), the
+  sharing PC captures its default output with `audio::SystemAudioCapture` and sends
+  `DeskMessage::AudioFormat` (tag 14: sample rate 8 000..=192 000, 1..=2 channels, 16-bit
+  PCM) once after `Enter`, then `DeskMessage::AudioChunk` (tag 15: 1..=32 000 bytes PCM16
+  LE, allowed above the 1024-byte limit of other messages). The client opens
+  `audio::AudioPlayer` on its own default output when `AudioFormat` arrives while
+  `emulation_active` is set, and pushes each chunk while `is_open()` is true; chunks
+  without an open player are ignored. Capture and player are dropped when control ends (`DeskMessage::Leave` on the
+  host, `Leave`/`Return`/`HOOK_EVENTS_LOST`/failed injection on the client, and the end of
+  the session), so no audio is sent or played without control. The **System audio** switch
+  on Settings → Mouse & keyboard (`desk_audio`, default on) and `--no-audio` on `desk
+  share`/`desk connect` turn it off: the host then sends no `AudioFormat`/`AudioChunk`, and
+  the client ignores any that arrive. The option is read when a desk task starts, so a
+  change takes effect on the next start. Toggling it while Share input or Use input runs
+  shows the stop-and-start-again notice.
+  The host polls every 10 ms, sends at most four chunks per tick and drops further backlog
+  (`desk system audio backlog dropped`); a capture error logs `desk system audio capture
+  ended` and drops the capture, a start or playback open error is logged
+  (`desk system audio is off`, `desk system audio playback unavailable`) and the desk
+  session continues without audio; if playback stops after opening, the client logs `desk
+  system audio playback ended` once and drops the player for that control session. Handed-off window streams stay `--handoff` without audio; their
+  sound is part of the sharing PC's system audio. `MAX_AUDIO_MESSAGE` has a compile-time
+  assertion so one encoded chunk plus the 16-byte Noise tag fits `secure::MAX_NOISE_MESSAGE`.
+- **Window handoff (desk mode):** at a physical `WM_LBUTTONDOWN`, the mouse hook only
+  records a lightweight `WindowCandidate` (`WindowFromPoint`/`GetAncestor`); the
+  `WM_NCHITTEST` caption check (`caption_hit`, 50 ms timeout) runs later on the session
+  thread via `WindowCandidate::handoffable`, so the low-level hook never waits on another
+  program. A candidate that passes stores that window handle in `LEFT_DOWN_WINDOW`.
   At the edge crossing `dragged_window()` accepts it only if the same window is still the
   foreground window, visible, titled and not the shell or our own process; never re-test the
   old press point, since the window has moved with the pointer. The sharing side injects
@@ -403,20 +467,26 @@ cargo build --release
   smooth; `fit_rect` still centres and letterboxes (dimmed overlay uses 45 % per channel).
 - **Viewer from the app:** Connect saves `viewer.txt` (unless the field holds the saved code
   for that address, or is empty) and spawns the current executable with
-  `view HOST:PORT [--code CODE] [--software] [--fullscreen] [--no-audio] [--no-clipboard]` as a child process with null
-  stdio. The handoff viewer is spawned separately by `desk_win` with `--handoff`. When the viewer closes, the poll loop reloads `viewer.txt` and fills in the code
+  `view HOST:PORT [--code CODE] [--software] [--fullscreen] [--no-audio] [--no-clipboard]
+  [--no-encryption]` (the last when `settings.encryption` is off) as a child process with null
+  stdio. The handoff viewer is spawned separately by `desk_win` with `--handoff` (and
+  `--no-encryption` when `desk.encryption` is off). When the viewer closes, the poll loop reloads `viewer.txt` and fills in the code
   for the same address.
   Until the host user approves, the viewer title bar shows `waiting for approval — code ...`
   (`ViewerStatus::WaitingApproval`).
   Do not run the winit event loop in a worker thread: winit panics outside the main thread and
   release builds use `panic = "abort"`. The UI polls the child with `try_wait`.
 - **Settings:** the app Settings page shows three tabs (`SettingsTab`): Remote desktop with
-  the remote desktop, startup, video and viewer cards, Mouse & keyboard with only
-  `Allow another PC`, and Tools with Updates, Administrator and Diagnostics. `settings.txt`
+  the remote desktop, startup, video and viewer cards, Mouse & keyboard with
+  `Allow another PC` and **System audio** (`desk_audio`), and Tools with Updates,
+  Administrator and Diagnostics. `settings.txt`
   is `key=value` lines in the data folder. Defaults: port 4252, fps 30, bitrate 8 Mbit/s,
-  1920×1080, allow LAN, desk LAN (`desk_allow_lan`), `desk_autostart` off, remote input and
-  cursor on, software encoder/decoder and viewer full screen off, `audio` and `clipboard`
-  on, `adaptive` on, `last_source=monitor:0`. `QualityPreset::{Auto, Text, Video}` sets
+  1920×1080, allow LAN, desk LAN (`desk_allow_lan`), desk audio (`desk_audio`),
+  `desk_autostart` off, remote input and cursor on, software encoder/decoder and viewer full
+  screen off, `audio`, `clipboard`, `adaptive` and `encryption` on, `last_source=monitor:0`.
+  The remote card also has the fifth toggle **Encrypt connections** (`encryption`, default
+  on; off shows a notice that session data is unencrypted and, while a host or desk task
+  runs, to stop and start it again). `QualityPreset::{Auto, Text, Video}` sets
   adaptive/fps/bitrate/1080p; `active_preset` derives the shown preset (custom when none
   matches). Port input is validated
   1024–65535; an invalid value is restored on blur with an error notice. Every change saves
@@ -575,11 +645,21 @@ cargo build --release
   `--no-clipboard` turn them off; the app enables them from `settings.txt`), and
   viewer→host drag-drop file upload (≤ 8 GiB per file, saved under
   `%USERPROFILE%\Downloads\RustUnion` or `data_dir\received`); no host→viewer transfer, no
-  images/files over the clipboard. Desk mode syncs plain text both ways while connected, has
-  no audio or file transfer, and handoff sessions run without audio, clipboard or file
-  upload (handoff host sets audio/clipboard false). Window move between PCs exists only in
+  images/files over the clipboard. Desk mode syncs plain text both ways while connected and
+  sends the sharing PC's system audio to the PC with control while it has control (on by
+  default; `desk_audio` / **System audio** switch and `--no-audio` turn it off); it has
+  no file transfer, and handoff sessions run without their own audio, clipboard or file
+  upload (handoff host sets audio/clipboard false; handed-off window sound is part of the
+  sharing PC's system audio). Window move between PCs exists only in
   desk mode: it streams the original window in a viewer window (the source window stays
   hidden on the sharing PC) and handles one window at a time.
+- Transport encryption is on by default and can be turned off per PC (**Encrypt connections**
+  / `encryption` in `settings.txt` / `--no-encryption` on `host`, `view`, `desk share`,
+  `desk connect`). With it off the Noise handshake still checks the pairing code and yields
+  the confirmation code, but all session data travels in clear text (and desk first-contact
+  `Paired` is sent in clear). Both PCs must use the same setting; a mismatch fails with
+  `SecureError::EncryptionMismatch` on both sides (older peers always encrypt). The setting
+  is read when a host or desk task starts; spawned viewer and handoff children follow it.
 - Failed handshakes are rate-limited on stream and desk hosts: 5 failures in 60 s locks that
   peer IP out for 60 s (a success clears the count). Keep ports 4252 and 4260 on a trusted
   LAN and do not expose them to the internet. Discovery is unauthenticated UDP broadcast on
@@ -591,6 +671,13 @@ cargo build --release
   multiple handed-off windows and a remembered handoff viewer size; per-frame latency in the
   viewer title; viewer upload progress is console log only; ARM64 `cargo check --target
   aarch64-pc-windows-msvc` passes, but there is no ARM64 release build or runtime test.
+- Changes in 2027.1.5 (desk protocol 7: system audio in desk mode; transport encryption can be
+  turned off; desk mode keeps control while the secure desktop is open; desk bottom edge
+  enters at the bottom; less copying, CPU and RAM in streaming, desk mode and the app window;
+  atomic settings and host-code saves; capped approval queue) are covered by unit tests and
+  loopback tests on one PC only; real sound, plaintext traffic on a LAN, a real UAC prompt,
+  physical edge crossing, measured CPU/RAM and the painted app window were not verified. See
+  `docs/desk-two-pc-test.md` for the manual checklist.
 - Changes in 2027.1.4 (stream protocol 5, desk protocol 6: version exchange and mismatch
   warnings, optional WASAPI loopback audio, remote desktop clipboard text, viewer→host
   drag-drop file upload, adaptive bitrate, failed-handshake rate limiter, three Settings tabs
@@ -603,7 +690,9 @@ cargo build --release
   `docs/desk-two-pc-test.md` for the manual checklist.
 - Pairing code and viewer profile are stored in plain text; there is no certificate pairing.
 - Elevated windows ignore synthetic input from a non-elevated host (Windows UIPI), in remote
-  desktop and desk mode. The secure desktop (UAC, lock screen) cannot be controlled.
+  desktop and desk mode. The secure desktop (UAC, lock screen) cannot be controlled. In desk
+  mode the client keeps control while the secure desktop is up and resumes input when it
+  closes; `Ctrl+Alt+Q` on the sharing PC ends control.
 - Desk mode relies on global hooks and `SendInput`: some games/anti-cheat block synthetic
   input, and full-screen exclusive games may not react.
 - No code was taken from RustDesk (AGPL-3.0) because combining it with GPL-3.0-or-later would

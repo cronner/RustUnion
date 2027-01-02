@@ -44,7 +44,7 @@ use crate::protocol::{
     FrameAssembler, Liveness, MAX_FILE_CHUNK, MAX_FILE_NAME_LEN, MAX_FILE_SIZE, Message,
     MouseButton, StreamInfo, decode_message, encode_message,
 };
-use crate::secure::{SecureConnection, SecureError};
+use crate::secure::{Encryption, SecureConnection, SecureError};
 use crate::snapshot::write_png_rgba;
 use crate::winutil::{
     fit_rect, frame_to_rgba, is_disconnect_kind, is_peer_gone, system_backend, truncate_utf8,
@@ -84,6 +84,8 @@ pub struct ViewerOptions {
     /// Pair on first contact when a saved code is refused. False for a typed `--code`, whose
     /// refusal is reported instead.
     pub allow_pairing_fallback: bool,
+    /// Encrypt the connection (default on). Off sends session data unencrypted.
+    pub encryption: bool,
     /// Play system audio sent by the host.
     pub audio: bool,
     /// Sync clipboard text with the host.
@@ -230,15 +232,63 @@ fn connect_to_host(address: &str) -> Result<(TcpStream, SocketAddr), String> {
     ))
 }
 
+/// A failed connection attempt. `terminal` errors cannot be fixed by retrying (for example
+/// an encryption setting mismatch), so automated reconnect stops and shows the reason.
+#[derive(Debug)]
+struct ConnectError {
+    message: String,
+    terminal: bool,
+}
+
+impl ConnectError {
+    fn retry(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            terminal: false,
+        }
+    }
+
+    fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            terminal: true,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<ConnectError> for String {
+    fn from(error: ConnectError) -> Self {
+        error.message
+    }
+}
+
+/// Wraps a Noise handshake failure from `peer`. Only an encryption mismatch is terminal.
+fn secure_connect_error(peer: SocketAddr, error: SecureError) -> ConnectError {
+    let message = format!("connection to {peer} failed: {error}");
+    if matches!(error, SecureError::EncryptionMismatch(_)) {
+        ConnectError::terminal(message)
+    } else {
+        ConnectError::retry(message)
+    }
+}
+
 fn connect_session(
     address: &str,
     psk: &Option<[u8; 32]>,
     allow_pairing_fallback: bool,
-) -> Result<(SecureConnection, SocketAddr), String> {
-    let (stream, peer) = connect_to_host(address)?;
+    encryption: bool,
+) -> Result<(SecureConnection, SocketAddr), ConnectError> {
+    let encryption = Encryption::from(encryption);
+    let (stream, peer) = connect_to_host(address).map_err(ConnectError::retry)?;
     println!("Connected to {peer}; authenticating...");
     let conn = match psk {
-        Some(psk) => match SecureConnection::connect(stream, psk) {
+        Some(psk) => match SecureConnection::connect_with(stream, psk, encryption) {
             Ok(conn) => conn,
             Err(SecureError::Handshake(reason)) if allow_pairing_fallback => {
                 // The host may not know this saved code any more (for example after a new
@@ -246,16 +296,16 @@ fn connect_session(
                 println!(
                     "Saved pairing code was not accepted ({reason}); pairing on first contact..."
                 );
-                let (stream, peer) = connect_to_host(address)?;
-                SecureConnection::connect_pairing(stream)
-                    .map_err(|e| format!("connection to {peer} failed: {e}"))?
+                let (stream, peer) = connect_to_host(address).map_err(ConnectError::retry)?;
+                SecureConnection::connect_pairing_with(stream, encryption)
+                    .map_err(|e| secure_connect_error(peer, e))?
             }
-            Err(e) => return Err(format!("connection to {peer} failed: {e}")),
+            Err(e) => return Err(secure_connect_error(peer, e)),
         },
-        None => SecureConnection::connect_pairing(stream)
-            .map_err(|e| format!("connection to {peer} failed: {e}"))?,
+        None => SecureConnection::connect_pairing_with(stream, encryption)
+            .map_err(|e| secure_connect_error(peer, e))?,
     };
-    println!("Encrypted channel established with {peer}");
+    conn.log_established(peer);
     Ok((conn, peer))
 }
 
@@ -421,7 +471,7 @@ struct ReceiveControl<'a> {
     /// Files dropped on the viewer window, waiting to be sent to the host.
     uploads: &'a Mutex<Vec<PathBuf>>,
     on_info: &'a mut dyn FnMut(&StreamInfo),
-    on_frame: &'a mut dyn FnMut(&VideoFrame),
+    on_frame: &'a mut dyn FnMut(VideoFrame),
     on_stats: &'a mut dyn FnMut(&ViewerStats),
     /// Called with the confirmation code while the user on the host has not approved yet.
     on_approval: &'a mut dyn FnMut(&str),
@@ -858,18 +908,16 @@ fn receive_stream(
                 };
                 summary.frames_received += 1;
                 summary.bytes_received += frame.data.len() as u64;
-                if frame.keyframe {
+                let keyframe = frame.keyframe;
+                if keyframe {
                     summary.keyframes += 1;
                 }
-                if waiting_keyframe && !frame.keyframe {
+                if waiting_keyframe && !keyframe {
                     continue;
                 }
-                let input = EncodedInput::new(
-                    VideoCodec::H264,
-                    frame.data.clone(),
-                    frame.keyframe,
-                    frame.capture_us,
-                );
+                // Move the assembled frame into the decoder instead of cloning its bytes.
+                let input =
+                    EncodedInput::new(VideoCodec::H264, frame.data, keyframe, frame.capture_us);
                 match dec.submit(input) {
                     Ok(()) => waiting_keyframe = false,
                     Err(DecodeError::Busy) => {
@@ -953,7 +1001,7 @@ fn receive_stream(
                         stats_window_frames = 0;
                         (ctl.on_stats)(&stats);
                     }
-                    (ctl.on_frame)(&frame);
+                    (ctl.on_frame)(frame);
                 }
             }
             Message::KeepAlive => {}
@@ -1105,7 +1153,12 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
             reached_frame_limit = true;
             break;
         }
-        match connect_session(&options.address, &psk, options.allow_pairing_fallback) {
+        match connect_session(
+            &options.address,
+            &psk,
+            options.allow_pairing_fallback,
+            options.encryption,
+        ) {
             Ok((mut conn, peer)) => {
                 failures = 0;
                 if totals.connections > 0 {
@@ -1120,8 +1173,8 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
                     let uploads = Mutex::new(Vec::new());
                     let mut on_stats = |_stats: &ViewerStats| {};
                     let mut on_info = |_info: &StreamInfo| {};
-                    let mut on_frame = |frame: &VideoFrame| {
-                        latest = Some(frame.clone());
+                    let mut on_frame = |frame: VideoFrame| {
+                        latest = Some(frame);
                     };
                     let mut on_approval = |code: &str| {
                         println!("Waiting for approval on the other PC. Confirmation code: {code}");
@@ -1211,6 +1264,9 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
                 }
             }
             Err(error) => {
+                if error.terminal {
+                    return Err(error.into());
+                }
                 let delay = retry_delay(failures);
                 failures = failures.saturating_add(1);
                 println!(
@@ -1252,7 +1308,12 @@ fn run_headless(options: ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), St
 }
 
 fn run_headless_once(options: &ViewerOptions, psk: &Option<[u8; 32]>) -> Result<(), String> {
-    let (mut conn, _peer) = connect_session(&options.address, psk, options.allow_pairing_fallback)?;
+    let (mut conn, _peer) = connect_session(
+        &options.address,
+        psk,
+        options.allow_pairing_fallback,
+        options.encryption,
+    )?;
     let stop = AtomicBool::new(false);
     let input = InputQueue::new();
     let started = Instant::now();
@@ -1262,8 +1323,8 @@ fn run_headless_once(options: &ViewerOptions, psk: &Option<[u8; 32]>) -> Result<
         let uploads = Mutex::new(Vec::new());
         let mut on_stats = |_stats: &ViewerStats| {};
         let mut on_info = |_info: &StreamInfo| {};
-        let mut on_frame = |frame: &VideoFrame| {
-            latest = Some(frame.clone());
+        let mut on_frame = |frame: VideoFrame| {
+            latest = Some(frame);
         };
         let mut on_approval = |code: &str| {
             println!("Waiting for approval on the other PC. Confirmation code: {code}");
@@ -1328,9 +1389,17 @@ enum ViewerStatus {
     },
 }
 
+/// Event sent from the network/decoder thread to the window thread. Frame events only ask for a
+/// repaint; title and status work happens only for state changes.
+#[derive(Clone, Copy, Debug)]
+enum ViewerEvent {
+    Frame,
+    State,
+}
+
 struct SharedState {
     status: ViewerStatus,
-    frame: Option<VideoFrame>,
+    frame: Option<Arc<VideoFrame>>,
     exit: Option<ViewerExit>,
     /// Increases on every state that is not `Connected`, so the window thread can clear local
     /// input state even when several status changes are coalesced into one event.
@@ -1340,14 +1409,14 @@ struct SharedState {
 
 struct SharedView {
     state: Mutex<SharedState>,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<ViewerEvent>,
     /// Files dropped on the viewer window, waiting for the stream to send them.
     uploads: Mutex<Vec<PathBuf>>,
 }
 
 impl SharedView {
-    fn notify(&self) {
-        let _ = self.proxy.send_event(());
+    fn notify(&self, event: ViewerEvent) {
+        let _ = self.proxy.send_event(event);
     }
 
     fn set_status(&self, status: ViewerStatus) {
@@ -1357,12 +1426,13 @@ impl SharedView {
         }
         state.status = status;
         drop(state);
-        self.notify();
+        self.notify(ViewerEvent::State);
     }
 
-    fn set_frame(&self, frame: &VideoFrame) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(frame.clone());
-        self.notify();
+    fn set_frame(&self, frame: VideoFrame) {
+        // Moving the frame into an Arc is O(1); the window thread clones only the Arc.
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(Arc::new(frame));
+        self.notify(ViewerEvent::Frame);
     }
 
     fn set_stats(&self, stats: ViewerStats) {
@@ -1372,7 +1442,7 @@ impl SharedView {
         }
         state.stats = stats;
         drop(state);
-        self.notify();
+        self.notify(ViewerEvent::State);
     }
 
     fn queue_upload(&self, path: PathBuf) {
@@ -1384,7 +1454,7 @@ impl SharedView {
 
     fn finish(&self, exit: ViewerExit) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
-        self.notify();
+        self.notify(ViewerEvent::State);
     }
 }
 
@@ -1460,10 +1530,11 @@ fn viewer_title(status: &ViewerStatus) -> String {
             delay.as_secs_f64(),
             truncate_utf8(error, 90)
         ),
-        ViewerStatus::Ended { reason } => format!(
-            "RustUnion — disconnected: {} (Ctrl+Alt+S settings)",
-            truncate_utf8(reason, 110)
-        ),
+        // No truncation: an ended session can carry an actionable reason such as an
+        // encryption setting mismatch, and the title must show all of it.
+        ViewerStatus::Ended { reason } => {
+            format!("RustUnion — disconnected: {reason} (Ctrl+Alt+S settings)")
+        }
     }
 }
 
@@ -1488,7 +1559,12 @@ fn gui_supervisor(
         shared.set_status(ViewerStatus::Connecting {
             attempt: failures.saturating_add(1),
         });
-        match connect_session(&options.address, &psk, options.allow_pairing_fallback) {
+        match connect_session(
+            &options.address,
+            &psk,
+            options.allow_pairing_fallback,
+            options.encryption,
+        ) {
             Ok((mut conn, peer)) => {
                 failures = 0;
                 if totals.connections > 0 {
@@ -1503,7 +1579,7 @@ fn gui_supervisor(
                     let mut on_info = |info: &StreamInfo| {
                         shared.set_status(ViewerStatus::Connected(info.clone()));
                     };
-                    let mut on_frame = |frame: &VideoFrame| shared.set_frame(frame);
+                    let mut on_frame = |frame: VideoFrame| shared.set_frame(frame);
                     let mut on_stats = |stats: &ViewerStats| shared.set_stats(stats.clone());
                     let mut on_approval = |code: &str| {
                         shared.set_status(ViewerStatus::WaitingApproval {
@@ -1580,8 +1656,21 @@ fn gui_supervisor(
                 }
             }
             Err(error) => {
+                if error.terminal {
+                    shared.set_status(ViewerStatus::Ended {
+                        reason: error.message,
+                    });
+                    // Keep the window open with the reason in its title until the user
+                    // closes it; retrying cannot fix an encryption setting mismatch.
+                    while !stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    break;
+                }
                 if !options.reconnect {
-                    shared.set_status(ViewerStatus::Ended { reason: error });
+                    shared.set_status(ViewerStatus::Ended {
+                        reason: error.message,
+                    });
                     break;
                 }
                 let delay = retry_delay(failures);
@@ -1593,7 +1682,7 @@ fn gui_supervisor(
                 shared.set_status(ViewerStatus::Retrying {
                     attempt: failures,
                     delay,
-                    error,
+                    error: error.message,
                 });
                 if wait_for_retry(stop, delay, None, started).unwrap_or(true) {
                     break;
@@ -1873,7 +1962,11 @@ impl ViewerApp {
     }
 
     fn update_title(&mut self, status: &ViewerStatus, stats: &ViewerStats) {
-        self.title = viewer_title_with(status, stats, self.input_paused, self.handoff);
+        let title = viewer_title_with(status, stats, self.input_paused, self.handoff);
+        if title == self.title {
+            return;
+        }
+        self.title = title;
         if let Some(window) = &self.window {
             window.set_title(&self.title);
             window.request_redraw();
@@ -1965,19 +2058,23 @@ impl ViewerApp {
             return;
         };
         buffer.fill(VIEWER_BACKGROUND);
-        let connected = {
+        let (frame, connected) = {
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(frame) = state.frame.as_ref() {
-                blit_frame(
-                    frame,
-                    &mut buffer,
-                    size.width,
-                    size.height,
-                    !matches!(state.status, ViewerStatus::Connected(_)),
-                );
-            }
-            matches!(state.status, ViewerStatus::Connected(_))
+            let frame = state.frame.clone();
+            let connected = matches!(state.status, ViewerStatus::Connected(_));
+            (frame, connected)
         };
+        // The lock is released before the blit so the decoder thread never waits on the
+        // window's upscaling and present work.
+        if let Some(frame) = frame {
+            blit_frame(
+                frame.as_ref(),
+                &mut buffer,
+                size.width,
+                size.height,
+                !connected,
+            );
+        }
         if !connected {
             draw_banner(&mut buffer, size.width as usize, size.height as usize);
         }
@@ -1987,7 +2084,7 @@ impl ViewerApp {
     }
 }
 
-impl ApplicationHandler<()> for ViewerApp {
+impl ApplicationHandler<ViewerEvent> for ViewerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -2041,8 +2138,15 @@ impl ApplicationHandler<()> for ViewerApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
-        self.refresh_from_shared(event_loop);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewerEvent) {
+        match event {
+            ViewerEvent::Frame => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            ViewerEvent::State => self.refresh_from_shared(event_loop),
+        }
     }
 
     fn window_event(
@@ -2360,7 +2464,7 @@ impl ViewerApp {
 }
 
 fn run_gui(options: ViewerOptions, psk: Option<[u8; 32]>) -> Result<(), String> {
-    let event_loop = EventLoop::<()>::with_user_event()
+    let event_loop = EventLoop::<ViewerEvent>::with_user_event()
         .build()
         .map_err(|e| format!("could not create viewer event loop: {e}"))?;
     let proxy = event_loop.create_proxy();
@@ -2809,7 +2913,7 @@ mod tests {
         let mut seen: Vec<String> = Vec::new();
         let summary = {
             let mut on_info = |_info: &StreamInfo| {};
-            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_frame = |_frame: VideoFrame| {};
             let mut on_approval = |code: &str| seen.push(code.to_owned());
             let mut on_paired = |_code: &str| panic!("no pairing code expected");
             let mut ctl = ReceiveControl {
@@ -2865,7 +2969,7 @@ mod tests {
         let mut on_stats = |_stats: &ViewerStats| {};
         let error = {
             let mut on_info = |_info: &StreamInfo| {};
-            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_frame = |_frame: VideoFrame| {};
             let mut on_approval = |_code: &str| {};
             let mut on_paired = |_code: &str| {};
             let mut ctl = ReceiveControl {
@@ -2924,7 +3028,7 @@ mod tests {
         let mut paired: Vec<String> = Vec::new();
         let error = {
             let mut on_info = |_info: &StreamInfo| {};
-            let mut on_frame = |_frame: &VideoFrame| {};
+            let mut on_frame = |_frame: VideoFrame| {};
             let mut on_approval = |_code: &str| {};
             let mut on_paired = |code: &str| paired.push(code.to_owned());
             let mut ctl = ReceiveControl {
@@ -2961,9 +3065,10 @@ mod tests {
             assert!(SecureConnection::accept(stream, &host_psk).is_err());
         });
         let wrong = crate::pairing::psk_from_code("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").unwrap();
-        let error = connect_session(&addr.to_string(), &Some(wrong), false)
+        let error = connect_session(&addr.to_string(), &Some(wrong), false, true)
             .expect_err("a typed wrong code must not pair");
-        assert!(error.contains("handshake failed"), "{error}");
+        assert!(error.message.contains("handshake failed"), "{error}");
+        assert!(!error.terminal, "a wrong pairing code may be retried");
         host.join().unwrap();
     }
 
@@ -2982,10 +3087,40 @@ mod tests {
             assert!(conn.pairing());
         });
         let wrong = crate::pairing::psk_from_code("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").unwrap();
-        let (conn, _) =
-            connect_session(&addr.to_string(), &Some(wrong), true).expect("fallback to pairing");
+        let (conn, _) = connect_session(&addr.to_string(), &Some(wrong), true, true)
+            .expect("fallback to pairing");
         assert!(conn.pairing());
         drop(conn);
         host.join().unwrap();
+    }
+
+    #[test]
+    fn encryption_mismatch_is_terminal_and_shown_in_full() {
+        use crate::secure::SecureConnection;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let psk = crate::pairing::psk_from_code("ABCD-EFGH-IJKL-MNOP").unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            assert!(SecureConnection::accept(stream, &psk).is_err());
+        });
+        // The host encrypts, the viewer has encryption off.
+        let error = connect_session(&addr.to_string(), &Some(psk), true, false)
+            .expect_err("a mismatch must fail");
+        host.join().unwrap();
+        assert!(error.terminal, "retrying cannot fix a mismatch");
+        assert!(
+            error.message.contains("encryption settings do not match"),
+            "{}",
+            error.message
+        );
+        let title = viewer_title(&ViewerStatus::Ended {
+            reason: error.message,
+        });
+        assert!(
+            title.contains("Use the same setting on both PCs."),
+            "{title}"
+        );
     }
 }

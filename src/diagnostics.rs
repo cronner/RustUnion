@@ -256,18 +256,11 @@ fn codec_checks() -> Vec<Check> {
 }
 
 fn log_check() -> Check {
-    let lines = crate::logbuf::recent_lines();
-    let issues = lines
-        .iter()
-        .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
-        .count();
+    let (lines, issues) = crate::logbuf::summary();
     Check::new(
         "Log",
         true,
-        format!(
-            "{} buffered log lines, {issues} warnings/errors",
-            lines.len()
-        ),
+        format!("{lines} buffered log lines, {issues} warnings/errors"),
     )
 }
 

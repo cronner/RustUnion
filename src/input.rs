@@ -30,10 +30,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VSC_TO_VK_EX,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
@@ -722,40 +722,57 @@ fn button_mouse_input(button: MouseButton, pressed: bool) -> MOUSEINPUT {
     }
 }
 
-/// `MOUSEINPUT` events for one wheel message: vertical first, then horizontal when present.
-fn wheel_mouse_inputs(horizontal: i16, vertical: i16) -> Vec<MOUSEINPUT> {
-    let mut inputs = Vec::with_capacity(2);
-    if vertical != 0 {
-        inputs.push(MOUSEINPUT {
-            dx: 0,
-            dy: 0,
-            mouseData: i32::from(vertical) as u32,
-            dwFlags: MOUSEEVENTF_WHEEL,
-            time: 0,
-            dwExtraInfo: 0,
-        });
+const fn empty_mouse_input() -> MOUSEINPUT {
+    MOUSEINPUT {
+        dx: 0,
+        dy: 0,
+        mouseData: 0,
+        dwFlags: MOUSE_EVENT_FLAGS(0),
+        time: 0,
+        dwExtraInfo: 0,
     }
-    if horizontal != 0 {
-        inputs.push(MOUSEINPUT {
-            dx: 0,
-            dy: 0,
-            mouseData: i32::from(horizontal) as u32,
-            dwFlags: MOUSEEVENTF_HWHEEL,
-            time: 0,
-            dwExtraInfo: 0,
-        });
-    }
-    inputs
 }
 
-/// One `SendInput` batch: the pointer move first (when known), then the event inputs.
-fn pointer_event_batch(pointer: Option<MOUSEINPUT>, events: &[MOUSEINPUT]) -> Vec<MOUSEINPUT> {
-    let mut batch = Vec::with_capacity(events.len() + usize::from(pointer.is_some()));
-    if let Some(pointer) = pointer {
-        batch.push(pointer);
+/// `MOUSEINPUT` events for one wheel message: vertical first, then horizontal when present.
+/// Returns a stack array and the number of filled entries (no heap allocation).
+fn wheel_mouse_inputs(horizontal: i16, vertical: i16) -> ([MOUSEINPUT; 2], usize) {
+    let mut inputs = [empty_mouse_input(); 2];
+    let mut len = 0usize;
+    if vertical != 0 {
+        inputs[len] = MOUSEINPUT {
+            mouseData: i32::from(vertical) as u32,
+            dwFlags: MOUSEEVENTF_WHEEL,
+            ..empty_mouse_input()
+        };
+        len += 1;
     }
-    batch.extend_from_slice(events);
-    batch
+    if horizontal != 0 {
+        inputs[len] = MOUSEINPUT {
+            mouseData: i32::from(horizontal) as u32,
+            dwFlags: MOUSEEVENTF_HWHEEL,
+            ..empty_mouse_input()
+        };
+        len += 1;
+    }
+    (inputs, len)
+}
+
+/// Fills `out` with one `SendInput` batch: the pointer placement first (when known), then the
+/// event inputs. `out` is cleared first and keeps its capacity between calls.
+fn mouse_inputs_into(out: &mut Vec<INPUT>, pointer: Option<MOUSEINPUT>, events: &[MOUSEINPUT]) {
+    out.clear();
+    if let Some(mi) = pointer {
+        out.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi },
+        });
+    }
+    for &mi in events {
+        out.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi },
+        });
+    }
 }
 
 /// Applies remote input for one host session.
@@ -775,6 +792,8 @@ pub struct InputHandler {
     /// While set and in the future, `focus_target` skips the raise and its wait, so a window
     /// that cannot be brought forward does not stall every click with the full retry.
     focus_retry_after: Option<std::time::Instant>,
+    /// Reusable `SendInput` buffer for mouse batches (keeps its capacity).
+    mouse_inputs: Vec<INPUT>,
 }
 
 /// How long `focus_target` waits before it tries to raise a window that just failed to come
@@ -825,6 +844,7 @@ impl InputHandler {
             failures_logged: 0,
             focus_failed_logged: false,
             focus_retry_after: None,
+            mouse_inputs: Vec::new(),
         })
     }
 
@@ -885,7 +905,8 @@ impl InputHandler {
                     self.refresh_target();
                 }
                 self.cursor = (x, y);
-                self.send_pointer_event(&wheel_mouse_inputs(horizontal, vertical));
+                let (wheel, count) = wheel_mouse_inputs(horizontal, vertical);
+                self.send_pointer_event(&wheel[..count]);
                 self.log(format_args!(
                     "scroll h={horizontal} v={vertical} x={x} y={y}"
                 ));
@@ -973,7 +994,7 @@ impl InputHandler {
             return;
         }
         if let Some(pointer) = pointer_mouse_input(self.target_rect, self.cursor) {
-            self.send_mouse_batch(vec![pointer]);
+            self.send_mouse_batch(Some(pointer), &[]);
         }
     }
 
@@ -985,8 +1006,7 @@ impl InputHandler {
             return;
         }
         let pointer = pointer_mouse_input(self.target_rect, self.cursor);
-        let batch = pointer_event_batch(pointer, events);
-        self.send_mouse_batch(batch);
+        self.send_mouse_batch(pointer, events);
     }
 
     fn send_inputs(&mut self, inputs: &[INPUT]) {
@@ -1008,18 +1028,14 @@ impl InputHandler {
         }
     }
 
-    fn send_mouse_batch(&mut self, batch: Vec<MOUSEINPUT>) {
-        if !self.injecting() || batch.is_empty() {
+    fn send_mouse_batch(&mut self, pointer: Option<MOUSEINPUT>, events: &[MOUSEINPUT]) {
+        if !self.injecting() || (pointer.is_none() && events.is_empty()) {
             return;
         }
-        let inputs: Vec<INPUT> = batch
-            .into_iter()
-            .map(|mi| INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 { mi },
-            })
-            .collect();
+        let mut inputs = std::mem::take(&mut self.mouse_inputs);
+        mouse_inputs_into(&mut inputs, pointer, events);
         self.send_inputs(&inputs);
+        self.mouse_inputs = inputs;
     }
 
     fn send_keyboard(&mut self, ki: KEYBDINPUT) {
@@ -1052,16 +1068,17 @@ impl InputHandler {
             self.inject_key(scancode, false);
             self.log(format_args!("release key 0x{scancode:04x}"));
         }
-        let buttons: Vec<MouseButton> = self.held_buttons.iter().copied().collect();
-        self.held_buttons.clear();
-        let releases: Vec<MOUSEINPUT> = buttons
-            .iter()
-            .map(|button| button_mouse_input(*button, false))
-            .collect();
-        for button in &buttons {
+        // There are only five mouse buttons, so a fixed stack batch holds every release.
+        let mut releases = [empty_mouse_input(); 5];
+        let mut count = 0usize;
+        for button in std::mem::take(&mut self.held_buttons) {
+            if count < releases.len() {
+                releases[count] = button_mouse_input(button, false);
+                count += 1;
+            }
             self.log(format_args!("release button {}", button.name()));
         }
-        self.send_mouse_batch(releases);
+        self.send_mouse_batch(None, &releases[..count]);
     }
 }
 
@@ -1423,13 +1440,15 @@ mod tests {
 
     #[test]
     fn wheel_inputs_and_event_batches_keep_order() {
-        assert!(wheel_mouse_inputs(0, 0).is_empty());
-        let vertical = wheel_mouse_inputs(0, 120);
-        assert_eq!(vertical.len(), 1);
+        let (empty, count) = wheel_mouse_inputs(0, 0);
+        assert_eq!(count, 0);
+        let _ = empty;
+        let (vertical, count) = wheel_mouse_inputs(0, 120);
+        assert_eq!(count, 1);
         assert_eq!(vertical[0].dwFlags.0, MOUSEEVENTF_WHEEL.0);
         assert_eq!(vertical[0].mouseData, 120);
-        let both = wheel_mouse_inputs(120, -120);
-        assert_eq!(both.len(), 2);
+        let (both, count) = wheel_mouse_inputs(120, -120);
+        assert_eq!(count, 2);
         assert_eq!(both[0].dwFlags.0, MOUSEEVENTF_WHEEL.0);
         assert_eq!(both[0].mouseData, i32::from(-120i16) as u32);
         assert_eq!(both[1].dwFlags.0, MOUSEEVENTF_HWHEEL.0);
@@ -1445,13 +1464,19 @@ mod tests {
         );
         let button = button_mouse_input(MouseButton::Left, true);
         // One SendInput batch: the pointer move first, then the button-down event.
-        let batch = pointer_event_batch(move_input, &[button]);
+        let mut batch = Vec::new();
+        mouse_inputs_into(&mut batch, move_input, &[button]);
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0], move_input.unwrap());
-        assert_eq!(batch[1].dwFlags.0, button.dwFlags.0);
-        // Without a known rectangle only the events are sent.
-        let only_button = pointer_event_batch(None, &[button]);
-        assert_eq!(only_button, vec![button]);
+        // SAFETY: both entries were just created as INPUT_MOUSE values.
+        let (first, second) = unsafe { (batch[0].Anonymous.mi, batch[1].Anonymous.mi) };
+        assert_eq!(first, move_input.unwrap());
+        assert_eq!(second.dwFlags.0, button.dwFlags.0);
+        // Without a known rectangle only the events are sent, and reusing the buffer keeps
+        // exactly the new batch.
+        mouse_inputs_into(&mut batch, None, &[button]);
+        assert_eq!(batch.len(), 1);
+        // SAFETY: the entry was just created as an INPUT_MOUSE value.
+        assert_eq!(unsafe { batch[0].Anonymous.mi }, button);
     }
 
     #[test]

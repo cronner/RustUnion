@@ -1,8 +1,9 @@
 //! Windows clipboard access for remote-desktop clipboard sync.
 //!
-//! Implements [`crate::clipboard_sync::ClipboardIo`] with the Win32 clipboard API. The code
-//! mirrors the proven desk-mode clipboard reader/writer in `desk_win` and uses the lane limit
-//! [`crate::clipboard_sync::MAX_CLIPBOARD_LEN`].
+//! Implements [`crate::clipboard_sync::ClipboardIo`] with the Win32 clipboard API. Viewer,
+//! desk mode and the app window all use this one reader/writer, capped at
+//! [`crate::clipboard_sync::MAX_CLIPBOARD_LEN`] UTF-16 units and UTF-8 bytes, and it frees
+//! the memory block when writing fails.
 
 use std::thread;
 use std::time::Duration;
@@ -50,23 +51,17 @@ impl ClipboardIo for SystemClipboard {
                     return ClipboardRead::NoText;
                 }
                 let capacity = (GlobalSize(global) / size_of::<u16>()).max(1);
-                let mut len = 0usize;
-                // SAFETY: the clipboard text is NUL-terminated inside a block of `capacity`
-                // UTF-16 units; the walk stops at the terminator or the block end. The
-                // MAX_CLIPBOARD_LEN cap keeps a huge clipboard from being scanned at all.
+                // The MAX_CLIPBOARD_LEN cap keeps a huge clipboard from being scanned or
+                // converted at all: only the first MAX_CLIPBOARD_LEN + 1 units are inspected.
                 let cap_units = capacity.min(MAX_CLIPBOARD_LEN + 1);
-                while len < cap_units && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                // SAFETY: the first `len` UTF-16 units are initialized while the block is locked.
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                // SAFETY: the block holds `capacity` UTF-16 units and is locked until after the
+                // helper reads the at most `cap_units` units in this slice.
+                let units = std::slice::from_raw_parts(ptr, cap_units);
+                let text = clipboard_text(units);
                 let _ = GlobalUnlock(global);
-                // The slice ends at the first NUL, so the text cannot contain one. Over-long
-                // text (including one cut by the scan cap) is treated as unsendable.
-                if len > MAX_CLIPBOARD_LEN || text.is_empty() || text.len() > MAX_CLIPBOARD_LEN {
-                    ClipboardRead::NoText
-                } else {
-                    ClipboardRead::Text(text)
+                match text {
+                    Some(text) => ClipboardRead::Text(text),
+                    None => ClipboardRead::NoText,
                 }
             })();
             let _ = CloseClipboard();
@@ -119,6 +114,24 @@ impl ClipboardIo for SystemClipboard {
     }
 }
 
+/// Converts clipboard UTF-16 units (at most `MAX_CLIPBOARD_LEN + 1` of them) to text. Stops at
+/// the first NUL; `None` for empty text, over-long text or text over the UTF-8 byte limit.
+fn clipboard_text(units: &[u16]) -> Option<String> {
+    let len = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    if len == 0 || len > MAX_CLIPBOARD_LEN {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&units[..len]);
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_LEN {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 /// Reads Unicode text from the Windows clipboard; `None` when it has no usable text or is busy.
 pub fn read_text() -> Option<String> {
     match SystemClipboard.read() {
@@ -130,4 +143,33 @@ pub fn read_text() -> Option<String> {
 /// Copies `text` to the Windows clipboard. Returns false when the clipboard stays busy.
 pub fn write_text(text: &str) -> bool {
     SystemClipboard.write(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_text_stops_at_nul_and_rejects_overlong_text() {
+        let units: Vec<u16> = "hej\0rest".encode_utf16().collect();
+        assert_eq!(clipboard_text(&units), Some("hej".to_owned()));
+        assert_eq!(clipboard_text(&[0, b'a' as u16]), None);
+        assert_eq!(clipboard_text(&[]), None);
+        // Exactly at the limit is accepted; one unit over is rejected without conversion.
+        let max = vec![b'a' as u16; MAX_CLIPBOARD_LEN];
+        assert_eq!(
+            clipboard_text(&max).map(|t| t.len()),
+            Some(MAX_CLIPBOARD_LEN)
+        );
+        let over = vec![b'a' as u16; MAX_CLIPBOARD_LEN + 1];
+        assert_eq!(clipboard_text(&over), None);
+        // Multi-byte UTF-8 is limited by bytes as well as UTF-16 units.
+        let wide = vec!['æ' as u16; MAX_CLIPBOARD_LEN / 2 + 1];
+        assert_eq!(clipboard_text(&wide), None);
+        let fits = vec!['æ' as u16; MAX_CLIPBOARD_LEN / 2];
+        assert_eq!(
+            clipboard_text(&fits),
+            Some("æ".repeat(MAX_CLIPBOARD_LEN / 2))
+        );
+    }
 }

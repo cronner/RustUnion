@@ -108,12 +108,13 @@ fn split_stem_extension(name: &str) -> (&str, Option<&str>) {
 }
 
 /// Returns a destination inside `dir` that does not exist yet: `name.ext`, then
-/// `name (1).ext`, `name (2).ext`, and so on.
-pub fn unique_destination(dir: &Path, name: &str) -> PathBuf {
+/// `name (1).ext`, `name (2).ext`, and so on. Returns an error instead of panicking when no
+/// free name can be found.
+pub fn unique_destination(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let (stem, extension) = split_stem_extension(name);
     let first = dir.join(name);
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
     for n in 1u32.. {
         let candidate_name = match extension {
@@ -122,10 +123,13 @@ pub fn unique_destination(dir: &Path, name: &str) -> PathBuf {
         };
         let candidate = dir.join(candidate_name);
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    unreachable!("the counter cannot run out before a free name is found")
+    Err(format!(
+        "could not find a free name for {name} in {}",
+        dir.display()
+    ))
 }
 
 /// Details of an accepted incoming file.
@@ -187,7 +191,7 @@ impl FileReceiver {
         };
         fs::create_dir_all(&self.dest_dir)
             .map_err(|e| format!("could not create {}: {e}", self.dest_dir.display()))?;
-        let destination = unique_destination(&self.dest_dir, &name);
+        let destination = unique_destination(&self.dest_dir, &name)?;
         let (part_path, file) = create_part_file(&self.dest_dir, &name, id)?;
         let accepted = AcceptedFile {
             id,
@@ -281,14 +285,13 @@ impl FileReceiver {
         let Some(active) = self.active.take() else {
             return Err("no file transfer is active".into());
         };
-        let dir = self.dest_dir.clone();
         // Pick a fresh free name in case another process created the original one meanwhile.
-        let mut destination = unique_destination(&dir, &active.name);
+        let mut destination = unique_destination(&self.dest_dir, &active.name)?;
         for _ in 0..16 {
             match fs::rename(&active.part_path, &destination) {
                 Ok(()) => return Ok(destination),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    destination = unique_destination(&dir, &active.name);
+                    destination = unique_destination(&self.dest_dir, &active.name)?;
                 }
                 Err(e) => {
                     let _ = fs::remove_file(&active.part_path);
@@ -461,26 +464,26 @@ mod tests {
         let temp = TempDir::new("unique");
         assert_eq!(
             unique_destination(&temp.path, "notes.txt"),
-            temp.path.join("notes.txt")
+            Ok(temp.path.join("notes.txt"))
         );
         fs::write(temp.path.join("notes.txt"), b"one").unwrap();
         assert_eq!(
             unique_destination(&temp.path, "notes.txt"),
-            temp.path.join("notes (1).txt")
+            Ok(temp.path.join("notes (1).txt"))
         );
         fs::write(temp.path.join("notes (1).txt"), b"two").unwrap();
         assert_eq!(
             unique_destination(&temp.path, "notes.txt"),
-            temp.path.join("notes (2).txt")
+            Ok(temp.path.join("notes (2).txt"))
         );
         assert_eq!(
             unique_destination(&temp.path, "README"),
-            temp.path.join("README")
+            Ok(temp.path.join("README"))
         );
         fs::write(temp.path.join("README"), b"x").unwrap();
         assert_eq!(
             unique_destination(&temp.path, "README"),
-            temp.path.join("README (1)")
+            Ok(temp.path.join("README (1)"))
         );
     }
 

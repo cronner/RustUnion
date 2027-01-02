@@ -16,6 +16,10 @@ use crate::secure::SecureConnection;
 /// How often a waiting host thread looks at its stop flag while a prompt is open.
 const POLL: Duration = Duration::from_millis(50);
 
+/// Most incoming requests that can wait for the user at the same time. Extra requests are
+/// rejected at once so a peer cannot grow the queue without bound.
+pub const MAX_PENDING: usize = 8;
+
 /// Waits briefly for the other PC to close the connection after an `ApprovalDenied` was sent.
 ///
 /// Draining the incoming bytes lets the peer read the denial before the socket is dropped:
@@ -106,6 +110,7 @@ impl std::fmt::Debug for Entry {
 struct CenterState {
     next_id: u64,
     queue: Vec<Entry>,
+    version: u64,
 }
 
 /// Queue of incoming connections that wait for the user on this PC to approve or deny them.
@@ -135,6 +140,9 @@ impl ApprovalCenter {
         });
         let id = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.queue.len() >= MAX_PENDING {
+                return ApprovalOutcome::Denied;
+            }
             let id = inner.next_id;
             inner.next_id = inner.next_id.wrapping_add(1);
             inner.queue.push(Entry {
@@ -146,6 +154,7 @@ impl ApprovalCenter {
                 },
                 slot: Arc::clone(&slot),
             });
+            inner.version = inner.version.wrapping_add(1);
             id
         };
         let outcome = loop {
@@ -166,8 +175,19 @@ impl ApprovalCenter {
                 .unwrap_or_else(|e| e.into_inner());
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.queue.len();
         inner.queue.retain(|entry| entry.info.id != id);
+        if inner.queue.len() != before {
+            inner.version = inner.version.wrapping_add(1);
+        }
         outcome
+    }
+
+    /// Version that changes whenever the waiting queue changes. The UI uses it to skip
+    /// cloning the pending request while nothing changed.
+    pub fn version(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.version
     }
 
     /// The request the app window should show now: the oldest one that is still waiting.
@@ -182,7 +202,11 @@ impl ApprovalCenter {
         let entry = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let index = inner.queue.iter().position(|entry| entry.info.id == id);
-            index.map(|index| inner.queue.remove(index))
+            let entry = index.map(|index| inner.queue.remove(index));
+            if entry.is_some() {
+                inner.version = inner.version.wrapping_add(1);
+            }
+            entry
         };
         let Some(entry) = entry else {
             return false;
@@ -305,6 +329,70 @@ mod tests {
             .collect();
         assert!(outcomes.contains(&ApprovalOutcome::Approved));
         assert!(outcomes.contains(&ApprovalOutcome::Denied));
+        assert_eq!(center.pending(), None);
+    }
+
+    #[test]
+    fn full_queue_rejects_excess_requests_and_version_changes_with_the_queue() {
+        let center = Arc::new(ApprovalCenter::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_version = center.version();
+        let mut handles = Vec::new();
+        for n in 0..MAX_PENDING {
+            let host_center = Arc::clone(&center);
+            let host_stop = Arc::clone(&stop);
+            let name = format!("PC-{n}");
+            let ask_name = name.clone();
+            handles.push((
+                name,
+                thread::spawn(move || {
+                    host_center.ask(ApprovalKind::Viewer, &ask_name, "100 200", &host_stop)
+                }),
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let len = center.inner.lock().unwrap().queue.len();
+            if len == MAX_PENDING {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "queue did not fill");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(center.version(), start_version);
+        let full_version = center.version();
+        assert_eq!(
+            center.ask(ApprovalKind::Desk, "Extra-PC", "300 400", &stop),
+            ApprovalOutcome::Denied
+        );
+        assert_eq!(
+            center.version(),
+            full_version,
+            "rejected request must not change the queue"
+        );
+        let first = center.pending().expect("first pending");
+        assert!(center.answer(first.id, false));
+        assert_ne!(center.version(), full_version);
+        let mut answered = None;
+        let mut waiting = Vec::new();
+        for (name, handle) in handles {
+            if name == first.name {
+                answered = Some(handle);
+            } else {
+                waiting.push(handle);
+            }
+        }
+        assert_eq!(
+            answered
+                .expect("answered thread")
+                .join()
+                .expect("ask thread"),
+            ApprovalOutcome::Denied
+        );
+        stop.store(true, Ordering::Release);
+        for handle in waiting {
+            handle.join().expect("ask thread");
+        }
         assert_eq!(center.pending(), None);
     }
 

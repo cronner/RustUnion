@@ -35,11 +35,12 @@ use crate::filexfer::FileReceiver;
 use crate::input::{InputHandler, InputMode, InputTarget};
 use crate::pairing::{display_code, normalize_code, psk_from_code, psk_from_normalized};
 use crate::protocol::{
-    Codec, FrameMeta, Liveness, MAX_AUDIO_CHUNK, MAX_TITLE_LEN, Message, StreamInfo,
-    decode_message, encode_frame_chunks, encode_message,
+    Codec, FrameMeta, Liveness, MAX_AUDIO_CHUNK, MAX_CHUNK_DATA, MAX_TITLE_LEN, Message,
+    StreamInfo, decode_message, encode_audio_chunk_into, encode_frame_chunk_into, encode_message,
+    encode_message_into, frame_chunk_count,
 };
 use crate::ratelimit::RateLimiter;
-use crate::secure::{SecureConnection, SecureError};
+use crate::secure::{Encryption, SecureConnection, SecureError};
 use crate::winutil::{coded_size_for, is_peer_gone, system_backend, truncate_utf8};
 
 /// Largest coded side the CLI allows; matches the protocol limit.
@@ -126,6 +127,8 @@ pub struct HostOptions {
     /// match) before the stream starts. `None` accepts viewers after the handshake; the CLI and
     /// automated tests use that.
     pub approval: Option<Arc<ApprovalCenter>>,
+    /// Encrypt the connection (default on). Off sends the stream unencrypted on the network.
+    pub encryption: bool,
     /// Capture the host's system audio (WASAPI loopback) and send it to the viewer.
     pub audio: bool,
     /// Synchronize copied plain text with the viewer's clipboard.
@@ -150,6 +153,7 @@ impl Default for HostOptions {
             once: false,
             code: None,
             approval: None,
+            encryption: true,
             audio: false,
             clipboard: false,
             adaptive: true,
@@ -553,25 +557,34 @@ fn run_host_loop(
             continue;
         }
         println!("Viewer connection from {peer}");
+        let encryption = Encryption::from(options.encryption);
         let accepted = if options.approval.is_some() {
             // A PC that found this host on the network may pair without a code; its user sees
             // the same confirmation code and this host's user approves or denies it below.
-            SecureConnection::accept_pairing(stream, &psk)
+            SecureConnection::accept_pairing_with(stream, &psk, encryption)
         } else {
-            SecureConnection::accept(stream, &psk)
+            SecureConnection::accept_with(stream, &psk, encryption)
         };
         let mut conn = match accepted {
             Ok(conn) => conn,
             Err(e) => {
-                limiter.record_failure(peer.ip(), Instant::now());
                 eprintln!("Handshake from {peer} rejected: {e}");
-                emit(HostEvent::SessionError(format!(
-                    "a viewer from {peer} failed the pairing handshake"
-                )));
+                let message = match &e {
+                    // Both PCs have the right pairing code; only the encryption setting differs,
+                    // so the attempt is not counted as a failed handshake.
+                    SecureError::EncryptionMismatch(reason) => {
+                        format!("a viewer from {peer} was rejected: {reason}")
+                    }
+                    _ => {
+                        limiter.record_failure(peer.ip(), Instant::now());
+                        format!("a viewer from {peer} failed the pairing handshake")
+                    }
+                };
+                emit(HostEvent::SessionError(message));
                 continue;
             }
         };
-        println!("Encrypted channel established with {peer}");
+        conn.log_established(peer);
         let viewer_name = match wait_for_connect_request(&mut conn, stop.as_deref()) {
             RequestOutcome::Request { name } => name,
             RequestOutcome::Stopped => {
@@ -881,16 +894,21 @@ enum SendOutcome {
     Failed(String),
 }
 
-fn send_message(conn: &mut SecureConnection, message: &Message) -> Result<(), SendOutcome> {
-    let bytes =
-        encode_message(message).map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
-    conn.send(&bytes).map_err(|e| {
+fn send_encoded(conn: &mut SecureConnection, bytes: &[u8]) -> Result<(), SendOutcome> {
+    conn.send(bytes).map_err(|e| {
         if is_peer_gone(&e) {
             SendOutcome::PeerGone
         } else {
             SendOutcome::Failed(format!("send: {e}"))
         }
     })
+}
+
+fn send_message(conn: &mut SecureConnection, message: &Message) -> Result<(), SendOutcome> {
+    let mut bytes = Vec::new();
+    encode_message_into(message, &mut bytes)
+        .map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
+    send_encoded(conn, &bytes)
 }
 
 /// Folder where files dragged onto the viewer are saved on the host.
@@ -908,6 +926,7 @@ fn send_video_frame(
     conn: &mut SecureConnection,
     info: &StreamInfo,
     frame: &OutFrame,
+    scratch: &mut Vec<u8>,
 ) -> Result<usize, SendOutcome> {
     let meta = FrameMeta {
         frame_id: frame.frame_id,
@@ -916,12 +935,15 @@ fn send_video_frame(
         width: info.width,
         height: info.height,
     };
-    let chunks = encode_frame_chunks(&meta, &frame.data)
-        .map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
+    let data: &[u8] = &frame.data;
+    let chunk_count =
+        frame_chunk_count(data).map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
     let mut bytes = 0usize;
-    for chunk in &chunks {
-        match conn.send(chunk) {
-            Ok(()) => bytes += chunk.len(),
+    for (index, piece) in data.chunks(MAX_CHUNK_DATA).enumerate() {
+        encode_frame_chunk_into(&meta, index as u16, chunk_count, piece, scratch)
+            .map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))?;
+        match conn.send(scratch) {
+            Ok(()) => bytes += scratch.len(),
             Err(e) if is_peer_gone(&e) => return Err(SendOutcome::PeerGone),
             Err(e) => return Err(SendOutcome::Failed(format!("send video: {e}"))),
         }
@@ -1068,6 +1090,10 @@ fn run_session(
     let mut last_rate_adjust = Instant::now();
     let mut last_sent_snapshot: u64 = 0;
     let mut last_dropped_snapshot: u64 = 0;
+    // Reused for every video chunk and audio chunk so steady streaming does not allocate a
+    // fresh encoded message per chunk.
+    let mut send_scratch: Vec<u8> = Vec::new();
+    let mut audio_pcm: Vec<u8> = Vec::new();
 
     'session: loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -1078,38 +1104,83 @@ fn run_session(
             peer_gone = true;
             break;
         }
-        let mut disconnected = false;
-        loop {
-            match frame_rx.try_recv() {
-                Ok(frame) => match send_video_frame(conn, &info, &frame) {
-                    Ok(bytes) => {
-                        frames_sent += 1;
-                        bytes_sent += bytes as u64;
-                        if frame.keyframe {
-                            keyframes_sent += 1;
+        let now = Instant::now();
+        // Service audio before video so a queued video frame cannot delay audio under network
+        // backpressure.
+        let mut audio_failed = false;
+        let mut audio_send_error: Option<SendOutcome> = None;
+        if let Some((capture, next_poll)) = audio.as_mut()
+            && now >= *next_poll
+        {
+            *next_poll = now + Duration::from_millis(10);
+            match capture.poll_pcm_into(&mut audio_pcm) {
+                Ok(()) => {
+                    let mut chunks_this_tick = 0usize;
+                    for chunk in audio_pcm.chunks(MAX_AUDIO_CHUNK) {
+                        if chunks_this_tick >= 4 {
+                            debug!("system audio backlog dropped");
+                            break;
+                        }
+                        let encoded = encode_audio_chunk_into(chunk, &mut send_scratch)
+                            .map_err(|e| SendOutcome::Failed(format!("protocol error: {e}")))
+                            .and_then(|()| send_encoded(conn, &send_scratch));
+                        match encoded {
+                            Ok(()) => chunks_this_tick += 1,
+                            Err(e) => {
+                                audio_send_error = Some(e);
+                                break;
+                            }
                         }
                     }
-                    Err(SendOutcome::PeerGone) => {
-                        peer_gone = true;
-                        break;
-                    }
-                    Err(SendOutcome::Failed(e)) => {
-                        network_error = Some(e);
-                        break;
-                    }
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
+                }
+                Err(e) => {
+                    warn!("system audio capture ended: {e}");
+                    audio_failed = true;
+                }
+            }
+        }
+        if audio_failed {
+            audio = None;
+        }
+        if let Some(error) = audio_send_error {
+            match error {
+                SendOutcome::PeerGone => {
+                    peer_gone = true;
+                    break;
+                }
+                SendOutcome::Failed(e) => {
+                    network_error = Some(e);
                     break;
                 }
             }
         }
-        if peer_gone || network_error.is_some() {
-            break;
+        // Send at most one queued frame per iteration; the next iteration services audio and
+        // viewer input again before the next frame.
+        match frame_rx.try_recv() {
+            Ok(frame) => match send_video_frame(conn, &info, &frame, &mut send_scratch) {
+                Ok(bytes) => {
+                    frames_sent += 1;
+                    bytes_sent += bytes as u64;
+                    if frame.keyframe {
+                        keyframes_sent += 1;
+                    }
+                }
+                Err(SendOutcome::PeerGone) => {
+                    peer_gone = true;
+                    break;
+                }
+                Err(SendOutcome::Failed(e)) => {
+                    network_error = Some(e);
+                    break;
+                }
+            },
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                stream_ended_cleanly = true;
+                break;
+            }
         }
-        if disconnected {
-            stream_ended_cleanly = true;
+        if peer_gone || network_error.is_some() {
             break;
         }
         match conn.poll_recv() {
@@ -1258,7 +1329,6 @@ fn run_session(
                 break;
             }
         }
-        let now = Instant::now();
         if liveness.keepalive_due(now) {
             match encode_message(&Message::KeepAlive) {
                 Ok(message) => match conn.send(&message) {
@@ -1288,60 +1358,6 @@ fn run_session(
                     break;
                 }
                 Err(SendOutcome::Failed(e)) => {
-                    network_error = Some(e);
-                    break;
-                }
-            }
-        }
-        let mut audio_failed = false;
-        let mut audio_send_error: Option<SendOutcome> = None;
-        if let Some((capture, next_poll)) = audio.as_mut()
-            && now >= *next_poll
-        {
-            *next_poll = now + Duration::from_millis(10);
-            match capture.poll() {
-                Ok(packets) => {
-                    let mut chunks_this_tick = 0usize;
-                    'audio: for packet in packets {
-                        for chunk in packet.chunks(MAX_AUDIO_CHUNK) {
-                            if chunk.is_empty() {
-                                continue;
-                            }
-                            if chunks_this_tick >= 4 {
-                                debug!("system audio backlog dropped");
-                                break 'audio;
-                            }
-                            match send_message(
-                                conn,
-                                &Message::AudioChunk {
-                                    data: chunk.to_vec(),
-                                },
-                            ) {
-                                Ok(()) => chunks_this_tick += 1,
-                                Err(e) => {
-                                    audio_send_error = Some(e);
-                                    break 'audio;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("system audio capture ended: {e}");
-                    audio_failed = true;
-                }
-            }
-        }
-        if audio_failed {
-            audio = None;
-        }
-        if let Some(error) = audio_send_error {
-            match error {
-                SendOutcome::PeerGone => {
-                    peer_gone = true;
-                    break;
-                }
-                SendOutcome::Failed(e) => {
                     network_error = Some(e);
                     break;
                 }

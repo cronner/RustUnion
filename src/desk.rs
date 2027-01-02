@@ -28,8 +28,9 @@ pub const DESK_DEFAULT_PORT: u16 = 4260;
 /// to logical (96-DPI) pixels and absolute pointer positioning on the client; version 4 adds
 /// `ApproveCode` and `ApprovalDenied` (the user on the sharing PC approves each connection);
 /// version 5 adds `Paired`, sent after the sharing PC approves a connection that had no
-/// pairing code; version 6 adds `Version` with the app version.
-pub const DESK_PROTOCOL_VERSION: u16 = 6;
+/// pairing code; version 6 adds `Version` with the app version; version 7 adds `AudioFormat`
+/// and `AudioChunk` (the sharing PC's system audio while the other PC controls it).
+pub const DESK_PROTOCOL_VERSION: u16 = 7;
 
 /// Maximum computer name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -54,9 +55,17 @@ pub const MAX_CLIPBOARD_LEN: usize = 65_000;
 /// Maximum size of one encoded `Clipboard` message in bytes (tag, 4-byte length, text).
 pub const MAX_CLIPBOARD_MESSAGE: usize = 1 + 4 + MAX_CLIPBOARD_LEN;
 
-// One maximum-size clipboard message plus the AEAD tag must fit in one Noise message, or
-// `SecureConnection::send` would reject it and end the session.
+/// Largest audio payload in one `AudioChunk` message, in bytes (same limit as the stream
+/// protocol's audio chunks).
+pub const MAX_AUDIO_CHUNK: usize = 32_000;
+
+/// Maximum size of one encoded `AudioChunk` message in bytes (tag, 4-byte length, data).
+pub const MAX_AUDIO_MESSAGE: usize = 1 + 4 + MAX_AUDIO_CHUNK;
+
+// One maximum-size clipboard or audio message plus the AEAD tag must fit in one Noise
+// message, or `SecureConnection::send` would reject it and end the session.
 const _: () = assert!(MAX_CLIPBOARD_MESSAGE + 16 <= crate::secure::MAX_NOISE_MESSAGE);
+const _: () = assert!(MAX_AUDIO_MESSAGE + 16 <= crate::secure::MAX_NOISE_MESSAGE);
 
 /// How far inside the entry edge the cursor is warped on the PC that receives control.
 pub const WARP_INSET: i32 = 8;
@@ -230,11 +239,12 @@ impl Edge {
 }
 
 /// The edge of the other PC where the pointer enters when it leaves the sharing PC through
-/// `server_edge`. Leaving through the top edge enters at the top of the other PC; the other
-/// edges enter at the opposite edge. The same edge is the client's barrier for returning.
+/// `server_edge`. Leaving through the top or bottom edge enters at the same edge of the other
+/// PC; the left and right edges enter at the opposite edge. The same edge is the client's
+/// barrier for returning.
 pub fn entry_edge_for(server_edge: Edge) -> Edge {
     match server_edge {
-        Edge::Top => Edge::Top,
+        Edge::Top | Edge::Bottom => server_edge,
         other => other.opposite(),
     }
 }
@@ -328,6 +338,8 @@ const TAG_APPROVE_CODE: u8 = 10;
 const TAG_APPROVAL_DENIED: u8 = 11;
 const TAG_PAIRED: u8 = 12;
 const TAG_VERSION: u8 = 13;
+const TAG_AUDIO_FORMAT: u8 = 14;
+const TAG_AUDIO_CHUNK: u8 = 15;
 
 /// A message on the encrypted desk link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,6 +414,22 @@ pub enum DeskMessage {
         /// Version string, 1 to [`MAX_VERSION_LEN`] printable UTF-8 bytes.
         app: String,
     },
+    /// Sharing PC to other PC, after `Enter`: sample format of the `AudioChunk` messages that
+    /// follow while the other PC has control.
+    AudioFormat {
+        /// Sample rate in Hz, `8_000..=192_000`.
+        sample_rate: u32,
+        /// Channel count, `1..=2`.
+        channels: u8,
+        /// Bits per sample; only 16 (signed little-endian PCM) is supported.
+        bits: u8,
+    },
+    /// Sharing PC to other PC: part of the sharing PC's system audio as signed 16-bit
+    /// little-endian PCM, sent while the other PC has control.
+    AudioChunk {
+        /// PCM bytes, 1 to [`MAX_AUDIO_CHUNK`] bytes.
+        data: Vec<u8>,
+    },
 }
 
 /// Approval codes are digits and spaces only, like the stream protocol's `ApproveCode`.
@@ -443,6 +471,21 @@ fn valid_text(text: &str, max: usize, what: &str) -> Result<(), DeskError> {
     Ok(())
 }
 
+fn put_audio_chunk(out: &mut Vec<u8>, data: &[u8]) -> Result<(), DeskError> {
+    if data.is_empty() || data.len() > MAX_AUDIO_CHUNK {
+        return Err(DeskError::format(format!(
+            "audio chunk is {} bytes (1 to {MAX_AUDIO_CHUNK})",
+            data.len()
+        )));
+    }
+    let len =
+        u32::try_from(data.len()).map_err(|_| DeskError::format("audio chunk is too long"))?;
+    out.push(TAG_AUDIO_CHUNK);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(())
+}
+
 fn put_text(out: &mut Vec<u8>, text: &str) {
     // Lengths were validated before encoding and fit in u16 because max is at most 256.
     #[allow(clippy::cast_possible_truncation)]
@@ -461,6 +504,27 @@ fn valid_clipboard(text: &str) -> Result<(), DeskError> {
     }
     if text.contains('\0') {
         return Err(DeskError::format("clipboard text contains NUL"));
+    }
+    Ok(())
+}
+
+/// Sample format check (same limits as the stream protocol): 8,000–192,000 Hz, 1 or 2 channels,
+/// 16-bit signed little-endian PCM.
+fn valid_audio_format(sample_rate: u32, channels: u8, bits: u8) -> Result<(), DeskError> {
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(DeskError::format(format!(
+            "invalid audio sample rate {sample_rate}"
+        )));
+    }
+    if channels == 0 || channels > 2 {
+        return Err(DeskError::format(format!(
+            "invalid audio channel count {channels}"
+        )));
+    }
+    if bits != 16 {
+        return Err(DeskError::format(format!(
+            "invalid audio bits {bits} (only 16)"
+        )));
     }
     Ok(())
 }
@@ -539,12 +603,19 @@ impl DeskMessage {
     /// Encode the message into bytes for the encrypted desk link.
     pub fn encode(&self) -> Result<Vec<u8>, DeskError> {
         let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Encode the message into a reusable buffer (cleared first). Same bytes as [`Self::encode`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), DeskError> {
+        out.clear();
         match self {
             DeskMessage::Hello { version, name } => {
                 valid_text(name, MAX_NAME_LEN, "name")?;
                 out.push(TAG_HELLO);
                 out.extend_from_slice(&version.to_be_bytes());
-                put_text(&mut out, name);
+                put_text(out, name);
             }
             DeskMessage::Welcome {
                 version,
@@ -555,18 +626,18 @@ impl DeskMessage {
                 out.push(TAG_WELCOME);
                 out.extend_from_slice(&version.to_be_bytes());
                 out.push(edge.to_byte());
-                put_text(&mut out, name);
+                put_text(out, name);
             }
             DeskMessage::ApproveCode { code } => {
                 valid_approval_code(code)?;
                 out.push(TAG_APPROVE_CODE);
-                put_text(&mut out, code);
+                put_text(out, code);
             }
             DeskMessage::ApprovalDenied => out.push(TAG_APPROVAL_DENIED),
             DeskMessage::Paired { code } => {
                 let display = valid_pairing_code(code)?;
                 out.push(TAG_PAIRED);
-                put_text(&mut out, &display);
+                put_text(out, &display);
             }
             DeskMessage::Enter { edge } => {
                 out.push(TAG_ENTER);
@@ -615,7 +686,7 @@ impl DeskMessage {
                     return Err(DeskError::format("invalid window port"));
                 }
                 out.push(TAG_WINDOW_ENTER);
-                put_text(&mut out, title);
+                put_text(out, title);
                 out.extend_from_slice(&width.to_be_bytes());
                 out.extend_from_slice(&height.to_be_bytes());
                 out.extend_from_slice(&port.to_be_bytes());
@@ -637,10 +708,29 @@ impl DeskMessage {
             DeskMessage::Version { app } => {
                 valid_text(app, MAX_VERSION_LEN, "app version")?;
                 out.push(TAG_VERSION);
-                put_text(&mut out, app);
+                put_text(out, app);
             }
+            DeskMessage::AudioFormat {
+                sample_rate,
+                channels,
+                bits,
+            } => {
+                valid_audio_format(*sample_rate, *channels, *bits)?;
+                out.push(TAG_AUDIO_FORMAT);
+                out.extend_from_slice(&sample_rate.to_be_bytes());
+                out.push(*channels);
+                out.push(*bits);
+            }
+            DeskMessage::AudioChunk { data } => put_audio_chunk(out, data)?,
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Encode one audio chunk directly from a borrowed slice, without building an
+    /// `AudioChunk` message. Same wire bytes as [`Self::encode`] for `AudioChunk`.
+    pub fn encode_audio_chunk_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), DeskError> {
+        out.clear();
+        put_audio_chunk(out, data)
     }
 
     /// Decode a message received on the desk link.
@@ -648,10 +738,10 @@ impl DeskMessage {
         if bytes.is_empty() {
             return Err(DeskError::format("empty message"));
         }
-        let limit = if bytes[0] == TAG_CLIPBOARD {
-            MAX_CLIPBOARD_MESSAGE
-        } else {
-            MAX_DESK_MESSAGE
+        let limit = match bytes[0] {
+            TAG_CLIPBOARD => MAX_CLIPBOARD_MESSAGE,
+            TAG_AUDIO_CHUNK => MAX_AUDIO_MESSAGE,
+            _ => MAX_DESK_MESSAGE,
         };
         if bytes.len() > limit {
             return Err(DeskError::format("message is too large"));
@@ -769,6 +859,28 @@ impl DeskMessage {
             TAG_VERSION => DeskMessage::Version {
                 app: reader.text(MAX_VERSION_LEN, "app version")?,
             },
+            TAG_AUDIO_FORMAT => {
+                let sample_rate = reader.u32()?;
+                let channels = reader.u8()?;
+                let bits = reader.u8()?;
+                valid_audio_format(sample_rate, channels, bits)?;
+                DeskMessage::AudioFormat {
+                    sample_rate,
+                    channels,
+                    bits,
+                }
+            }
+            TAG_AUDIO_CHUNK => {
+                let len = usize::try_from(reader.u32()?)
+                    .map_err(|_| DeskError::format("invalid audio chunk length"))?;
+                if len == 0 || len > MAX_AUDIO_CHUNK {
+                    return Err(DeskError::format(format!(
+                        "invalid audio chunk length {len}"
+                    )));
+                }
+                let raw = reader.take(len)?;
+                DeskMessage::AudioChunk { data: raw.to_vec() }
+            }
             other => return Err(DeskError::format(format!("unknown message tag {other}"))),
         };
         reader.finish()?;
@@ -1437,14 +1549,16 @@ mod tests {
         assert_eq!(Edge::Right.opposite(), Edge::Left);
         assert_eq!(Edge::Top.opposite(), Edge::Bottom);
         assert_eq!(Edge::Bottom.opposite(), Edge::Top);
-        // Leaving through the top of the sharing PC enters at the top of the other PC; the
-        // other edges enter at the opposite edge.
+        // Leaving through the top or bottom of the sharing PC enters at the same edge of the
+        // other PC; the left and right edges enter at the opposite edge.
         assert_eq!(entry_edge_for(Edge::Top), Edge::Top);
-        assert_eq!(entry_edge_for(Edge::Bottom), Edge::Top);
+        assert_eq!(entry_edge_for(Edge::Bottom), Edge::Bottom);
         assert_eq!(entry_edge_for(Edge::Left), Edge::Right);
         assert_eq!(entry_edge_for(Edge::Right), Edge::Left);
         let point = warp_point(&one_display(), entry_edge_for(Edge::Top), 300);
         assert_eq!(point, Some((300, WARP_INSET)));
+        let point = warp_point(&one_display(), entry_edge_for(Edge::Bottom), 300);
+        assert_eq!(point, Some((300, 1080 - 1 - WARP_INSET)));
         for edge in Edge::ALL {
             assert_eq!(Edge::from_name(edge.name()), Some(edge));
         }
@@ -1534,23 +1648,35 @@ mod tests {
     }
 
     #[test]
-    fn top_entry_does_not_return_control_until_the_pointer_moves_inward() {
+    fn vertical_entry_does_not_return_control_until_the_pointer_moves_inward() {
         let displays = one_display();
-        let entry = warp_point(&displays, entry_edge_for(Edge::Top), 300).unwrap();
-        assert_eq!(entry, (300, WARP_INSET));
-        let mut armed = false;
-        // Continuing upward after entering at the top must not bounce control straight back.
-        for y in [WARP_INSET - 1, 4, 0] {
-            let clearance = barrier_clearance(&displays, (entry.0, y), Edge::Top);
-            armed = arm_return_barrier(armed, clearance);
-            assert!(!armed, "y={y} must not arm the return barrier");
+        for edge in [Edge::Top, Edge::Bottom] {
+            let entry = warp_point(&displays, entry_edge_for(edge), 300).unwrap();
+            let at = |clearance: i32| match edge {
+                Edge::Top => (300, clearance),
+                Edge::Bottom => (300, 1080 - 1 - clearance),
+                other => panic!("not a vertical edge: {other:?}"),
+            };
+            assert_eq!(entry, at(WARP_INSET));
+            let mut armed = false;
+            // Continuing outward after entering at the edge must not bounce control straight
+            // back.
+            for clearance in [WARP_INSET - 1, 4, 0] {
+                let point = at(clearance);
+                let pixels = barrier_clearance(&displays, point, edge);
+                armed = arm_return_barrier(armed, pixels);
+                assert!(
+                    !armed,
+                    "{edge:?} clearance={clearance} must not arm the return barrier"
+                );
+            }
+            assert!(at_barrier_edge(&displays, at(0), edge));
+            // Moving inward arms the barrier; touching the edge then returns control.
+            let inward = barrier_clearance(&displays, at(CLIENT_ENTRY_CLEARANCE), edge);
+            armed = arm_return_barrier(armed, inward);
+            assert!(armed);
+            assert_eq!(barrier_clearance(&displays, (5000, 500), edge), None);
         }
-        assert!(at_barrier_edge(&displays, (entry.0, 0), Edge::Top));
-        // Moving inward arms the barrier; touching the top edge then returns control.
-        let inward = barrier_clearance(&displays, (entry.0, CLIENT_ENTRY_CLEARANCE), Edge::Top);
-        armed = arm_return_barrier(armed, inward);
-        assert!(armed);
-        assert_eq!(barrier_clearance(&displays, (5000, 500), Edge::Top), None);
     }
 
     #[test]
@@ -1883,6 +2009,95 @@ mod tests {
         trailing.push(b'a');
         trailing.push(b'b');
         assert!(DeskMessage::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn audio_messages_round_trip() {
+        for (sample_rate, channels, bits) in [(8_000, 1, 16), (48_000, 2, 16), (192_000, 2, 16)] {
+            let message = DeskMessage::AudioFormat {
+                sample_rate,
+                channels,
+                bits,
+            };
+            let bytes = message.encode().expect("encode");
+            assert!(bytes.len() <= MAX_DESK_MESSAGE);
+            assert_eq!(DeskMessage::decode(&bytes).expect("decode"), message);
+        }
+        let mut reused = vec![0xEE; 128];
+        for data in [
+            vec![0u8; 4],
+            vec![0x7F, 0x80, 0xFF, 0x00, 0x01, 0x02],
+            vec![0xA5; MAX_AUDIO_CHUNK],
+        ] {
+            let message = DeskMessage::AudioChunk { data: data.clone() };
+            let bytes = message.encode().expect("encode");
+            assert!(bytes.len() <= MAX_AUDIO_MESSAGE);
+            assert_eq!(DeskMessage::decode(&bytes).expect("decode"), message);
+            message.encode_into(&mut reused).expect("encode into");
+            assert_eq!(reused, bytes);
+            DeskMessage::encode_audio_chunk_into(&data, &mut reused).expect("audio chunk into");
+            assert_eq!(reused, bytes);
+        }
+        assert!(DeskMessage::encode_audio_chunk_into(&[], &mut reused).is_err());
+        assert!(
+            DeskMessage::encode_audio_chunk_into(&vec![0; MAX_AUDIO_CHUNK + 1], &mut reused)
+                .is_err()
+        );
+        // A failed encode leaves a cleared buffer, not old bytes.
+        assert!(reused.is_empty());
+    }
+
+    #[test]
+    fn audio_messages_are_validated() {
+        // Invalid sample formats are rejected in both directions.
+        for (sample_rate, channels, bits) in [
+            (7_999, 2, 16),
+            (192_001, 2, 16),
+            (48_000, 0, 16),
+            (48_000, 3, 16),
+            (48_000, 2, 8),
+            (48_000, 2, 24),
+        ] {
+            let message = DeskMessage::AudioFormat {
+                sample_rate,
+                channels,
+                bits,
+            };
+            assert!(message.encode().is_err());
+            let mut raw = vec![TAG_AUDIO_FORMAT];
+            raw.extend_from_slice(&sample_rate.to_be_bytes());
+            raw.push(channels);
+            raw.push(bits);
+            assert!(DeskMessage::decode(&raw).is_err());
+        }
+        // Only audio chunk messages may exceed the normal 1024-byte message limit.
+        let mut oversized = DeskMessage::AudioChunk {
+            data: vec![0; MAX_AUDIO_CHUNK],
+        }
+        .encode()
+        .expect("encode");
+        oversized.push(0);
+        assert!(DeskMessage::decode(&oversized).is_err());
+        // Empty chunks and chunks over the limit are rejected.
+        assert!(
+            DeskMessage::AudioChunk { data: Vec::new() }
+                .encode()
+                .is_err()
+        );
+        assert!(
+            DeskMessage::AudioChunk {
+                data: vec![0; MAX_AUDIO_CHUNK + 1],
+            }
+            .encode()
+            .is_err()
+        );
+        // Declared length zero, over the limit, or longer than the message.
+        assert!(DeskMessage::decode(&[TAG_AUDIO_CHUNK, 0, 0, 0, 0]).is_err());
+        let mut too_long = vec![TAG_AUDIO_CHUNK];
+        too_long.extend_from_slice(&u32::try_from(MAX_AUDIO_CHUNK + 1).unwrap().to_be_bytes());
+        too_long.resize(5 + MAX_AUDIO_CHUNK + 1, 0);
+        assert!(DeskMessage::decode(&too_long).is_err());
+        assert!(DeskMessage::decode(&[TAG_AUDIO_CHUNK, 0, 0, 0, 5, 0]).is_err());
     }
 
     #[test]

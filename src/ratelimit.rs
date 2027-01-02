@@ -36,7 +36,19 @@ impl RateLimiter {
 
     /// `Ok(())` when `peer` may try now; `Err(retry_after)` while it is locked out.
     pub fn check(&mut self, peer: IpAddr, now: Instant) -> Result<(), Duration> {
-        self.prune(now);
+        // Drop the peer's own expired entry without scanning all tracked peers on every check.
+        let window = self.window;
+        let expired = self.entries.get(&peer).is_some_and(|entry| {
+            entry.locked_until.is_none_or(|until| until <= now)
+                && !entry
+                    .failures
+                    .iter()
+                    .any(|t| now.saturating_duration_since(*t) < window)
+        });
+        if expired {
+            self.entries.remove(&peer);
+            return Ok(());
+        }
         let Some(entry) = self.entries.get(&peer) else {
             return Ok(());
         };

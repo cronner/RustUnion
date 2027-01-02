@@ -5,8 +5,10 @@
 //! restarts so a viewer can reconnect after the host PC was turned off. The viewer keeps the last
 //! address and code so it can be started without arguments.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::pairing::{display_code, generate_code, normalize_code};
 
@@ -55,22 +57,96 @@ pub fn data_dir() -> PathBuf {
     std::env::temp_dir().join("rustunion")
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replaces `from` with `to` atomically on Windows (write-through), so a crash or power loss
+/// leaves either the old file or the complete new file, never a truncated one.
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers that stay alive for the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Writes a small file through a temporary file in the same directory and replaces the target
+/// atomically. Creates the parent directory when needed.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
-    fs::write(path, contents).map_err(|e| format!("could not write {}: {e}", path.display()))
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let temp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temp, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("could not write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    write_atomic(path, contents)
 }
 
 /// Returns the saved host pairing code in display form, creating and saving a new random one on
 /// first use. The bool is true when a new code was generated.
 pub fn load_or_create_host_code(dir: &Path) -> Result<(String, bool), String> {
     let path = dir.join(HOST_CODE_FILE);
-    if let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(canonical) = normalize_code(raw.trim())
-    {
-        return Ok((display_code(&canonical), false));
+    match fs::read(&path) {
+        Ok(bytes) => {
+            if let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(canonical) = normalize_code(raw.trim())
+            {
+                return Ok((display_code(&canonical), false));
+            }
+            // Invalid content (including invalid UTF-8) is replaced with a fresh code.
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Keep an existing code when the file could not be read for another reason (for
+        // example a locked or temporarily unavailable file) instead of replacing it.
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     }
     let display = generate_code().map_err(|e| format!("could not generate pairing code: {e}"))?;
     let canonical =
@@ -287,6 +363,36 @@ mod tests {
         let (code, created) = load_or_create_host_code(&dir).unwrap();
         assert!(created);
         assert_eq!(normalize_code(&code).unwrap(), code.replace('-', ""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_host_code_is_not_overwritten() {
+        let dir = temp_dir("host-read-error");
+        let _ = fs::remove_dir_all(&dir);
+        let path = host_code_path(&dir);
+        // A directory in place of the file makes the read fail for a reason other than a
+        // missing file, and the failed path must stay untouched.
+        fs::create_dir_all(&path).unwrap();
+        let result = load_or_create_host_code(&dir);
+        assert!(result.is_err());
+        assert!(path.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = temp_dir("atomic");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.txt");
+        write_atomic(&path, "first\n").unwrap();
+        write_atomic(&path, "second\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["state.txt".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 

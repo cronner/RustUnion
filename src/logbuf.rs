@@ -5,6 +5,7 @@
 //! `env_logger`, so console and `RUST_LOG` behaviour stays the same.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +46,17 @@ impl Ring {
         self.lines.iter().cloned().collect()
     }
 
+    fn range(&self, start: usize, end: usize) -> Vec<String> {
+        let end = end.min(self.lines.len());
+        let start = start.min(end);
+        self.lines
+            .iter()
+            .skip(start)
+            .take(end - start)
+            .cloned()
+            .collect()
+    }
+
     fn clear(&mut self) {
         self.lines.clear();
     }
@@ -56,37 +68,81 @@ pub fn recent_lines() -> Vec<String> {
     guard.lines()
 }
 
+/// Number of buffered log lines, without copying them.
+pub fn len() -> usize {
+    let guard = ring().lock().unwrap_or_else(|e| e.into_inner());
+    guard.lines.len()
+}
+
+/// Copies only the buffered log lines in `start..end`, oldest first. Out-of-range bounds are
+/// clamped to the available lines.
+pub fn lines_range(start: usize, end: usize) -> Vec<String> {
+    let guard = ring().lock().unwrap_or_else(|e| e.into_inner());
+    guard.range(start, end)
+}
+
+/// Returns `(buffered lines, warnings and errors)` without copying the lines.
+pub fn summary() -> (usize, usize) {
+    let guard = ring().lock().unwrap_or_else(|e| e.into_inner());
+    let issues = guard
+        .lines
+        .iter()
+        .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+        .count();
+    (guard.lines.len(), issues)
+}
+
 /// Removes all buffered log lines.
 pub fn clear() {
     let mut guard = ring().lock().unwrap_or_else(|e| e.into_inner());
     guard.clear();
 }
 
+#[cfg(test)]
 fn hms_from_secs(secs: u64) -> String {
     let day = secs % 86_400;
     format!("{:02}:{:02}:{:02}", day / 3600, (day / 60) % 60, day % 60)
 }
 
-fn utc_hms() -> String {
+fn write_utc_hms(out: &mut String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    hms_from_secs(secs)
+    let day = secs % 86_400;
+    let _ = write!(
+        out,
+        "{:02}:{:02}:{:02}",
+        day / 3600,
+        (day / 60) % 60,
+        day % 60
+    );
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
+fn truncate_line(line: String, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line;
     }
-    let mut cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    let mut cut: String = line.chars().take(max_chars.saturating_sub(1)).collect();
     cut.push('…');
     cut
 }
 
+#[cfg(test)]
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    truncate_line(text.to_owned(), max_chars)
+}
+
+fn format_record(level: log::Level, target: &str, message: &std::fmt::Arguments<'_>) -> String {
+    let mut line = String::with_capacity(64 + target.len());
+    write_utc_hms(&mut line);
+    let _ = write!(line, " {level:<5} {target}: {message}");
+    truncate_line(line, MAX_LINE_CHARS)
+}
+
+#[cfg(test)]
 fn format_line(level: log::Level, target: &str, message: &str) -> String {
-    let line = format!("{} {:<5} {target}: {message}", utc_hms(), level);
-    truncate_chars(&line, MAX_LINE_CHARS)
+    format_record(level, target, &format_args!("{message}"))
 }
 
 struct Logbuf {
@@ -95,7 +151,7 @@ struct Logbuf {
 
 impl Logbuf {
     fn record(&self, record: &log::Record<'_>) {
-        let line = format_line(record.level(), record.target(), &record.args().to_string());
+        let line = format_record(record.level(), record.target(), record.args());
         {
             let mut guard = ring().lock().unwrap_or_else(|e| e.into_inner());
             guard.push(line);
@@ -149,6 +205,9 @@ mod tests {
             ring.push(format!("line {n}"));
         }
         assert_eq!(ring.lines(), vec!["line 3", "line 4", "line 5"]);
+        assert_eq!(ring.range(1, 3), vec!["line 4", "line 5"]);
+        assert_eq!(ring.range(2, 99), vec!["line 5"]);
+        assert!(ring.range(9, 10).is_empty());
         ring.clear();
         assert!(ring.lines().is_empty());
     }
